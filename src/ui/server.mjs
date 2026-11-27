@@ -117,15 +117,28 @@ function safeTokenMatch(actual, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function isAllowedLoopbackHeaderHost(hostHeader) {
+function isLoopbackRemoteAddress(addr) {
+  const ip = String(addr || "").toLowerCase();
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+function isAllowedLoopbackHeaderHost(hostHeader, req = null) {
   const h = String(hostHeader || "").toLowerCase();
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(h);
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(h)) return true;
+  // Allow private Tailscale Serve (*.ts.net) reverse-proxy requests arriving on local loopback.
+  if (
+    /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net(:\d+)?$/.test(h) &&
+    (!req?.socket?.remoteAddress || isLoopbackRemoteAddress(req.socket.remoteAddress))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isSameOrigin(req, enforceLoopbackHost = false) {
   const host = req.headers.host;
   if (!host) return false;
-  if (enforceLoopbackHost && !isAllowedLoopbackHeaderHost(host)) {
+  if (enforceLoopbackHost && !isAllowedLoopbackHeaderHost(host, req)) {
     return false;
   }
   const origin = req.headers.origin;
@@ -302,7 +315,7 @@ export function createUiServer({
 
     // Protect all API routes: DNS-rebinding Host check on loopback, Origin check on mutations, Bearer token when non-loopback.
     if (pathname.startsWith("/api/")) {
-      if (!requireAuth && !isAllowedLoopbackHeaderHost(req.headers.host)) {
+      if (!requireAuth && !isAllowedLoopbackHeaderHost(req.headers.host, req)) {
         return sendJson(res, 403, { error: "Disallowed Host header for loopback workbench." });
       }
       if (["POST", "PATCH", "PUT", "DELETE"].includes(req.method || "") && !isSameOrigin(req, !requireAuth)) {

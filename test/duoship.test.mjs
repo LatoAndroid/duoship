@@ -700,10 +700,21 @@ test("board CRUD, 2-round circuit breaker, QA matrix routing, traversal blocks &
     });
     assert.equal(emptyRun.status, "skipped");
 
-    assert.throws(
-      () => startUiServer({ projectRoot: root, host: "0.0.0.0", port: 0 }),
-      /requires a >= 24 char token/i
-    );
+    const prevHome = process.env.DUOSHIP_HOME;
+    const prevUiToken = process.env.DUOSHIP_UI_TOKEN;
+    process.env.DUOSHIP_HOME = path.join(tmp, "empty-duoship-home");
+    delete process.env.DUOSHIP_UI_TOKEN;
+    try {
+      assert.throws(
+        () => startUiServer({ projectRoot: root, host: "0.0.0.0", port: 0 }),
+        /requires a >= 24 char token/i
+      );
+    } finally {
+      if (prevHome === undefined) delete process.env.DUOSHIP_HOME;
+      else process.env.DUOSHIP_HOME = prevHome;
+      if (prevUiToken === undefined) delete process.env.DUOSHIP_UI_TOKEN;
+      else process.env.DUOSHIP_UI_TOKEN = prevUiToken;
+    }
 
     // Language-aware task creation + archive / restore / bulk archive shipped
     const zhTask = createBoardTask(root, {
@@ -1422,6 +1433,12 @@ test("时间线 GET/POST、返工记录及按目录拆分的 SSE", async (t) => 
   assert.equal(origin.status, 403);
   // 使用可保留原始 Host 的连接测试拒绝规则，fetch 会替换该请求头。
   assert.equal((await memoryHttp(ui.server, endpoint, { headers: { Host: "example.invalid" } })).status, 403);
+  assert.equal((await memoryHttp(ui.server, endpoint, { headers: { Host: "dev-mac.demo-tailnet.ts.net" } })).status, 200);
+  assert.equal((await memoryHttp(ui.server, endpoint, {
+    method: "POST",
+    headers: { Host: "dev-mac.demo-tailnet.ts.net", Origin: "https://evil.invalid" },
+    body: JSON.stringify({ phase: "land" }),
+  })).status, 403);
   assert.equal((await request("/api/tasks/%2e%2e%2fescaped/timeline")).status, 400);
 
   const beforeRework = sseEvents(text()).length;
