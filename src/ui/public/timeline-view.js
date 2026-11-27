@@ -64,34 +64,50 @@ function createStage() {
     details, mark, title, actor, time, summary, verdict, narrative, events, jump, media,
     eventRows: new Map(), mediaNodes: new Map(), lastSeq: new Map(), pinned: true, manual: false,
   };
-  let previousTop = 0;
-  let following = false;
+  let followTimer;
+  const distanceToBottom = () => events.scrollHeight - events.clientHeight - events.scrollTop;
+  function syncPinned() {
+    if (!details.open || events.hidden) return;
+    view.pinned = distanceToBottom() <= 36;
+    jump.hidden = view.pinned;
+  }
+  function stopFollowing() {
+    clearTimeout(followTimer);
+    followTimer = undefined;
+    syncPinned();
+  }
+  function interruptFollowing() {
+    if (followTimer !== undefined) events.scrollTo({ top: events.scrollTop, behavior: "instant" });
+    stopFollowing();
+  }
   function bottom(smooth = false) {
+    if (!details.open || events.hidden) return;
+    if (events.scrollHeight <= events.clientHeight + 2 || distanceToBottom() <= 2) {
+      stopFollowing();
+      return;
+    }
     const animate = smooth && !matchMedia("(prefers-reduced-motion: reduce)").matches;
-    following = animate;
+    clearTimeout(followTimer);
+    followTimer = animate ? setTimeout(stopFollowing, 500) : undefined;
     events.scrollTo({ top: events.scrollHeight, behavior: animate ? "smooth" : "instant" });
-    if (!animate) previousTop = events.scrollTop;
     view.pinned = true;
     jump.hidden = true;
   }
-  header.addEventListener("click", () => {
-    view.manual = true;
-    if (!details.open && view.pinned) requestAnimationFrame(() => bottom());
+  header.addEventListener("click", () => { view.manual = true; });
+  details.addEventListener("toggle", () => {
+    if (details.open && view.pinned) bottom();
+    else stopFollowing();
   });
   events.addEventListener("scroll", () => {
-    if (!details.open) return;
-    const top = events.scrollTop;
-    const atBottom = events.scrollHeight - events.clientHeight - top <= 36;
-    if (top < previousTop && !atBottom) {
-      view.manual = true;
-      following = false;
-    }
-    previousTop = top;
-    if (atBottom) following = false;
-    if (following) return;
-    view.pinned = atBottom;
-    jump.hidden = view.pinned;
+    if (followTimer === undefined) syncPinned();
   }, { passive: true });
+  for (const input of ["wheel", "touchstart", "pointerdown"]) {
+    events.addEventListener(input, interruptFollowing, { passive: true });
+  }
+  events.addEventListener("keydown", (event) => {
+    if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) interruptFollowing();
+  });
+  events.addEventListener("scrollend", stopFollowing);
   jump.addEventListener("click", () => bottom(true));
   view.bottom = bottom;
   return view;
@@ -199,9 +215,9 @@ export function createTimelineView(root, { t, lang, formatStep, resolveUrl, open
         const added = fragment.childNodes.length > 0;
         view.events.append(fragment);
         view.events.hidden = !view.eventRows.size;
-        if (view.details.open && view.pinned && (added || opening)) {
+        if (view.details.open && view.pinned && added && !opening) {
           requestAnimationFrame(() => {
-            if (view.pinned && view.details.open) view.bottom(!opening);
+            if (view.pinned && view.details.open) view.bottom(true);
           });
         }
         patchMedia(view.media, view.mediaNodes, stage.media || []);

@@ -20,6 +20,7 @@ export function createLightbox(dialog, t) {
 
   let items = [];
   let index = 0;
+  let opener;
   function render() {
     const item = items[index];
     image.src = item.src;
@@ -52,7 +53,7 @@ export function createLightbox(dialog, t) {
     if (!enlarged) viewport.scrollTo(0, 0);
   });
   dialog.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    if (items.length > 1 && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       move(event.key === "ArrowLeft" ? -1 : 1);
     }
@@ -60,14 +61,22 @@ export function createLightbox(dialog, t) {
   dialog.addEventListener("click", (event) => {
     if (event.target === dialog) dialog.close();
   });
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+    opener = null;
+  });
 
   return {
-    open(gallery, current) {
+    open(gallery, current, trigger) {
       items = gallery;
       index = Math.max(0, gallery.indexOf(current));
       if (!items.length) return;
       render();
-      if (!dialog.open) dialog.showModal();
+      if (!dialog.open) {
+        opener = trigger;
+        dialog.showModal();
+      }
       close.focus();
     },
   };

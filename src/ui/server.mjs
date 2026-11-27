@@ -48,6 +48,7 @@ import {
   getTaskWorkspaceDiff,
   landTaskWorkspace,
   listTaskWorkspaces,
+  validateTaskId,
 } from "../core/worktree.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
 import { taskBlockers } from "./public/task-state.js";
@@ -205,6 +206,7 @@ export function createUiServer({
     let watcher;
     let watchedDir;
     let fallback;
+    let scanTimer;
     let snapshot = directorySnapshot();
     function directorySnapshot(dir = target, relative = "", entries = new Map()) {
       try {
@@ -212,26 +214,27 @@ export function createUiServer({
           if (item.name.startsWith(".") || item.isSymbolicLink()) continue;
           const absolute = path.join(dir, item.name);
           const name = path.join(relative, item.name);
-          const stat = fs.statSync(absolute, { throwIfNoEntry: false });
-          if (!stat) continue;
-          entries.set(name, `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`);
-          if (recursive && item.isDirectory()) directorySnapshot(absolute, name, entries);
+          const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+          if (!stat || stat.isSymbolicLink()) continue;
+          entries.set(name, { version: `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`, directory: stat.isDirectory() });
+          if (recursive && stat.isDirectory()) directorySnapshot(absolute, name, entries);
         }
       } catch (error) {
-        if (!["ENOENT", "EACCES", "EPERM"].includes(error.code)) throw error;
+        if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error.code)) throw error;
       }
       return entries;
+    }
+    function scanChanges() {
+      const next = directorySnapshot();
+      for (const [name, entry] of next) if (snapshot.get(name)?.version !== entry.version) onChange(name, entry);
+      for (const [name, entry] of snapshot) if (!next.has(name)) onChange(name, entry);
+      snapshot = next;
     }
     function usePolling() {
       watcher?.close();
       watcher = undefined;
       if (fallback) return;
-      fallback = setInterval(() => {
-        const next = directorySnapshot();
-        for (const [name, version] of next) if (snapshot.get(name) !== version) onChange(name);
-        for (const name of snapshot.keys()) if (!next.has(name)) onChange(name);
-        snapshot = next;
-      }, 400);
+      fallback = setInterval(scanChanges, 400);
     }
     function arm() {
       let dir = target;
@@ -239,11 +242,14 @@ export function createUiServer({
       if (dir === watchedDir && watcher) return;
       watcher?.close();
       try {
-        watcher = fs.watch(dir, { recursive: dir === target && recursive }, (event, name) => {
-          if (dir === target || !name || name === path.relative(dir, target).split(path.sep)[0]) {
-            onChange(dir === target ? name : null);
-            if (event === "rename") arm();
-          }
+        // FSEvents 可能延迟送达，且文件名可能只是监听根目录名。从实际差异生成通知。
+        watcher = fs.watch(dir, { recursive: dir === target && recursive }, () => {
+          if (scanTimer) return;
+          scanTimer = setTimeout(() => {
+            scanTimer = undefined;
+            if (!fallback) arm();
+            scanChanges();
+          }, 35);
         });
         watchedDir = dir;
         watcher.on("error", usePolling);
@@ -252,8 +258,10 @@ export function createUiServer({
       }
     }
     arm();
+    scanChanges();
     watchers.push(() => {
       watcher?.close();
+      clearTimeout(scanTimer);
       clearInterval(fallback);
     });
   }
@@ -271,10 +279,15 @@ export function createUiServer({
     }
     scheduleBroadcast("job_delta", taskId);
   } });
-  watchDirectory(getDefaultArtifactsRoot(projectRoot), { recursive: true, onChange(name) {
-    if (name?.split(/[\\/]/).some((part) => part.startsWith("."))) return;
-    const taskId = name?.split(/[\\/]/)[0];
-    if (taskId !== "_baselines") scheduleBroadcast("timeline_delta", taskId);
+  watchDirectory(path.resolve(getDefaultArtifactsRoot(projectRoot)), { recursive: true, onChange(name, entry) {
+    const [taskId, child] = name.split(path.sep);
+    if (taskId === "_baselines" || (!child && !entry.directory)) return;
+    try {
+      if (validateTaskId(taskId) !== taskId) return;
+    } catch {
+      return;
+    }
+    scheduleBroadcast("timeline_delta", taskId);
   } });
   watchDirectory(path.join(configDir, "board"), { recursive: true, onChange(name) {
     if (!name || /^(tasks|archive)(?:[\\/]|$)/.test(name)) scheduleBroadcast("board_changed");
@@ -423,7 +436,7 @@ export function createUiServer({
 
       const timelineMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/timeline$/);
       if (timelineMatch && ["GET", "POST"].includes(req.method)) {
-        const taskId = assertSafeBasename(decodeURIComponent(timelineMatch[1]), "task ID");
+        const taskId = validateTaskId(assertSafeBasename(decodeURIComponent(timelineMatch[1]), "task ID"));
         if (req.method === "GET") return sendJson(res, 200, buildTaskTimeline(projectRoot, taskId, { jobsDir }));
         const stage = mutateTaskTimeline(projectRoot, taskId, await readJsonBody(req));
         scheduleBroadcast("timeline_delta", taskId);

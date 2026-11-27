@@ -1,4 +1,4 @@
-import { setText } from "./dom.js";
+import { setText, translated } from "./dom.js";
 import { PHASE_BY_STATUS } from "./timeline-view.js";
 
 export const ACTIVE_STATUSES = ["coding", "review", "testing"];
@@ -37,7 +37,7 @@ export function createBoardView(options) {
     return {
       step: job?.currentStep || job?.tailEvents?.at(-1) ||
         (isZh() ? event?.textZh || event?.text || stage?.summaryZh : event?.text) || stage?.summary || "",
-      actor: job?.model || stage?.model || job?.adapter || stage?.actor || "",
+      actor: job?.model || stage?.model || translated(stage, "actor", state.lang) || job?.adapter || "",
     };
   }
 
@@ -63,6 +63,27 @@ export function createBoardView(options) {
       break;
     }
     banner.classList.toggle("hidden", !liveTaskId);
+  }
+
+  const archiveActions = new Map();
+  function bindArchiveAction(button, id, action) {
+    if (archiveActions.has(id)) {
+      button.disabled = true;
+      archiveActions.set(id, button);
+    }
+    button.addEventListener("click", async () => {
+      if (archiveActions.has(id)) return;
+      button.disabled = true;
+      archiveActions.set(id, button);
+      try {
+        await action();
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        archiveActions.get(id).disabled = false;
+        archiveActions.delete(id);
+      }
+    });
   }
 
   function renderBoard() {
@@ -121,7 +142,7 @@ export function createBoardView(options) {
 
     const archAllBtn = $("btn-archive-shipped");
     if (archAllBtn) {
-      archAllBtn.addEventListener("click", async () => {
+      bindArchiveAction(archAllBtn, null, async () => {
         if (state.demoMode) {
           const moved = state.tasks.filter((x) => x.status === "shipped");
           state.archivedTasks.unshift(...moved.map((x) => ({ ...x, archived: true })));
@@ -236,8 +257,8 @@ export function createBoardView(options) {
       btn.addEventListener("click", () => openDrawer(btn.dataset.id));
     });
     container.querySelectorAll(".btn-restore-archive").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.id;
+      const id = btn.dataset.id;
+      bindArchiveAction(btn, id, async () => {
         if (state.demoMode) {
           const idx = state.archivedTasks.findIndex((x) => x.id === id);
           if (idx >= 0) {

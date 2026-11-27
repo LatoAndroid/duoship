@@ -37,30 +37,65 @@ export function hasBoardPlan(projectRoot, taskId) {
   return readStages(taskDirectory(projectRoot, taskId)).some((stage) => stage.id === "plan");
 }
 
+function reclaimStaleTimelineLock(lock) {
+  const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat?.isDirectory() || Date.now() - stat.mtimeMs < 30000) return;
+  try {
+    const entries = fs.readdirSync(lock);
+    if (entries.length) {
+      const owner = entries.length === 1 && /^owner-(\d+)-[a-f0-9-]+$/.exec(entries[0]);
+      if (!owner) return;
+      try {
+        process.kill(Number(owner[1]), 0);
+        return;
+      } catch (error) {
+        if (error.code !== "ESRCH") return;
+      }
+      fs.unlinkSync(path.join(lock, entries[0]));
+    }
+    // 新锁始终带独有的标记，另一进程抢到新锁时无法被这次 rmdir 删除。
+    fs.rmdirSync(lock);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
 // 多个 CLI、MCP 与工作台进程共享此文件。锁覆盖完整的读取、修改和重命名。
 function editStages(projectRoot, taskId, update) {
   const dir = taskDirectory(projectRoot, taskId);
   fs.mkdirSync(dir, { recursive: true });
   const lock = path.join(dir, ".timeline.lock");
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    try {
-      fs.mkdirSync(lock);
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST" || Date.now() >= deadline) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  const temporary = path.join(dir, `.timeline-${randomUUID()}.tmp`);
+  const nonce = randomUUID();
+  const candidate = path.join(dir, `.timeline-${nonce}.lock`);
+  const temporary = path.join(dir, `.timeline-${nonce}.tmp`);
+  fs.mkdirSync(candidate);
+  let acquired = false;
   try {
+    fs.writeFileSync(path.join(candidate, `owner-${process.pid}-${nonce}`), "");
+    const deadline = Date.now() + 2000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      reclaimStaleTimelineLock(lock);
+      if (!fs.existsSync(lock)) {
+        try {
+          fs.renameSync(candidate, lock);
+          acquired = true;
+          break;
+        } catch (error) {
+          if (!["EEXIST", "ENOTEMPTY"].includes(error.code) && !fs.existsSync(lock)) throw error;
+        }
+      }
+      if (Date.now() >= deadline) throw new Error("Timed out waiting for the timeline lock.");
+      Atomics.wait(wait, 0, 0, 20);
+    }
     const stages = readStages(dir);
     const stage = update(stages);
     fs.writeFileSync(temporary, JSON.stringify({ version: 1, taskId: validateTaskId(taskId), stages }, null, 2) + "\n", { flag: "wx" });
     fs.renameSync(temporary, path.join(dir, "timeline.json"));
     return stage;
   } finally {
-    fs.rmdirSync(lock);
+    if (acquired) fs.renameSync(lock, candidate);
+    fs.rmSync(candidate, { recursive: true, force: true });
     fs.rmSync(temporary, { force: true });
   }
 }
@@ -259,7 +294,7 @@ export function buildTaskTimeline(projectRoot, taskId, { jobsDir = path.join(get
   }
   for (const [jobId, stage] of byJob) {
     if (!seenJobs.has(jobId)) stages.set(`job:${jobId}`, {
-      ...stage, id: `job:${jobId}`, events: stage.events.map((event) => ({ ...event, source: "notes" })),
+      ...stage, id: `job:${jobId}`, events: (stage.events || []).map((event) => ({ ...event, source: "notes" })),
     });
   }
   const workspace = taskWorkspace(projectRoot, id);

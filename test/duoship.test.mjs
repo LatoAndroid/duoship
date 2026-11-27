@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import http from "node:http";
 import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
@@ -53,6 +55,9 @@ import { createPeerNodeServer } from "../src/mesh/node-server.mjs";
 import { appendTimelineEvent, appendTimelineStage, attachTimelineMedia, buildTaskTimeline } from "../src/core/timeline.mjs";
 import { createJobRunner } from "../src/core/runner.mjs";
 import { createUiServer, startUiServer } from "../src/ui/server.mjs";
+import { DICT } from "../src/ui/public/i18n.js";
+import { createTaskSheet } from "../src/ui/public/task-sheet.js";
+import { createTimelineView } from "../src/ui/public/timeline-view.js";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BIN = path.join(PKG_ROOT, "bin", "duoship.mjs");
@@ -108,6 +113,78 @@ async function until(condition, waitMs = 3500) {
     if (Date.now() > timeout) throw new Error("等待测试条件超时");
     await delay(20);
   }
+}
+
+function sseEvents(raw) {
+  return Array.from(raw.matchAll(/event: (\w+)\ndata: ([^\n]+)\n\n/g), ([, type, payload]) => {
+    const event = JSON.parse(payload);
+    assert.equal(event.type, type);
+    return event;
+  });
+}
+
+// 只模拟渲染所需的 DOM 和滚动输入，真实布局及浏览器事件另行实测。
+function setupWorkbenchDom(t) {
+  class Node extends EventTarget {
+    children = [];
+    dataset = {};
+    classList = { add() {}, toggle() {} };
+    scrollTop = 0;
+    clientHeight = 0;
+    scrollHeight = 0;
+    #open = false;
+    get childNodes() { return this.children; }
+    get firstChild() { return this.children[0]; }
+    get lastChild() { return this.children.at(-1); }
+    get nextElementSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1]; }
+    get open() { return this.#open; }
+    set open(value) {
+      if (value !== this.#open) {
+        this.#open = value;
+        queueMicrotask(() => this.dispatchEvent(new Event("toggle")));
+      }
+    }
+    append(...nodes) {
+      for (const node of nodes.flatMap((child) => child.isFragment ? child.children : [child])) {
+        node.parent = this;
+        this.children.push(node);
+      }
+    }
+    after(node) {
+      node.parent = this.parent;
+      this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, node);
+    }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    setAttribute() {}
+    removeAttribute() {}
+    focus() {}
+    scrollTo({ top, behavior }) {
+      this.lastScrollBehavior = behavior;
+      if (behavior !== "smooth") this.scrollTop = Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight));
+    }
+  }
+  const original = Object.fromEntries(["document", "requestAnimationFrame", "matchMedia"].map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]
+  ));
+  globalThis.document = { createElement: () => new Node(), createDocumentFragment: () => Object.assign(new Node(), { isFragment: true }) };
+  globalThis.requestAnimationFrame = queueMicrotask;
+  globalThis.matchMedia = () => ({ matches: false });
+  t.after(() => {
+    for (const [name, descriptor] of Object.entries(original)) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  return {
+    node: () => new Node(),
+    find(node, className) {
+      if (node.className?.split(" ").includes(className)) return node;
+      for (const child of node.children) {
+        const found = this.find(child, className);
+        if (found) return found;
+      }
+    },
+  };
 }
 
 function runGitChecked(cwd, args) {
@@ -965,57 +1042,269 @@ test("执行器留存 120 条日志，静默中的作业仍写出实时步骤", 
   await until(() => runner.get(jobId).status === "completed");
 });
 
+test("工作台开发者模式有双语标签", () => {
+  assert.equal(DICT["zh-CN"]["viewMode.dev"], "开发者");
+  assert.equal(DICT["en-US"]["viewMode.dev"], "Dev");
+});
+
+test("开发者模式返工后只复制包含意见的继续指令", async (t) => {
+  const dom = setupWorkbenchDom(t);
+  const root = dom.node();
+  const task = { id: "revision-task", status: "needs_human" };
+  const actions = [];
+  const prompt = "继续任务并修复键盘导航";
+  const tZh = (key) => DICT["zh-CN"][key] || key;
+  const sheet = createTaskSheet(root, {
+    t: tZh, lang: () => "zh-CN", isDev: () => true, formatDate: () => "", taskTitle: () => "任务",
+    stepper: dom.node(), title: dom.node(), meta: dom.node(),
+    async onAction(action, _, text) {
+      actions.push([action, text]);
+      if (action !== "revision") return;
+      sheet.patchTask({ ...task, status: "coding", challengeActive: false }, []);
+      return { reworkPrompt: prompt };
+    },
+  });
+  sheet.patchTask(task, []);
+  sheet.patchTimeline({ stages: [] });
+  const toolbar = dom.find(dom.find(root, "task-actions"), "action-bar");
+  toolbar.children.find(({ textContent }) => textContent === tZh("workbench.revise")).dispatchEvent(new Event("click"));
+  const form = dom.find(root, "revision-form");
+  dom.find(form, "textarea").value = "修复键盘导航";
+  form.dispatchEvent(new Event("submit"));
+  await Promise.resolve();
+  const buttons = toolbar.children.filter(({ textContent }) => textContent === tZh("workbench.copyResume"));
+  assert.equal(buttons.length, 1);
+  buttons[0].dispatchEvent(new Event("click"));
+  await Promise.resolve();
+  assert.deepEqual(actions, [["revision", "修复键盘导航"], ["copy", prompt]]);
+});
+
+test("实时日志交互会中止平滑跟随，上滑不会改变阶段自动折叠", async (t) => {
+  const dom = setupWorkbenchDom(t);
+  const root = dom.node();
+  const view = createTimelineView(root, { t: (key) => key, lang: () => "zh-CN", formatStep: (text) => text });
+  const stage = { id: "coding", phase: "coding", status: "running", events: [{ seq: 1, text: "第一步" }] };
+  view.patch({ stages: [stage] });
+  await Promise.resolve();
+  const details = dom.find(root, "timeline-stage");
+  const log = dom.find(details, "stage-events");
+  const jump = dom.find(details, "jump-latest");
+  log.clientHeight = 220;
+  log.scrollHeight = 220;
+  stage.events.push({ seq: 2, text: "列表尚未溢出" });
+  view.patch({ stages: [stage] });
+  await Promise.resolve();
+  assert.notEqual(log.lastScrollBehavior, "smooth");
+
+  log.scrollHeight = 620;
+  log.scrollTop = 200;
+  log.dispatchEvent(new Event("scroll"));
+  assert.equal(jump.hidden, false);
+  for (const type of ["wheel", "touchstart", "pointerdown", "scrollend"]) {
+    jump.dispatchEvent(new Event("click"));
+    assert.equal(jump.hidden, true);
+    assert.equal(log.lastScrollBehavior, "smooth");
+    log.dispatchEvent(new Event(type));
+    assert.equal(jump.hidden, false, type);
+  }
+  jump.dispatchEvent(new Event("click"));
+  await until(() => !jump.hidden);
+  stage.events.push({ seq: 3, text: "上滑时追加的新日志" });
+  view.patch({ stages: [stage] });
+  await Promise.resolve();
+  assert.equal(log.scrollTop, 200);
+
+  stage.status = "passed";
+  const next = { id: "review", phase: "review", status: "running" };
+  view.patch({ stages: [stage, next] });
+  assert.equal(details.open, false);
+  const summary = dom.find(details, "stage-summary");
+  summary.dispatchEvent(new Event("click"));
+  details.open = true;
+  await Promise.resolve();
+  assert.equal(jump.hidden, false);
+  jump.dispatchEvent(new Event("click"));
+  summary.dispatchEvent(new Event("click"));
+  details.open = false;
+  await Promise.resolve();
+  summary.dispatchEvent(new Event("click"));
+  details.open = true;
+  await Promise.resolve();
+  log.scrollTop = 200;
+  log.dispatchEvent(new Event("scroll"));
+  assert.equal(jump.hidden, false);
+  view.patch({ stages: [stage, next] });
+  assert.equal(details.open, true);
+});
+
+test("空事件的旧阶段可读，陈旧时间线锁回收后并发写入完整保留", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-timeline-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, ".duoship", "artifacts", "stale-lock");
+  const lock = path.join(dir, ".timeline.lock");
+  fs.mkdirSync(lock, { recursive: true });
+  const old = new Date(Date.now() - 31000);
+  fs.utimesSync(lock, old, old);
+  writeJson(path.join(dir, "timeline.json"), { stages: [{ jobId: "old-job", phase: "coding", status: "passed" }] });
+  assert.deepEqual(buildTaskTimeline(root, "stale-lock", { jobsDir: path.join(root, "jobs") }).stages[0].events, []);
+  appendTimelineStage(root, "stale-lock", { phase: "qa", status: "passed" });
+  assert.equal(fs.existsSync(lock), false);
+
+  // 模拟新格式的锁在持有者退出后遗留。
+  const owner = spawnSync(process.execPath, ["-e", ""]);
+  assert.equal(owner.status, 0);
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, `owner-${owner.pid}-abc123`), "");
+  fs.utimesSync(lock, old, old);
+  await Promise.all(Array.from({ length: 4 }, (_, index) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_BIN, "timeline", "append", "--task", "stale-lock",
+      "--phase", "review", "--status", "running", "--title", `review-${index}`], {
+      env: { ...process.env, DUOSHIP_PROJECT_ROOT: root },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr || `CLI exit ${code}`));
+    });
+  })));
+  assert.equal(fs.existsSync(lock), false);
+  const { stages } = buildTaskTimeline(root, "stale-lock", { jobsDir: path.join(root, "jobs") });
+  assert.deepEqual(stages.filter(({ phase }) => phase === "review").map(({ title }) => title).sort(),
+    ["review-0", "review-1", "review-2", "review-3"]);
+});
+
+test("时间线路由监听忽略 FSEvents 延迟送达的根目录通知，只发布实际改变的任务", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-watch-events-"));
+  const task = createBoardTask(root, { id: "sse-task", title: "SSE" });
+  const configDir = path.join(root, ".duoship");
+  const artifacts = path.join(configDir, "artifacts");
+  const board = path.join(configDir, "board");
+  const jobsDir = path.join(root, "controller-jobs");
+  fs.mkdirSync(jobsDir);
+  const emitted = new Map();
+  t.mock.method(fs, "watch", (dir, _options, onChange) => {
+    const watcher = new EventEmitter();
+    watcher.close = () => emitted.delete(dir);
+    emitted.set(dir, { onChange, watcher });
+    return watcher;
+  });
+  const ui = createUiServer({ projectRoot: root, jobsDir });
+  const { socket, text } = openHttpStream(ui.server, "/api/events", { keepOpen: true });
+  t.after(async () => {
+    socket.destroy();
+    await ui.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await until(() => text().includes('"type":"connected"'));
+
+  // 连接后才送达，但这些通知指向服务启动前已存在的内容。
+  const artifactWatcher = emitted.get(artifacts);
+  artifactWatcher.onChange("rename", "artifacts");
+  emitted.get(board).onChange("change", "tasks");
+  artifactWatcher.onChange("change", `${task.id}/timeline.json`);
+  for (const name of ["_baselines", " invalid ", "UPPERCASE"]) fs.mkdirSync(path.join(artifacts, name));
+  writeJson(path.join(artifacts, "metadata.json"), { version: 1 });
+  appendTimelineEvent(root, task.id, { stageId: "plan" }, "Changed after connection");
+  artifactWatcher.onChange("change", null);
+
+  await until(() => sseEvents(text()).some(({ type }) => type === "timeline_delta"));
+  assert.deepEqual(sseEvents(text()).map(({ type, taskIds }) => [type, taskIds]), [["timeline_delta", [task.id]]]);
+
+  artifactWatcher.watcher.emit("error", new Error("Directory watcher unavailable"));
+  fs.rmSync(path.join(artifacts, task.id), { recursive: true });
+  await until(() => sseEvents(text()).length >= 2);
+  assert.deepEqual(sseEvents(text()).at(-1).taskIds, [task.id]);
+});
+
 test("时间线 GET/POST、返工记录及按目录拆分的 SSE", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-timeline-http-"));
   const task = createBoardTask(root, { id: "sse-task", title: "SSE", status: "needs_human" });
   const jobsDir = path.join(root, "controller-jobs");
-  const ui = createUiServer({ projectRoot: root, jobsDir });
+  let ui;
+  try {
+    ui = await startUiServer({ projectRoot: root, jobsDir, port: 0 });
+  } catch (error) {
+    if (!["EPERM", "EACCES"].includes(error.code)) throw error;
+    t.diagnostic(`回环端口受限（${error.code}），使用内存双工流验证 SSE。`);
+    ui = createUiServer({ projectRoot: root, jobsDir });
+  }
+  let output = "";
+  const base = ui.port && `http://127.0.0.1:${ui.port}`;
+  const { socket, text } = base ? {
+    socket: http.get(`${base}/api/events`, (response) => {
+      assert.equal(response.statusCode, 200);
+      response.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+    }),
+    text: () => output,
+  } : openHttpStream(ui.server, "/api/events", { keepOpen: true });
   t.after(async () => {
+    socket.destroy();
     await ui.stop();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const { socket, text } = openHttpStream(ui.server, "/api/events", { keepOpen: true });
-  t.after(() => socket.destroy());
   await until(() => text().includes('"type":"connected"'));
+  const eventsSince = (index) => sseEvents(text()).slice(index);
   const endpoint = `/api/tasks/${task.id}/timeline`;
-  const request = (url, method = "GET", body, headers) =>
-    memoryHttp(ui.server, url, { method, headers, body: body && JSON.stringify(body) });
+  const request = (url, method = "GET", body, headers) => {
+    const options = { method, headers, body: body && JSON.stringify(body) };
+    return base ? fetch(base + url, options) : memoryHttp(ui.server, url, options);
+  };
 
   const jobFile = path.join(jobsDir, "job-a.json");
+  const beforeJob = sseEvents(text()).length;
   writeJson(jobFile, { jobId: "job-a", taskId: task.id, status: "running", stagePhase: "coding",
     tailEvents: ["step 1"], createdAt: new Date().toISOString() });
-  await until(() => text().includes("event: job_delta"));
-  assert.doesNotMatch(text(), /event: (?:timeline_delta|board_changed)/);
+  await until(() => eventsSince(beforeJob).some(({ type }) => type === "job_delta"));
+  assert.deepEqual(eventsSince(beforeJob).map(({ type, taskIds }) => [type, taskIds]), [["job_delta", [task.id]]]);
 
-  const stored = await request(endpoint, "POST", { phase: "review", status: "running", title: "Check the patch" });
+  const beforeStage = sseEvents(text()).length;
+  const stored = await request(`/api/tasks/${task.id.toUpperCase()}/timeline`, "POST", {
+    phase: "review", status: "running", title: "Check the patch",
+  });
   assert.equal(stored.status, 200);
   const stage = await stored.json();
   const event = await request(endpoint, "POST", { stageId: stage.id, event: "Read changed files" });
   assert.equal(event.status, 200);
-  await until(() => text().includes("event: timeline_delta"));
-  assert.doesNotMatch(text(), /event: board_changed/);
+  await until(() => eventsSince(beforeStage).some(({ type }) => type === "timeline_delta"));
+  assert.ok(eventsSince(beforeStage).every(({ type, taskIds }) =>
+    type === "timeline_delta" && taskIds?.length === 1 && taskIds[0] === task.id));
 
-  fs.writeFileSync(path.join(root, ".duoship", "artifacts", task.id, "sample.html"), "<h1>Fixture</h1>");
+  const beforeArtifact = sseEvents(text()).length;
+  const artifactPath = path.join(root, ".duoship", "artifacts");
+  const otherTask = path.join(artifactPath, "separate-task");
+  fs.mkdirSync(otherTask);
+  fs.writeFileSync(path.join(otherTask, "sample.html"), "<h1>Fixture</h1>");
+  await until(() => eventsSince(beforeArtifact).some(({ type, taskIds }) =>
+    type === "timeline_delta" && taskIds?.includes("separate-task")));
+  assert.ok(eventsSince(beforeArtifact).filter(({ type }) => type === "timeline_delta")
+    .every(({ taskIds }) => taskIds?.every((id) => [task.id, "separate-task"].includes(id))));
+  fs.writeFileSync(path.join(artifactPath, task.id, "sample.html"), "<h1>Fixture</h1>");
   const artifact = await request(`/api/artifacts/${task.id}/sample.html`);
-  assert.match(artifact.raw, /Content-Security-Policy: sandbox/);
+  if (base) assert.match(artifact.headers.get("Content-Security-Policy"), /^sandbox/);
+  else assert.match(artifact.raw, /Content-Security-Policy: sandbox/);
   const before = await request(endpoint);
   assert.equal(before.status, 200);
   assert.deepEqual((await before.json()).stages.map(({ phase }) => phase), ["plan", "coding", "review"]);
 
   const origin = await request(endpoint, "POST", { phase: "land" }, { Origin: "http://example.invalid" });
   assert.equal(origin.status, 403);
-  assert.equal((await request(endpoint, "GET", undefined, { Host: "example.invalid" })).status, 403);
+  // 使用可保留原始 Host 的连接测试拒绝规则，fetch 会替换该请求头。
+  assert.equal((await memoryHttp(ui.server, endpoint, { headers: { Host: "example.invalid" } })).status, 403);
   assert.equal((await request("/api/tasks/%2e%2e%2fescaped/timeline")).status, 400);
 
+  const beforeRework = sseEvents(text()).length;
   const rework = await request(`/api/tasks/${task.id}/rework`, "POST", { note: "Check keyboard navigation", lang: "zh-CN" });
   assert.equal(rework.status, 200);
   assert.equal((await rework.json()).task.status, "coding");
-  await until(() => text().includes("event: board_changed"));
+  await until(() => eventsSince(beforeRework).some(({ type }) => type === "board_changed"));
   const persisted = await (await request(endpoint)).json();
   assert.equal(persisted.stages.at(-1).events[0].text, "Check keyboard navigation");
   assert.equal(persisted.stages.filter(({ phase }) => phase === "review").length, 2);
 
-  const checkpoint = text().length;
+  const checkpoint = sseEvents(text()).length;
   writeJson(path.join(root, ".duoship", "qa-matrix.json"), { version: 1, targets: [] });
-  await until(() => text().slice(checkpoint).includes("event: board_changed"));
+  await until(() => eventsSince(checkpoint).some(({ type }) => type === "board_changed"));
 });

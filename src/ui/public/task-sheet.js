@@ -27,7 +27,7 @@ export function createTaskSheet(root, options) {
   const revisionActions = element("div", "action-bar");
   const submit = button("", "btn btn-primary");
   submit.type = "submit";
-  const cancel = button("", "btn btn-ghost");
+  const cancel = button("", "btn btn-dismiss");
   revisionActions.append(submit, cancel);
   revision.append(noteLabel, revisionActions);
   revision.hidden = true;
@@ -67,7 +67,7 @@ export function createTaskSheet(root, options) {
     const available = [...root.querySelectorAll("[data-full-image]")];
     const visible = available.filter((node) => node === trigger || !node.closest("[hidden],details:not([open])"));
     const images = visible.map((node) => ({ src: node.dataset.fullImage, label: node.dataset.imageLabel }));
-    lightbox.open(images, images[visible.indexOf(trigger)]);
+    lightbox.open(images, images[visible.indexOf(trigger)], trigger);
   }
 
   const viewOptions = { t, lang, formatStep, resolveUrl, openGallery: gallery };
@@ -135,11 +135,10 @@ export function createTaskSheet(root, options) {
         if (qa?.targets?.length) append("workbench.export", "ghost", () => act("export"));
       } else if (canRevise && !revisionOpen) {
         append("workbench.respond", "secondary", showRevision, false);
+      } else if (continuation && status === "coding" && !challengeActive) {
+        append("workbench.copyResume", "secondary", () => act("copy", continuation));
       } else if (isDev() && status !== "needs_human" && !revisionOpen) {
         append("workbench.copyResume", "ghost", () => act("resume"));
-      }
-      if (continuation && status === "coding" && !challengeActive) {
-        append("workbench.copyResume", "secondary", () => act("copy", continuation));
       }
 
       const message = task.archived || status === "backlog" || status === "shipped" ? ""

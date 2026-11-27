@@ -129,7 +129,9 @@ function applyViewMode() {
   shell.classList.toggle("mode-simple", !isDevMode());
   shell.classList.toggle("mode-dev", isDevMode());
   document.querySelectorAll(".mode-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.viewMode === state.viewMode);
+    const active = btn.dataset.viewMode === state.viewMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
   });
 }
 

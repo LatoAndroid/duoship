@@ -1,6 +1,7 @@
 export const DICT = {
   "zh-CN": {
     "viewMode.simple": "简洁",
+    "viewMode.dev": "开发者",
     "status.live": "实时同步",
     "status.demo": "演示模式",
     "action.refresh": "刷新状态",
@@ -24,7 +25,7 @@ export const DICT = {
     "archive.toggle": "已归档",
     "archive.title": "已归档任务",
     "archive.empty": "还没有已归档的任务。已完成的任务可以一键归档保持首页整洁，文件仍完整保留在 Git 中。",
-    "stream.viewTask": "查看实时详情 →",
+    "stream.viewTask": "查看详情",
     "preview.heading": "阶段预览截图",
     "qaLevel.L0": "快速自检（仅自动测试）",
     "qaLevel.L1": "本机验收（当前电脑）",
@@ -180,6 +181,7 @@ export const DICT = {
   },
   "en-US": {
     "viewMode.simple": "Simple",
+    "viewMode.dev": "Dev",
     "status.live": "Live",
     "status.demo": "Demo",
     "action.refresh": "Refresh",
@@ -203,7 +205,7 @@ export const DICT = {
     "archive.toggle": "Archived",
     "archive.title": "Archived Tasks",
     "archive.empty": "No archived tasks yet. Archive shipped items anytime to keep your board clean while preserving full Git history.",
-    "stream.viewTask": "Inspect live progress →",
+    "stream.viewTask": "Inspect",
     "preview.heading": "Mid-Flow Preview Snapshots",
     "qaLevel.L0": "Quick Check (Automated only)",
     "qaLevel.L1": "Local Check (This device)",
