@@ -13,9 +13,7 @@ import {
   archiveShippedTasks,
   createBoardTask,
   deleteBoardTask,
-  getArchiveDir,
   getBoardTask,
-  getTasksDir,
   listArchivedTasks,
   listBoardTasks,
   restoreBoardTask,
@@ -23,6 +21,7 @@ import {
 } from "../core/board.mjs";
 import { listBuiltinAdapters } from "../core/adapters.mjs";
 import {
+  assertSafeBasename,
   getDefaultArtifactsRoot,
   getHomeStateDir,
   getNodeTokenPath,
@@ -30,8 +29,12 @@ import {
   loadMeshConfig,
   loadProjectConfig,
   loadQaMatrixConfig,
+  readJsonIfExists,
   saveAgentSettings,
 } from "../core/config.mjs";
+import {
+  appendTimelineStage, buildTaskTimeline, listTimelinePreviews, mutateTaskTimeline,
+} from "../core/timeline.mjs";
 import { detectCliDefaultModels } from "../core/detect.mjs";
 import { listPersistedJobs } from "../core/runner.mjs";
 import {
@@ -47,6 +50,7 @@ import {
   listTaskWorkspaces,
 } from "../core/worktree.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
+import { taskBlockers } from "./public/task-state.js";
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "public");
 
@@ -147,12 +151,12 @@ function serveFile(res, filePath, extraHeaders = {}) {
   res.end(buf);
 }
 
-export function startUiServer({
+export function createUiServer({
   projectRoot,
   host = "127.0.0.1",
-  port = 4600,
   demo = false,
   token = "",
+  jobsDir = path.join(getHomeStateDir(), "controller-jobs"),
 } = {}) {
   const requireAuth = !isLoopbackHost(host);
   const resolvedToken =
@@ -175,64 +179,112 @@ export function startUiServer({
   }
   const sseClients = new Set();
   const watchers = [];
+  const pending = new Map();
 
-  function broadcastUpdate(reason = "change") {
-    const payload = `data: ${JSON.stringify({ type: "refresh", reason, ts: Date.now() })}\n\n`;
+  function broadcastUpdate(type, taskIds = null) {
+    const payload = `event: ${type}\ndata: ${JSON.stringify({ type, taskIds, ts: Date.now() })}\n\n`;
     for (const res of sseClients) {
+      if (!res.destroyed && !res.writableEnded) res.write(payload);
+    }
+  }
+
+  function scheduleBroadcast(type, taskId) {
+    const change = pending.get(type) || { ids: new Set(), all: false };
+    clearTimeout(change.timer);
+    if (taskId) change.ids.add(taskId);
+    else change.all = true;
+    change.timer = setTimeout(() => {
+      pending.delete(type);
+      broadcastUpdate(type, change.all ? null : [...change.ids]);
+    }, 200);
+    pending.set(type, change);
+  }
+
+  // 目录可能在服务启动后才创建，先监听最近的已存在父目录，再切换到目标目录。
+  function watchDirectory(target, { recursive = false, onChange }) {
+    let watcher;
+    let watchedDir;
+    let fallback;
+    let snapshot = directorySnapshot();
+    function directorySnapshot(dir = target, relative = "", entries = new Map()) {
       try {
-        res.write(payload);
-      } catch {
-        sseClients.delete(res);
+        for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (item.name.startsWith(".") || item.isSymbolicLink()) continue;
+          const absolute = path.join(dir, item.name);
+          const name = path.join(relative, item.name);
+          const stat = fs.statSync(absolute, { throwIfNoEntry: false });
+          if (!stat) continue;
+          entries.set(name, `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`);
+          if (recursive && item.isDirectory()) directorySnapshot(absolute, name, entries);
+        }
+      } catch (error) {
+        if (!["ENOENT", "EACCES", "EPERM"].includes(error.code)) throw error;
       }
+      return entries;
     }
-  }
-
-  let debounceTimer = null;
-  function scheduleBroadcast(reason) {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => broadcastUpdate(reason), 250);
-  }
-
-  const jobsDir = path.join(getHomeStateDir(), "controller-jobs");
-  for (const watchDir of [
-    getTasksDir(projectRoot),
-    getArchiveDir(projectRoot),
-    getDefaultArtifactsRoot(projectRoot),
-    jobsDir,
-  ]) {
-    if (fs.existsSync(watchDir)) {
+    function usePolling() {
+      watcher?.close();
+      watcher = undefined;
+      if (fallback) return;
+      fallback = setInterval(() => {
+        const next = directorySnapshot();
+        for (const [name, version] of next) if (snapshot.get(name) !== version) onChange(name);
+        for (const name of snapshot.keys()) if (!next.has(name)) onChange(name);
+        snapshot = next;
+      }, 400);
+    }
+    function arm() {
+      let dir = target;
+      while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
+      if (dir === watchedDir && watcher) return;
+      watcher?.close();
       try {
-        const w = fs.watch(watchDir, { recursive: process.platform !== "linux" }, () =>
-          scheduleBroadcast(watchDir === jobsDir ? "jobs" : "fs")
-        );
-        watchers.push(w);
+        watcher = fs.watch(dir, { recursive: dir === target && recursive }, (event, name) => {
+          if (dir === target || !name || name === path.relative(dir, target).split(path.sep)[0]) {
+            onChange(dir === target ? name : null);
+            if (event === "rename") arm();
+          }
+        });
+        watchedDir = dir;
+        watcher.on("error", usePolling);
       } catch {
-        // fs.watch optional
+        usePolling();
       }
     }
+    arm();
+    watchers.push(() => {
+      watcher?.close();
+      clearInterval(fallback);
+    });
   }
 
-  function listTaskPreviews(taskId) {
-    try {
-      const previewDir = path.resolve(getDefaultArtifactsRoot(projectRoot), taskId, "_preview");
-      if (!isPathInside(getDefaultArtifactsRoot(projectRoot), previewDir) || !fs.existsSync(previewDir)) {
-        return [];
+  const configDir = path.resolve(projectRoot, ".duoship");
+  watchDirectory(path.resolve(jobsDir), { onChange(name) {
+    if (name && !name.endsWith(".json")) return;
+    let taskId;
+    if (name) {
+      try {
+        taskId = readJsonIfExists(path.join(jobsDir, assertSafeBasename(name)), null)?.taskId;
+      } catch {
+        // 旧执行器可能仍在写入，使用通用通知。
       }
-      return fs
-        .readdirSync(previewDir)
-        .filter((f) => /\.(png|jpe?g|webp|gif)$/i.test(f))
-        .sort()
-        .map((f) => ({
-          name: f,
-          url: `/api/artifacts/${encodeURIComponent(taskId)}/_preview/${encodeURIComponent(f)}`,
-        }));
-    } catch {
-      return [];
     }
-  }
+    scheduleBroadcast("job_delta", taskId);
+  } });
+  watchDirectory(getDefaultArtifactsRoot(projectRoot), { recursive: true, onChange(name) {
+    if (name?.split(/[\\/]/).some((part) => part.startsWith("."))) return;
+    const taskId = name?.split(/[\\/]/)[0];
+    if (taskId !== "_baselines") scheduleBroadcast("timeline_delta", taskId);
+  } });
+  watchDirectory(path.join(configDir, "board"), { recursive: true, onChange(name) {
+    if (!name || /^(tasks|archive)(?:[\\/]|$)/.test(name)) scheduleBroadcast("board_changed");
+  } });
+  watchDirectory(configDir, { onChange(name) {
+    if (!name || ["project.json", "qa-matrix.json"].includes(name)) scheduleBroadcast("board_changed");
+  } });
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const url = new URL(req.url || "/", "http://localhost");
     const pathname = url.pathname;
 
     // Protect all API routes: DNS-rebinding Host check on loopback, Origin check on mutations, Bearer token when non-loopback.
@@ -261,7 +313,7 @@ export function startUiServer({
         });
         res.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
         sseClients.add(res);
-        req.on("close", () => sseClients.delete(res));
+        res.on("close", () => sseClients.delete(res));
         return;
       }
 
@@ -270,7 +322,7 @@ export function startUiServer({
         const qaMatrix = loadQaMatrixConfig(projectRoot);
         const tasks = listBoardTasks(projectRoot);
         const archivedTasks = listArchivedTasks(projectRoot);
-        const worktrees = listTaskWorkspaces(projectRoot);
+        const worktrees = url.searchParams.get("summary") === "1" ? [] : listTaskWorkspaces(projectRoot);
         const qaCases = listQaCases(projectRoot);
         const mesh = loadMeshConfig();
         const liveJobs = listPersistedJobs(jobsDir, { limit: 25 });
@@ -291,7 +343,13 @@ export function startUiServer({
       }
 
       if (req.method === "GET" && pathname === "/api/jobs") {
-        return sendJson(res, 200, { jobs: listPersistedJobs(jobsDir, { limit: 30 }) });
+        if (url.searchParams.get("active") !== "1") {
+          return sendJson(res, 200, { jobs: listPersistedJobs(jobsDir, { limit: 30 }) });
+        }
+        const all = listPersistedJobs(jobsDir, { limit: Infinity });
+        const active = new Set(listBoardTasks(projectRoot).map((task) => task.id));
+        return sendJson(res, 200, { jobs: all.filter((job, index) =>
+          index < 30 || (active.has(job.taskId) && ["queued", "running", "canceling"].includes(job.status))) });
       }
 
       if (req.method === "POST" && pathname === "/api/tasks/archive-shipped") {
@@ -300,7 +358,7 @@ export function startUiServer({
           olderThanDays: Number(body.olderThanDays || 0),
           lang: body.lang || "",
         });
-        broadcastUpdate("tasks-archived");
+        scheduleBroadcast("board_changed");
         return sendJson(res, 200, out);
       }
 
@@ -317,7 +375,7 @@ export function startUiServer({
         if (req.method === "PUT") {
           const body = await readJsonBody(req);
           const saved = saveAgentSettings(projectRoot, body);
-          broadcastUpdate("models-updated");
+          scheduleBroadcast("board_changed");
           return sendJson(res, 200, {
             ...saved,
             detectedDefaults: detectCliDefaultModels(),
@@ -338,7 +396,7 @@ export function startUiServer({
           ...body,
           createdByNode: mesh.self,
         });
-        broadcastUpdate("task-created");
+        scheduleBroadcast("board_changed");
         return sendJson(res, 201, created);
       }
 
@@ -353,20 +411,29 @@ export function startUiServer({
         if (req.method === "PATCH") {
           const body = await readJsonBody(req);
           const updated = updateBoardTask(projectRoot, taskId, body);
-          broadcastUpdate("task-updated");
+          scheduleBroadcast("board_changed");
           return sendJson(res, 200, updated);
         }
         if (req.method === "DELETE") {
           const ok = deleteBoardTask(projectRoot, taskId);
-          broadcastUpdate("task-deleted");
+          scheduleBroadcast("board_changed");
           return sendJson(res, ok ? 200 : 404, { deleted: ok });
         }
+      }
+
+      const timelineMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/timeline$/);
+      if (timelineMatch && ["GET", "POST"].includes(req.method)) {
+        const taskId = assertSafeBasename(decodeURIComponent(timelineMatch[1]), "task ID");
+        if (req.method === "GET") return sendJson(res, 200, buildTaskTimeline(projectRoot, taskId, { jobsDir }));
+        const stage = mutateTaskTimeline(projectRoot, taskId, await readJsonBody(req));
+        scheduleBroadcast("timeline_delta", taskId);
+        return sendJson(res, 200, stage);
       }
 
       const diffMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/diff$/);
       if (req.method === "GET" && diffMatch) {
         const taskId = decodeURIComponent(diffMatch[1]);
-        const previews = listTaskPreviews(taskId);
+        const previews = listTimelinePreviews(projectRoot, taskId);
         try {
           const diff = getTaskWorkspaceDiff(projectRoot, taskId, {
             full: url.searchParams.get("full") === "1",
@@ -382,7 +449,7 @@ export function startUiServer({
         const taskId = decodeURIComponent(archMatch[1]);
         const body = await readJsonBody(req);
         const archived = archiveBoardTask(projectRoot, taskId, { lang: body.lang || "" });
-        broadcastUpdate("task-archived");
+        scheduleBroadcast("board_changed");
         return sendJson(res, 200, archived);
       }
 
@@ -391,7 +458,7 @@ export function startUiServer({
         const taskId = decodeURIComponent(restoreMatch[1]);
         const body = await readJsonBody(req);
         const restored = restoreBoardTask(projectRoot, taskId, { lang: body.lang || "" });
-        broadcastUpdate("task-restored");
+        scheduleBroadcast("board_changed");
         return sendJson(res, 200, restored);
       }
 
@@ -416,10 +483,29 @@ export function startUiServer({
         const taskId = decodeURIComponent(landMatch[1]);
         const body = await readJsonBody(req);
         const isZh = String(body.lang || "").startsWith("zh");
-        const result = landTaskWorkspace(projectRoot, taskId, {
-          push: Boolean(body.push),
-          skipReviewGate: Boolean(body.skipReviewGate),
-        });
+        const task = getBoardTask(projectRoot, taskId);
+        if (body.requireReady) {
+          const blockers = task && taskBlockers(task, buildTaskTimeline(projectRoot, taskId, { jobsDir }));
+          if (!task || task.status !== "needs_human" || Object.values(blockers).some(Boolean)) {
+            return sendJson(res, 409, {
+              error: isZh ? "任务状态或验收结果已变化。请检查最新进展后重试。"
+                : "Task status or QA results changed. Review the latest progress before retrying.",
+            });
+          }
+        }
+        const land = appendTimelineStage(projectRoot, taskId, { phase: "land", status: "running" });
+        let result;
+        try {
+          result = landTaskWorkspace(projectRoot, taskId, {
+            push: Boolean(body.push),
+            skipReviewGate: Boolean(body.skipReviewGate),
+          });
+        } catch (error) {
+          appendTimelineStage(projectRoot, taskId, {
+            id: land.id, phase: "land", status: "failed", summary: error.message,
+          });
+          throw error;
+        }
         if (getBoardTask(projectRoot, taskId)) {
           const summary = result.landed.map((l) => `${l.repoId}@${l.baseBranch} (${l.commit})`).join(", ");
           updateBoardTask(projectRoot, taskId, {
@@ -432,7 +518,12 @@ export function startUiServer({
               : `Landed via DuoShip UI (${summary}).`,
           });
         }
-        broadcastUpdate("task-landed");
+        appendTimelineStage(projectRoot, taskId, {
+          id: land.id, phase: "land", status: "passed",
+          summary: "Merged the approved changes.", summaryZh: "已合入通过验收的改动。",
+          commits: Object.fromEntries(result.landed.map((entry) => [entry.repoId, entry.commit])),
+        });
+        scheduleBroadcast("board_changed");
         return sendJson(res, 200, result);
       }
 
@@ -452,7 +543,7 @@ export function startUiServer({
             appendLog: isZh ? "已清理隔离工作区。" : "Worktree cleaned via DuoShip UI.",
           });
         }
-        broadcastUpdate("task-cleaned");
+        scheduleBroadcast("board_changed");
         return sendJson(res, 200, result);
       }
 
@@ -472,14 +563,27 @@ export function startUiServer({
           });
         }
         const note = String(body.note || (isZh ? "工作台打回修改" : "Rework requested from DuoShip UI")).trim();
+        const round = existing.reviewRound + 1;
+        const phase = existing.challengeActive
+          ? ({ coding: "coding", review: "review", testing: "qa" })[existing.status] || "review"
+          : "review";
+        mutateTaskTimeline(projectRoot, taskId, {
+          stage: {
+            id: `revision-${round}`, phase,
+            status: "info", title: "Revision requested", titleZh: "已提出修改意见",
+            round, summary: note,
+          },
+          event: { id: "request", text: note },
+        });
         const updated = updateBoardTask(projectRoot, taskId, {
           status: "coding",
           challengeActive: false,
-          reviewRound: existing.reviewRound + 1,
+          reviewRound: round,
+          forceOverride: Boolean(body.forceOverride),
           lang: body.lang || "",
           appendLog: isZh ? `退回修改：${note}` : `Rework requested: ${note}`,
         });
-        broadcastUpdate("task-rework");
+        scheduleBroadcast("board_changed");
         return sendJson(res, 200, {
           task: updated,
           reworkPrompt: isZh
@@ -503,7 +607,8 @@ export function startUiServer({
         const rel = decodeURIComponent(pathname.slice("/api/artifacts/".length)).replace(/\\/g, "/");
         const root = path.resolve(getDefaultArtifactsRoot(projectRoot));
         const full = path.resolve(root, rel);
-        if (!isPathInside(root, full) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+        if (!isPathInside(root, full) || !fs.existsSync(full) || !fs.statSync(full).isFile() ||
+          !isPathInside(fs.realpathSync(root), fs.realpathSync(full))) {
           return sendJson(res, 404, { error: "Artifact not found" });
         }
         const ext = path.extname(full).toLowerCase();
@@ -530,19 +635,28 @@ export function startUiServer({
     }
   });
 
-  return new Promise((resolve) => {
-    server.listen(port, host, () => {
-      const addr = server.address();
-      resolve({
-        server,
-        host,
-        port: typeof addr === "object" && addr ? addr.port : port,
-        stop() {
-          for (const w of watchers) w.close();
-          for (const res of sseClients) res.end();
-          return new Promise((r) => server.close(() => r()));
-        },
-      });
+  return {
+    server,
+    async stop() {
+      for (const close of watchers) close();
+      for (const change of pending.values()) clearTimeout(change.timer);
+      pending.clear();
+      for (const res of sseClients) res.end();
+      if (server.listening) await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+export function startUiServer({ port = 4600, host = "127.0.0.1", ...options } = {}) {
+  const ui = createUiServer({ host, ...options });
+  return new Promise((resolve, reject) => {
+    ui.server.once("error", reject);
+    ui.server.listen(port, host, () => {
+      ui.server.removeListener("error", reject);
+      resolve();
     });
+  }).then(() => ({ ...ui, host, port: ui.server.address().port }), async (error) => {
+    await ui.stop();
+    throw error;
   });
 }

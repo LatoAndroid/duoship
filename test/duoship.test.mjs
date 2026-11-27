@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { Duplex } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -48,7 +50,9 @@ import {
   tagReleaseAcrossRepos,
 } from "../src/core/worktree.mjs";
 import { createPeerNodeServer } from "../src/mesh/node-server.mjs";
-import { startUiServer } from "../src/ui/server.mjs";
+import { appendTimelineEvent, appendTimelineStage, attachTimelineMedia, buildTaskTimeline } from "../src/core/timeline.mjs";
+import { createJobRunner } from "../src/core/runner.mjs";
+import { createUiServer, startUiServer } from "../src/ui/server.mjs";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BIN = path.join(PKG_ROOT, "bin", "duoship.mjs");
@@ -63,6 +67,48 @@ const TINY_GIF = Buffer.from(
   "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
   "base64"
 );
+
+// 内存双工流仍经过 Node 的 HTTP 解析器和生产请求处理器，便于在禁用端口的沙箱中验证。
+function openHttpStream(server, url, { method = "GET", headers = {}, body, keepOpen = false } = {}) {
+  let response = "";
+  const socket = new Duplex({
+    read() {},
+    write(chunk, _encoding, done) {
+      response += chunk.toString("utf8");
+      done();
+    },
+  });
+  const payload = body || "";
+  const requestHeaders = { Host: "127.0.0.1", Connection: keepOpen ? "keep-alive" : "close", ...headers };
+  if (payload) requestHeaders["Content-Length"] = Buffer.byteLength(payload);
+  const header = Object.entries(requestHeaders).map(([key, value]) => `${key}: ${value}`).join("\r\n");
+  server.emit("connection", socket);
+  socket.push(`${method} ${url} HTTP/1.1\r\n${header}\r\n\r\n${payload}`);
+  return { socket, text: () => response };
+}
+
+async function memoryHttp(server, url, options) {
+  const { socket, text } = openHttpStream(server, url, options);
+  try {
+    await until(() => socket.destroyed || socket.writableEnded);
+    const output = text();
+    return {
+      status: Number(output.match(/^HTTP\/1.1 (\d{3})/)?.[1]),
+      json: async () => JSON.parse(output.slice(output.indexOf("\r\n\r\n") + 4)),
+      raw: output,
+    };
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function until(condition, waitMs = 3500) {
+  const timeout = Date.now() + waitMs;
+  while (!condition()) {
+    if (Date.now() > timeout) throw new Error("等待测试条件超时");
+    await delay(20);
+  }
+}
 
 function runGitChecked(cwd, args) {
   const res = spawnSync(GIT_BIN, ["-C", cwd, ...args], { encoding: "utf8" });
@@ -274,7 +320,7 @@ test("adapters, model selection, reasoning effort, and project model settings", 
   }
 });
 
-test("polyrepo worktree create, sibling drift detection, sensitive history guard, merge rollback, land, and tag-release", () => {
+test("polyrepo worktree create, sibling drift detection, sensitive history guard, merge rollback, land, and tag-release", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-wt-test-"));
   try {
     const { root, origins } = initMockPolyrepo(tmp);
@@ -346,8 +392,36 @@ test("polyrepo worktree create, sibling drift detection, sensitive history guard
     });
     assert.equal(verdict.verdict, "PASS");
 
-    const landRes = landTaskWorkspace(root, "t1-feature", { push: true, workspacesRoot: wsRoot });
-    assert.equal(landRes.landed[0].commits, 1);
+    const candidate = createBoardTask(root, { id: "t1-feature", title: "Land fixture", status: "needs_human" });
+    assert.equal(candidate.id, "t1-feature");
+    const ui = createUiServer({ projectRoot: root, jobsDir: path.join(tmp, "jobs") });
+    const previousRoot = process.env.DUOSHIP_WORKSPACES_ROOT;
+    process.env.DUOSHIP_WORKSPACES_ROOT = wsRoot;
+    try {
+      ingestQaRun(root, { taskId: candidate.id, targetId: "local",
+        cases: [{ id: "smoke", title: "Smoke check", status: "fail" }],
+      });
+      const endpoint = `/api/tasks/${candidate.id}/land`;
+      const attempt = () => memoryHttp(ui.server, endpoint, {
+        method: "POST", body: JSON.stringify({ requireReady: true, push: true }),
+      });
+      assert.equal((await attempt()).status, 409);
+      assert.equal(getBoardTask(root, candidate.id).status, "needs_human");
+      ingestQaRun(root, { taskId: candidate.id, targetId: "local",
+        cases: [{ id: "smoke", title: "Smoke check", status: "pass" }],
+      });
+      const landed = await attempt();
+      assert.equal(landed.status, 200, landed.raw);
+      assert.equal((await landed.json()).landed[0].commits, 1);
+      assert.equal(getBoardTask(root, candidate.id).status, "shipped");
+      const stages = buildTaskTimeline(root, candidate.id, { jobsDir: path.join(tmp, "jobs") }).stages;
+      assert.equal(stages.find(({ phase }) => phase === "review").verdict, "PASS");
+      assert.equal(stages.find(({ phase }) => phase === "land").status, "passed");
+    } finally {
+      await ui.stop();
+      if (previousRoot === undefined) delete process.env.DUOSHIP_WORKSPACES_ROOT;
+      else process.env.DUOSHIP_WORKSPACES_ROOT = previousRoot;
+    }
     assert.equal(fs.existsSync(m1.taskDir), false);
     assert.ok(fs.existsSync(path.join(root, "app-desktop", "new-file.js")));
     const remoteBranches = runGitChecked(path.join(origins, "app-desktop.git"), ["branch"]);
@@ -553,7 +627,7 @@ test("board CRUD, 2-round circuit breaker, QA matrix routing, traversal blocks &
   }
 });
 
-test("Peer Node enforces sandbox ceiling & Web UI persists model settings via /api/settings/models", async () => {
+test("Peer Node enforces sandbox ceiling & Web UI persists model settings via /api/settings/models", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-http-test-"));
   const { root } = initMockPolyrepo(tmp);
   const token = "a".repeat(32);
@@ -566,12 +640,21 @@ test("Peer Node enforces sandbox ceiling & Web UI persists model settings via /a
     defaultSandbox: "workspace-write",
     stateDir: path.join(tmp, "node-state"),
   });
-  const uiSrv = await startUiServer({ projectRoot: root, host: "127.0.0.1", port: 0 });
-  const nodeAddr = await nodeSrv.start();
-
+  let uiSrv;
+  let nodeAddr;
   try {
-    // Peer node blocks sandbox escalation above node ceiling
-    const escResp = await fetch(`http://127.0.0.1:${nodeAddr.port}/jobs`, {
+    uiSrv = await startUiServer({ projectRoot: root, host: "127.0.0.1", port: 0 });
+    nodeAddr = await nodeSrv.start();
+  } catch (error) {
+    if (error.code !== "EPERM" && error.code !== "EACCES") throw error;
+    t.diagnostic(`回环端口受限（${error.code}），使用内存双工流验证相同 HTTP 处理器。`);
+    uiSrv = createUiServer({ projectRoot: root });
+  }
+  const request = (owner, address, url, options) => address
+    ? fetch(`http://127.0.0.1:${address.port}${url}`, options)
+    : memoryHttp(owner.server, url, options);
+  try {
+    const escResp = await request(nodeSrv, nodeAddr, "/jobs", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -584,8 +667,7 @@ test("Peer Node enforces sandbox ceiling & Web UI persists model settings via /a
     assert.match(escBody.error, /Sandbox escalation blocked/i);
 
     // Web UI GET & PUT /api/settings/models
-    const uiBase = `http://127.0.0.1:${uiSrv.port}`;
-    const putResp = await fetch(`${uiBase}/api/settings/models`, {
+    const putResp = await request(uiSrv, uiSrv.port ? uiSrv : null, "/api/settings/models", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -600,7 +682,7 @@ test("Peer Node enforces sandbox ceiling & Web UI persists model settings via /a
     assert.equal(putData.roles.executor.model, "gpt-5.4");
     assert.equal(putData.roles.reviewer.adapter, "antigravity-subagent");
 
-    const getResp = await fetch(`${uiBase}/api/settings/models`);
+    const getResp = await request(uiSrv, uiSrv.port ? uiSrv : null, "/api/settings/models");
     assert.equal(getResp.status, 200);
     const getData = await getResp.json();
     assert.equal(getData.roles.executor.model, "gpt-5.4");
@@ -732,6 +814,14 @@ console.log(JSON.stringify({ type: "turn.completed", message: msg }));
     assert.ok(names.has("duoship_review_record"));
     assert.ok(names.has("duoship_agent_start"));
     assert.ok(names.has("duoship_qa_export"));
+    assert.ok(names.has("duoship_timeline_append"));
+    const append = await rpc(26, "tools/call", {
+      name: "duoship_timeline_append",
+      arguments: { task_id: "rpc-timeline", phase: "review", status: "passed", title: "Reviewed", event: "Checked the patch." },
+    });
+    const stage = JSON.parse(append.result.content[0].text);
+    assert.equal(stage.phase, "review");
+    assert.equal(stage.events[0].text, "Checked the patch.");
 
     // Configure executor exact model via MCP & verify agent_start picks it up automatically!
     const modelSetRes = await rpc(25, "tools/call", {
@@ -753,12 +843,16 @@ console.log(JSON.stringify({ type: "turn.completed", message: msg }));
         target: "local",
         cwd: path.join(root, "app-desktop"),
         prompt: "TRIGGER_CHALLENGE inspect contract",
+        stage_phase: "review",
+        stage_title: "Review fixture",
         wait_seconds: 10,
       },
     });
     const p1 = JSON.parse(startRes.result.content[0].text);
     assert.equal(p1.status, "completed");
     assert.equal(p1.challengeDetected, true);
+    assert.equal(p1.stagePhase, "review");
+    assert.equal(p1.stageTitle, "Review fixture");
     assert.equal(p1.model, "gpt-5.3-codex");
     assert.equal(p1.reasoningEffort, "high");
     assert.equal(p1.sessionId, "thr-mcp-001");
@@ -781,4 +875,147 @@ console.log(JSON.stringify({ type: "turn.completed", message: msg }));
     child.kill("SIGTERM");
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("时间线完整保留两轮作业、盲审与验收证据，并合并持久化阶段", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-timeline-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const task = createBoardTask(root, { id: "timeline-task", title: "Timeline stages" });
+  const jobsDir = path.join(root, "jobs");
+  const artifacts = path.join(root, ".duoship", "artifacts", task.id);
+  const at = (minute) => new Date(Date.parse(task.createdAt) + minute * 60000).toISOString();
+  const job = (jobId, phase, minute, rest = {}) => ({
+    jobId, taskId: task.id, status: "completed", stagePhase: phase,
+    startedAt: at(minute), finishedAt: at(minute + 1), tailEvents: ["first", "last"], ...rest,
+  });
+  writeJson(path.join(jobsDir, "z.json"), job("coding1", "coding", 1));
+  writeJson(path.join(jobsDir, "a.json"), job("review1", "review", 3));
+  writeJson(path.join(jobsDir, "b.json"), job("coding2", "coding", 6, { tailEventSeq: 121 }));
+  writeJson(path.join(jobsDir, "b-copy.json"), job("coding2", "coding", 6, { tailEventSeq: 121 }));
+  writeJson(path.join(jobsDir, "c.json"), job("review2", "review", 8));
+  writeJson(path.join(jobsDir, "other.json"), job("other", "plan", 1, { taskId: "other-task" }));
+  fs.writeFileSync(path.join(jobsDir, "partial.json"), "{", "utf8");
+  const stage = appendTimelineStage(root, task.id, {
+    id: "coding-two", jobId: "coding2", phase: "coding", status: "running", title: "Second pass",
+  });
+  appendTimelineEvent(root, task.id, { stageId: stage.id }, "Checked the fix");
+  fs.mkdirSync(path.join(artifacts, "_preview"));
+  fs.writeFileSync(path.join(artifacts, "_preview", "attached.png"), TINY_PNG);
+  fs.writeFileSync(path.join(artifacts, "_preview", "gallery.png"), TINY_PNG);
+  const media = `/api/artifacts/${task.id}/_preview/attached.png`;
+  attachTimelineMedia(root, task.id, { stageId: stage.id }, media);
+  assert.throws(() => attachTimelineMedia(root, task.id, { stageId: stage.id }, "javascript:alert(1)"), /artifacts|HTTP/);
+
+  const run = {
+    taskId: task.id, targetId: "local", startedAt: at(4), finishedAt: at(5),
+    cases: [{ id: "flow", title: "User flow", status: "fail", screenshots: ["shot.png"] }],
+  };
+  fs.writeFileSync(path.join(root, "shot.png"), TINY_PNG);
+  ingestQaRun(root, run, { sourceDir: root });
+  fs.writeFileSync(path.join(root, "shot.png"), Buffer.concat([TINY_PNG, Buffer.from("round2")]));
+  ingestQaRun(root, { ...run, startedAt: at(9), finishedAt: at(10),
+    cases: [{ ...run.cases[0], status: "pass", assertions: ["Changes verified"] }],
+  }, { sourceDir: root });
+  appendTimelineStage(root, task.id, { phase: "review", status: "passed", verdict: "PASS", startedAt: at(8.5) });
+
+  const { stages, previews, qa } = buildTaskTimeline(root, task.id, { jobsDir });
+  assert.deepEqual(stages.map(({ phase }) => phase), ["plan", "coding", "review", "qa", "coding", "review", "review", "qa"]);
+  assert.deepEqual(stages.filter(({ phase }) => phase === "coding").map(({ round }) => round), [1, 2]);
+  assert.deepEqual(stages.filter(({ phase }) => phase === "qa").map(({ status }) => status), ["failed", "passed"]);
+  const previousShot = stages.find(({ phase }) => phase === "qa").media[0].url.replace("/api/artifacts/", "");
+  assert.deepEqual(fs.readFileSync(path.join(root, ".duoship", "artifacts", previousShot)), TINY_PNG);
+  assert.equal(stages.filter(({ jobId }) => jobId === "coding2").length, 1);
+  const second = stages.find(({ jobId }) => jobId === "coding2");
+  assert.equal(second.title, "Second pass");
+  assert.equal(second.status, "passed");
+  assert.deepEqual(second.events.map(({ seq, source }) => [seq, source]), [[120, undefined], [121, undefined], [1, "notes"]]);
+  assert.equal(second.media[0].url, media);
+  assert.deepEqual(previews.map(({ name }) => name), ["gallery.png"]);
+  assert.equal(qa.summary.pass, 1);
+  assert.deepEqual(fs.readdirSync(artifacts).filter((name) => name.startsWith(".")), []);
+
+  const cmd = spawnSync(process.execPath, [CLI_BIN, "timeline", "append", "--task", task.id,
+    "--phase", "land", "--status", "passed", "--title", "Merged"], {
+    env: { ...process.env, DUOSHIP_PROJECT_ROOT: root }, encoding: "utf8",
+  });
+  assert.equal(cmd.status, 0, cmd.stderr);
+  assert.equal(JSON.parse(cmd.stdout).title, "Merged");
+  assert.equal(buildTaskTimeline(root, task.id, { jobsDir }).stages.some(({ phase }) => phase === "land"), true);
+});
+
+test("执行器留存 120 条日志，静默中的作业仍写出实时步骤", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-tail-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const runner = createJobRunner({
+    stateDir: tmp, defaultAdapter: "fixture",
+    customAdapters: { fixture: { command: process.execPath, args: ["-e",
+      "for (let step = 1; step <= 125; step++) console.log('step ' + step); setTimeout(() => {}, 1800)",
+    ] } },
+  });
+  const { jobId } = runner.start({ prompt: "Read contract", stagePhase: "review", stageTitle: "Independent check" });
+  const file = path.join(tmp, `${jobId}.json`);
+  await until(() => JSON.parse(fs.readFileSync(file, "utf8")).tailEventSeq === 125);
+  const live = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(live.status, "running");
+  assert.equal(live.stagePhase, "review");
+  assert.equal(live.stageTitle, "Independent check");
+  assert.equal(live.tailEvents.length, 120);
+  assert.equal(live.tailEvents[0], "step 6");
+  assert.equal(live.tailEvents.at(-1), "step 125");
+  await until(() => runner.get(jobId).status === "completed");
+});
+
+test("时间线 GET/POST、返工记录及按目录拆分的 SSE", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-timeline-http-"));
+  const task = createBoardTask(root, { id: "sse-task", title: "SSE", status: "needs_human" });
+  const jobsDir = path.join(root, "controller-jobs");
+  const ui = createUiServer({ projectRoot: root, jobsDir });
+  t.after(async () => {
+    await ui.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const { socket, text } = openHttpStream(ui.server, "/api/events", { keepOpen: true });
+  t.after(() => socket.destroy());
+  await until(() => text().includes('"type":"connected"'));
+  const endpoint = `/api/tasks/${task.id}/timeline`;
+  const request = (url, method = "GET", body, headers) =>
+    memoryHttp(ui.server, url, { method, headers, body: body && JSON.stringify(body) });
+
+  const jobFile = path.join(jobsDir, "job-a.json");
+  writeJson(jobFile, { jobId: "job-a", taskId: task.id, status: "running", stagePhase: "coding",
+    tailEvents: ["step 1"], createdAt: new Date().toISOString() });
+  await until(() => text().includes("event: job_delta"));
+  assert.doesNotMatch(text(), /event: (?:timeline_delta|board_changed)/);
+
+  const stored = await request(endpoint, "POST", { phase: "review", status: "running", title: "Check the patch" });
+  assert.equal(stored.status, 200);
+  const stage = await stored.json();
+  const event = await request(endpoint, "POST", { stageId: stage.id, event: "Read changed files" });
+  assert.equal(event.status, 200);
+  await until(() => text().includes("event: timeline_delta"));
+  assert.doesNotMatch(text(), /event: board_changed/);
+
+  fs.writeFileSync(path.join(root, ".duoship", "artifacts", task.id, "sample.html"), "<h1>Fixture</h1>");
+  const artifact = await request(`/api/artifacts/${task.id}/sample.html`);
+  assert.match(artifact.raw, /Content-Security-Policy: sandbox/);
+  const before = await request(endpoint);
+  assert.equal(before.status, 200);
+  assert.deepEqual((await before.json()).stages.map(({ phase }) => phase), ["plan", "coding", "review"]);
+
+  const origin = await request(endpoint, "POST", { phase: "land" }, { Origin: "http://example.invalid" });
+  assert.equal(origin.status, 403);
+  assert.equal((await request(endpoint, "GET", undefined, { Host: "example.invalid" })).status, 403);
+  assert.equal((await request("/api/tasks/%2e%2e%2fescaped/timeline")).status, 400);
+
+  const rework = await request(`/api/tasks/${task.id}/rework`, "POST", { note: "Check keyboard navigation", lang: "zh-CN" });
+  assert.equal(rework.status, 200);
+  assert.equal((await rework.json()).task.status, "coding");
+  await until(() => text().includes("event: board_changed"));
+  const persisted = await (await request(endpoint)).json();
+  assert.equal(persisted.stages.at(-1).events[0].text, "Check keyboard navigation");
+  assert.equal(persisted.stages.filter(({ phase }) => phase === "review").length, 2);
+
+  const checkpoint = text().length;
+  writeJson(path.join(root, ".duoship", "qa-matrix.json"), { version: 1, targets: [] });
+  await until(() => text().slice(checkpoint).includes("event: board_changed"));
 });

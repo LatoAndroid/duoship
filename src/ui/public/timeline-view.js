@@ -1,0 +1,214 @@
+import { button, element, setText, translated } from "./dom.js";
+import { imageButton } from "./lightbox.js";
+
+export const PHASES = ["plan", "coding", "review", "qa", "land"];
+export const PHASE_BY_STATUS = {
+  backlog: "plan", coding: "coding", review: "review", testing: "qa", needs_human: "land", shipped: "land",
+};
+const ICON = { passed: "✓", failed: "✕", running: "●", info: "–" };
+
+function duration(stage, lang) {
+  const start = Date.parse(stage.startedAt);
+  const end = stage.status === "running" ? Date.now() : Date.parse(stage.finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
+  const seconds = Math.max(0, Math.floor((end - start) / 1000));
+  const [value, unit] = seconds < 60 ? [seconds, "second"]
+    : seconds < 3600 ? [Math.floor(seconds / 60), "minute"] : [Math.floor(seconds / 3600), "hour"];
+  return new Intl.NumberFormat(lang, { style: "unit", unit, unitDisplay: "narrow" }).format(value);
+}
+
+export function patchStepper(list, status, t, blocked) {
+  const active = PHASES.indexOf(PHASE_BY_STATUS[status]);
+  if (!list.children.length) {
+    PHASES.forEach(() => {
+      const step = element("li");
+      step.append(element("span", "step-mark"), element("span"));
+      step.firstChild.setAttribute("aria-hidden", "true");
+      list.append(step);
+    });
+  }
+  PHASES.forEach((phase, i) => {
+    const step = list.children[i];
+    const done = i < active || status === "shipped";
+    const current = i === active && !done;
+    if (current) step.setAttribute("aria-current", "step");
+    else step.removeAttribute("aria-current");
+    step.className = done ? "done" : current ? blocked ? "current blocked" : "current" : "";
+    setText(step.firstChild, done ? "✓" : String(i + 1));
+    setText(step.lastChild, t(`step.${phase}`));
+  });
+}
+
+function createStage() {
+  const details = element("details", "timeline-stage");
+  const header = element("summary", "stage-summary");
+  const mark = element("span", "stage-mark");
+  const title = element("strong", "stage-title");
+  const actor = element("span", "stage-actor");
+  const time = element("span", "stage-time tabular");
+  const summary = element("span", "stage-conclusion");
+  const body = element("div", "stage-body");
+  const verdict = element("p", "stage-note stage-verdict");
+  const narrative = element("p", "stage-note");
+  const events = element("ul", "stage-events");
+  const jump = button("", "jump-latest");
+  const media = element("div", "stage-media");
+  header.append(mark, title, actor, time, summary);
+  body.append(verdict, narrative, events, jump, media);
+  details.append(header, body);
+  jump.hidden = true;
+  actor.translate = false;
+  events.tabIndex = 0;
+
+  const view = {
+    details, mark, title, actor, time, summary, verdict, narrative, events, jump, media,
+    eventRows: new Map(), mediaNodes: new Map(), lastSeq: new Map(), pinned: true, manual: false,
+  };
+  let previousTop = 0;
+  let following = false;
+  function bottom(smooth = false) {
+    const animate = smooth && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    following = animate;
+    events.scrollTo({ top: events.scrollHeight, behavior: animate ? "smooth" : "instant" });
+    if (!animate) previousTop = events.scrollTop;
+    view.pinned = true;
+    jump.hidden = true;
+  }
+  header.addEventListener("click", () => {
+    view.manual = true;
+    if (!details.open && view.pinned) requestAnimationFrame(() => bottom());
+  });
+  events.addEventListener("scroll", () => {
+    if (!details.open) return;
+    const top = events.scrollTop;
+    const atBottom = events.scrollHeight - events.clientHeight - top <= 36;
+    if (top < previousTop && !atBottom) {
+      view.manual = true;
+      following = false;
+    }
+    previousTop = top;
+    if (atBottom) following = false;
+    if (following) return;
+    view.pinned = atBottom;
+    jump.hidden = view.pinned;
+  }, { passive: true });
+  jump.addEventListener("click", () => bottom(true));
+  view.bottom = bottom;
+  return view;
+}
+
+export function createTimelineView(root, { t, lang, formatStep, resolveUrl, openGallery }) {
+  const entries = new Map();
+  const gallery = element("div", "timeline-previews");
+  const galleryTitle = element("h3", "", t("preview.heading"));
+  const galleryMedia = element("div", "stage-media");
+  const empty = element("p", "muted", t("timeline.empty"));
+  gallery.append(galleryTitle, galleryMedia);
+  root.append(empty, gallery);
+  const previews = new Map();
+
+  function patchMedia(target, nodes, items) {
+    const current = new Set();
+    for (const item of items) {
+      const src = resolveUrl(item.url);
+      if (!src || current.has(src)) continue;
+      current.add(src);
+      const label = translated(item, "label", lang()) || item.name || t("gallery.title");
+      const existing = nodes.get(src);
+      if (existing) {
+        existing.setAttribute("aria-label", item.kind === "video" ? label : `${t("gallery.open")} ${label}`);
+        if (item.kind !== "video") {
+          existing.dataset.imageLabel = label;
+          existing.firstChild.alt = label;
+        }
+        continue;
+      }
+      const node = item.kind === "video" ? element("video", "stage-video") : imageButton({ src, label }, openGallery, t);
+      if (item.kind === "video") {
+        node.src = src;
+        node.controls = true;
+        node.playsInline = true;
+        node.preload = "metadata";
+        node.setAttribute("aria-label", label);
+      }
+      nodes.set(src, node);
+      target.append(node);
+    }
+    for (const [src, node] of nodes) {
+      if (current.has(src)) continue;
+      node.remove();
+      nodes.delete(src);
+    }
+    target.hidden = !nodes.size;
+  }
+
+  return {
+    patch({ stages = [], previews: photos = [] } = {}, relabel = false) {
+      const active = stages.findLast((stage) => stage.status === "running") || stages.at(-1);
+      setText(empty, t("timeline.empty"));
+      empty.hidden = stages.length > 0;
+      let previous = empty;
+      for (const stage of stages) {
+        let view = entries.get(stage.id);
+        if (!view) {
+          view = createStage();
+          entries.set(stage.id, view);
+          previous.after(view.details);
+        } else if (previous.nextElementSibling !== view.details) {
+          // 新来源可补入较早的阶段，已有阶段保留节点和展开状态。
+          previous.after(view.details);
+        }
+        previous = view.details;
+        const shouldOpen = !view.manual && stage.id === active?.id;
+        const opening = shouldOpen && !view.details.open;
+        if (!view.manual) view.details.open = shouldOpen;
+        const label = translated(stage, "title", lang()) || t(`phase.${stage.phase}`);
+        const round = stage.round ? t("timeline.round").replace("{round}", stage.round) : "";
+        setText(view.title, round ? `${label} · ${round}` : label);
+        setText(view.mark, ICON[stage.status] || "–");
+        view.details.dataset.status = stage.status;
+        view.mark.setAttribute("aria-label", t(`stage.${stage.status}`));
+        view.mark.title = t(`stage.${stage.status}`);
+        setText(view.actor, [translated(stage, "actor", lang()), stage.model].filter(Boolean).join(" / "));
+        view.actor.hidden = !view.actor.textContent;
+        setText(view.time, duration(stage, lang()));
+        view.time.hidden = !view.time.textContent;
+        setText(view.summary, formatStep(translated(stage, "summary", lang())) || t(`stage.summary.${stage.status}`));
+        view.summary.title = view.summary.textContent;
+        setText(view.verdict, stage.verdict ? t(`review.verdict.${stage.verdict}`) : "");
+        view.verdict.hidden = !stage.verdict;
+        const narrative = translated(stage, "summary", lang());
+        view.narrative.hidden = !narrative || narrative === translated(stage.events?.at(-1), "text", lang());
+        setText(view.narrative, formatStep(narrative));
+        view.events.setAttribute("aria-label", label);
+        setText(view.jump, t("timeline.latest"));
+
+        const fragment = document.createDocumentFragment();
+        for (const event of stage.events || []) {
+          const source = event.source || "job";
+          const key = `${source}:${event.seq}`;
+          if (event.seq > (view.lastSeq.get(source) || 0)) {
+            const item = element("li", "", formatStep(translated(event, "text", lang())));
+            view.eventRows.set(key, item);
+            view.lastSeq.set(source, event.seq);
+            fragment.append(item);
+          } else if (relabel && view.eventRows.has(key)) {
+            setText(view.eventRows.get(key), formatStep(translated(event, "text", lang())));
+          }
+        }
+        const added = fragment.childNodes.length > 0;
+        view.events.append(fragment);
+        view.events.hidden = !view.eventRows.size;
+        if (view.details.open && view.pinned && (added || opening)) {
+          requestAnimationFrame(() => {
+            if (view.pinned && view.details.open) view.bottom(!opening);
+          });
+        }
+        patchMedia(view.media, view.mediaNodes, stage.media || []);
+      }
+      setText(galleryTitle, t("preview.heading"));
+      patchMedia(galleryMedia, previews, photos);
+      gallery.hidden = !previews.size;
+    },
+  };
+}

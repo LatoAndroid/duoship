@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F8F9FB" />
   <title>DuoShip — Dual-Agent Delivery & Visual QA Workbench</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content" data-i18n="nav.skip">Skip to content</a>
   <div id="app" class="app-shell mode-simple">
     <header class="topbar">
       <div class="brand">
@@ -17,55 +19,56 @@
           </svg>
         </div>
         <div>
-          <div class="brand-name">DuoShip <span id="mode-badge" class="badge-subtle"></span></div>
-          <div id="project-subtitle" class="brand-sub"></div>
+          <div class="brand-name"><span translate="no">DuoShip</span> <span id="mode-badge" class="badge-subtle dev-only"></span></div>
+          <div id="project-subtitle" class="brand-sub" translate="no"></div>
         </div>
       </div>
 
-      <nav class="tabs" role="tablist">
+      <nav class="tabs" data-i18n-label="nav.main">
         <button class="tab active" data-tab="board" data-i18n="nav.board">Progress</button>
-        <button class="tab" data-tab="qa" data-i18n="nav.qa">Visual Checks</button>
         <button class="tab" data-tab="nodes" data-i18n="nav.nodes">Devices</button>
       </nav>
 
       <div class="topbar-actions">
-        <button id="btn-open-models" class="btn btn-model-pill" type="button" title="Model settings">
+        <button id="btn-open-models" class="btn btn-model-pill" type="button" data-i18n-label="models.modalTitle">
           <span class="gear-icon" aria-hidden="true">⚙</span>
-          <span id="topbar-model-label">Codex · xhigh</span>
+          <span id="topbar-model-label" translate="no">Codex · xhigh</span>
         </button>
-        <div class="mode-switch" role="group" aria-label="View mode">
+        <div class="mode-switch" role="group" data-i18n-label="viewMode.label">
           <button type="button" class="mode-btn active" data-view-mode="simple" data-i18n="viewMode.simple">Simple</button>
           <button type="button" class="mode-btn" data-view-mode="dev" data-i18n="viewMode.dev">Dev</button>
         </div>
-        <span id="live-indicator" class="live-pill" title="Live sync">● <span data-i18n="status.live">Live</span></span>
+        <span id="live-indicator" class="live-pill"><span aria-hidden="true">●</span> <span id="live-sync-label" data-i18n="status.live">Live</span></span>
         <button id="btn-new-task" class="btn btn-primary" data-i18n="action.newTask">+ New Idea</button>
-        <button id="btn-lang" class="btn btn-ghost">EN</button>
+        <button id="btn-lang" class="btn btn-ghost" data-i18n-label="nav.language">EN</button>
       </div>
     </header>
 
     <div id="demo-banner" class="demo-banner hidden">
       <span data-i18n="demo.banner">Interactive Demo (NoteCraft Studio) — try dual-agent reviews, live progress steps, and visual cross-device QA.</span>
-      <span class="demo-link mono" data-i18n="demo.runLocal">Run locally: npx duoship ui</span>
+      <code class="demo-link mono" translate="no">npx duoship ui --demo</code>
     </div>
 
     <div id="feedback-banner" class="feedback-banner hidden" role="status" aria-live="polite">
       <span id="feedback-banner-text"></span>
-      <button id="btn-close-feedback" class="icon-btn-inline" aria-label="Dismiss">✕</button>
+      <button id="btn-copy-feedback" type="button" class="btn btn-secondary btn-sm" data-i18n="workbench.copyCreated" hidden>Copy launch prompt</button>
+      <button id="btn-close-feedback" class="icon-btn-inline" data-i18n-label="action.close">✕</button>
     </div>
 
-    <main class="main-content">
+    <main class="main-content" id="main-content" tabindex="-1">
       <!-- TAB 1: BOARD -->
       <section id="view-board" class="view active">
+        <h1 class="workbench-heading" data-i18n="nav.board">Workbench</h1>
         <div class="toolbar">
           <div class="toolbar-left">
-            <input id="search-input" class="input" type="search" data-i18n-placeholder="board.searchPlaceholder" placeholder="Search tasks..." />
-            <select id="date-filter" class="select">
+            <input id="search-input" class="input" type="search" name="task-search" autocomplete="off" data-i18n-label="board.searchLabel" data-i18n-placeholder="board.searchPlaceholder" placeholder="Search tasks…" />
+            <select id="date-filter" class="select" name="date-filter" data-i18n-label="board.dateLabel">
               <option value="all" data-i18n="filter.dateAll">All Dates</option>
               <option value="today" data-i18n="filter.dateToday">Today</option>
               <option value="7d" data-i18n="filter.date7d">Last 7 Days</option>
               <option value="30d" data-i18n="filter.date30d">Last 30 Days</option>
             </select>
-            <select id="priority-filter" class="select">
+            <select id="priority-filter" class="select" name="priority-filter" data-i18n-label="board.priorityLabel">
               <option value="all" data-i18n="filter.allPriorities">All Priorities</option>
               <option value="urgent" data-i18n="priority.urgent">Urgent</option>
               <option value="high" data-i18n="priority.high">High</option>
@@ -74,53 +77,30 @@
             </select>
             <button id="btn-toggle-archive" class="btn btn-ghost btn-sm" type="button"></button>
           </div>
-          <div id="board-kpis" class="kpi-strip"></div>
+          <div id="layout-switch" class="layout-switch" role="group" data-i18n-label="board.layout">
+            <button type="button" class="btn btn-ghost btn-sm" data-layout="board" data-i18n="board.layoutBoard">Board</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-layout="list" data-i18n="board.layoutList">List</button>
+          </div>
         </div>
 
-        <div id="live-activity-banner" class="live-activity-banner hidden"></div>
+        <div id="live-activity-banner" class="live-activity-banner hidden">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <div class="live-activity-left">
+            <strong id="live-task-label"></strong>
+            <span id="live-step-label"></span>
+          </div>
+          <span id="live-actor-label" class="mono muted" translate="no"></span>
+          <button type="button" id="btn-live-open" class="btn btn-ghost btn-sm" data-i18n="stream.viewTask">View task</button>
+        </div>
         <div id="kanban-grid" class="kanban-grid"></div>
         <div id="archive-view" class="archive-view hidden"></div>
       </section>
 
-      <!-- TAB 2: VISUAL QA MATRIX & GIF INSPECTOR -->
-      <section id="view-qa" class="view hidden">
-        <div class="toolbar">
-          <div class="toolbar-left">
-            <label class="field-inline">
-              <span data-i18n="qa.selectTask">Task</span>
-              <select id="qa-task-select" class="select"></select>
-            </label>
-            <div id="qa-kpis" class="kpi-strip"></div>
-          </div>
-          <div class="toolbar-right">
-            <button id="btn-export-html" class="btn btn-secondary" data-i18n="qa.exportHtml">Export report.html</button>
-          </div>
-        </div>
-        <div class="qa-layout">
-          <div class="panel">
-            <div class="panel-header">
-              <h2 data-i18n="qa.matrixTitle">Device Check Overview</h2>
-              <span id="qa-matrix-hint" class="muted"></span>
-            </div>
-            <div id="qa-matrix-table" class="matrix-scroll"></div>
-          </div>
-          <div class="panel inspector-panel">
-            <div class="panel-header">
-              <h2 data-i18n="qa.inspectorTitle">Visual Evidence & Before/After</h2>
-              <span id="qa-cell-badge"></span>
-            </div>
-            <div id="qa-inspector-body" class="inspector-body"></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 3: PEER MESH & DEVICES -->
       <section id="view-nodes" class="view hidden">
         <div class="toolbar">
           <div class="toolbar-left">
             <div>
-              <h2 class="section-heading" data-i18n="nodes.heading">Connected Devices & VMs</h2>
-              <div class="muted" data-i18n="nodes.subtitle">Works on one laptop out of the box, or links multiple PCs and VMs as equal peers.</div>
+              <h1 class="workbench-heading" data-i18n="nav.nodes">Devices</h1>
             </div>
           </div>
           <button id="btn-refresh-nodes" class="btn btn-secondary" data-i18n="action.refresh">Refresh</button>
@@ -131,46 +111,46 @@
   </div>
 
   <!-- TASK DETAIL DRAWER -->
-  <div id="drawer-backdrop" class="backdrop hidden"></div>
-  <aside id="task-drawer" class="drawer hidden" aria-hidden="true">
-    <div class="drawer-header">
-      <div>
-        <div id="drawer-task-id" class="mono muted"></div>
-        <h2 id="drawer-title"></h2>
+  <dialog id="task-drawer" class="drawer" aria-labelledby="drawer-title">
+    <div class="drawer-shell">
+      <div class="drawer-header">
+        <div>
+          <div id="drawer-task-id" class="mono muted"></div>
+          <h2 id="drawer-title"></h2>
+        </div>
+        <button id="btn-close-drawer" class="icon-btn" data-i18n-label="action.close">✕</button>
       </div>
-      <button id="btn-close-drawer" class="icon-btn" aria-label="Close">✕</button>
+      <ol id="pipeline-progress" class="pipeline-progress" data-i18n-label="timeline.pipeline"></ol>
+      <div id="drawer-body" class="drawer-body"></div>
     </div>
-    <div id="drawer-body" class="drawer-body"></div>
-  </aside>
+  </dialog>
 
   <!-- COMPACT AUTO-SAVING MODEL SETTINGS MODAL -->
-  <div id="models-backdrop" class="backdrop hidden"></div>
-  <div id="models-modal" class="modal modal-compact hidden" role="dialog" aria-modal="true">
+  <dialog id="models-modal" class="modal modal-compact" aria-labelledby="models-title">
     <div class="modal-header">
       <div>
-        <h2 data-i18n="models.modalTitle">AI Model Settings</h2>
+        <h2 id="models-title" data-i18n="models.modalTitle">AI Model Settings</h2>
         <div id="models-save-state" class="save-indicator muted"></div>
       </div>
-      <button id="btn-close-models" class="icon-btn" aria-label="Close">✕</button>
+      <button id="btn-close-models" class="icon-btn" data-i18n-label="action.close">✕</button>
     </div>
     <div id="models-modal-body" class="modal-body"></div>
-  </div>
+  </dialog>
 
   <!-- NEW TASK MODAL -->
-  <div id="modal-backdrop" class="backdrop hidden"></div>
-  <div id="new-task-modal" class="modal hidden" role="dialog" aria-modal="true">
+  <dialog id="new-task-modal" class="modal" aria-labelledby="new-task-title">
     <div class="modal-header">
-      <h2 data-i18n="modal.createTitle">New Idea or Issue</h2>
-      <button id="btn-close-modal" class="icon-btn" aria-label="Close">✕</button>
+      <h2 id="new-task-title" data-i18n="modal.createTitle">New Idea or Issue</h2>
+      <button id="btn-close-modal" class="icon-btn" data-i18n-label="action.close">✕</button>
     </div>
-    <form id="new-task-form" class="modal-body">
+    <form id="new-task-form" class="modal-body" autocomplete="off">
       <label class="field">
         <span data-i18n="field.title">What would you like to build or fix?</span>
         <input name="title" class="input" required data-i18n-placeholder="field.titlePlaceholder" placeholder="e.g. Fix faded PDF header text in Dark Mode" />
       </label>
       <label class="field">
         <span data-i18n="field.description">Details & things that must not break</span>
-        <textarea name="description" class="textarea" rows="3" data-i18n-placeholder="field.descPlaceholder" placeholder="Describe the expected result in plain language..."></textarea>
+        <textarea name="description" class="textarea" rows="3" data-i18n-placeholder="field.descPlaceholder" placeholder="Describe the expected result in plain language…"></textarea>
       </label>
       <div class="field-row">
         <label class="field">
@@ -229,21 +209,18 @@
         </div>
       </details>
 
+      <p id="new-task-error" class="inline-feedback error" role="status" hidden></p>
       <div class="modal-footer">
         <button type="button" id="btn-cancel-modal" class="btn btn-dismiss" data-i18n="action.cancel">Cancel</button>
         <button type="submit" class="btn btn-primary" data-i18n="action.create">Create</button>
       </div>
     </form>
-  </div>
+  </dialog>
 
   <!-- LIGHTBOX -->
-  <div id="lightbox" class="lightbox hidden">
-    <button id="btn-close-lightbox" class="lightbox-close" aria-label="Close">✕</button>
-    <img id="lightbox-img" alt="Preview" />
-    <div id="lightbox-cap" class="lightbox-cap"></div>
-  </div>
+  <dialog id="lightbox" class="lightbox"></dialog>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
 
   <script type="module" src="./app.js"></script>
 </body>

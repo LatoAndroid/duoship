@@ -24,13 +24,17 @@ import { nowIso, readJsonIfExists } from "./config.mjs";
 
 export const TERMINAL_JOB_STATES = new Set(["completed", "failed", "canceled"]);
 
-export function listPersistedJobs(stateDir, { limit = 30 } = {}) {
+export function listPersistedJobs(stateDir, { limit = 30, taskId } = {}) {
   if (!stateDir || !fs.existsSync(stateDir)) return [];
   const items = [];
   for (const file of fs.readdirSync(stateDir)) {
     if (!file.endsWith(".json")) continue;
-    const data = readJsonIfExists(path.join(stateDir, file), null);
-    if (data && data.jobId) items.push(data);
+    try {
+      const data = readJsonIfExists(path.join(stateDir, file), null);
+      if (data?.jobId && (!taskId || data.taskId === taskId)) items.push(data);
+    } catch {
+      // 旧版执行器可能还在直接写入快照，其余作业仍应可见。
+    }
   }
   return items
     .sort((a, b) => String(b.startedAt || b.createdAt || "").localeCompare(String(a.startedAt || a.createdAt || "")))
@@ -69,7 +73,11 @@ export function createJobRunner({
       challengeDetected: Boolean(job.challengeDetected),
       currentStep: job.currentStep || "",
       lastMessage: job.lastMessage || "",
-      tailEvents: job.tailEvents.slice(-25),
+      tailEvents: job.tailEvents.slice(),
+      tailEventSeq: job.tailEventSeq,
+      stagePhase: job.stagePhase,
+      stageTitle: job.stageTitle,
+      stageRound: job.stageRound,
       stderrTail: job.stderrTail.slice(-25),
       error: job.error || "",
       createdAt: job.createdAt,
@@ -80,7 +88,9 @@ export function createJobRunner({
 
   function persist(job) {
     const file = path.join(stateDir, `${job.jobId}.json`);
-    fs.writeFileSync(file, JSON.stringify(snapshot(job), null, 2) + "\n", "utf8");
+    const temporary = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(snapshot(job), null, 2) + "\n", "utf8");
+    fs.renameSync(temporary, file);
   }
 
   function resolveCwd(requestedCwd) {
@@ -115,7 +125,7 @@ export function createJobRunner({
     if (serial) activeSerialJobId = job.jobId;
     const turnToken = ++job.activeTurnToken;
     job.status = "running";
-    job.startedAt = nowIso();
+    job.startedAt ||= nowIso();
     job.finishedAt = "";
     job.exitCode = null;
     job.error = "";
@@ -160,19 +170,20 @@ export function createJobRunner({
     let stderrBuf = "";
     let streamedLastText = "";
     const rawStdoutLines = [];
-    let lastPersistAt = Date.now();
+    let persistTimer;
 
-    const maybePersistLive = () => {
-      const now = Date.now();
-      if (now - lastPersistAt >= 1200) {
-        lastPersistAt = now;
+    function persistLive() {
+      if (persistTimer) return;
+      persistTimer = setTimeout(() => {
+        persistTimer = undefined;
+        if (job.activeTurnToken !== turnToken) return;
         try {
           persist(job);
         } catch {
-          // ignore transient write errors
+          // 最终状态会重新写入完整快照。
         }
-      }
-    };
+      }, 500);
+    }
 
     const handleLine = (line, isStderr) => {
       if (job.activeTurnToken !== turnToken) return;
@@ -189,8 +200,9 @@ export function createJobRunner({
           if (summary) {
             job.currentStep = summary;
             job.tailEvents.push(summary);
-            if (job.tailEvents.length > 60) job.tailEvents.shift();
-            maybePersistLive();
+            job.tailEventSeq += 1;
+            if (job.tailEvents.length > 120) job.tailEvents.shift();
+            persistLive();
           }
           return;
         } catch {
@@ -204,8 +216,9 @@ export function createJobRunner({
         rawStdoutLines.push(trimmed);
         job.currentStep = trimmed.slice(0, 200);
         job.tailEvents.push(trimmed.slice(0, 200));
-        if (job.tailEvents.length > 60) job.tailEvents.shift();
-        maybePersistLive();
+        job.tailEventSeq += 1;
+        if (job.tailEvents.length > 120) job.tailEvents.shift();
+        persistLive();
       }
     };
 
@@ -240,6 +253,7 @@ export function createJobRunner({
 
       if (stdoutBuf.trim()) handleLine(stdoutBuf, false);
       if (stderrBuf.trim()) handleLine(stderrBuf, true);
+      clearTimeout(persistTimer);
 
       const fileMsg = cmdSpec.readsOutputFile ? readOutputFileIfPresent(outputFile) : "";
       job.lastMessage = fileMsg || streamedLastText || rawStdoutLines.slice(-20).join("\n").trim();
@@ -307,7 +321,7 @@ export function createJobRunner({
         workspaceRoot,
       };
     },
-    start({ prompt, cwd, adapter, sandbox, model, reasoningEffort, taskId, env } = {}) {
+    start({ prompt, cwd, adapter, sandbox, model, reasoningEffort, taskId, env, stagePhase = "", stageTitle = "", stageRound } = {}) {
       if (!prompt || typeof prompt !== "string") {
         throw new Error("Missing required field: prompt");
       }
@@ -333,6 +347,10 @@ export function createJobRunner({
         currentStep: "",
         lastMessage: "",
         tailEvents: [],
+        tailEventSeq: 0,
+        stagePhase,
+        stageTitle,
+        stageRound,
         stderrTail: [],
         error: "",
         createdAt: nowIso(),

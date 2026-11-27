@@ -3,6 +3,7 @@
  * Visual Baseline Tracker, and Self-Contained Static HTML Report Exporter.
  */
 
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -170,11 +171,74 @@ function copyMediaList(mediaList, sourceDir, destDir) {
       throw new Error(`Media destination escaped target dir: "${safeName}"`);
     }
     if (path.resolve(src) !== dst) {
+      if (fs.lstatSync(dst, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error("QA media destination cannot be a symbolic link.");
+      }
       fs.copyFileSync(src, dst);
     }
     saved.push({ path: safeName, label });
   }
   return saved;
+}
+
+function ensureEvidenceDirectory(root, ...names) {
+  fs.mkdirSync(root, { recursive: true });
+  let directory = root;
+  for (const name of names) {
+    directory = path.join(directory, name);
+    if (fs.lstatSync(directory, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error("QA evidence directory cannot be a symbolic link.");
+    }
+    fs.mkdirSync(directory, { recursive: true });
+  }
+  return directory;
+}
+
+function archivePreviousQaRun(artifactsRoot, taskId, targetId, source) {
+  const record = readJsonIfExists(path.join(source, "run-result.json"), null);
+  if (!record) return;
+  const key = createHash("sha256").update(JSON.stringify(record)).digest("hex").slice(0, 20);
+  const root = ensureEvidenceDirectory(artifactsRoot, taskId, "_history", targetId);
+  const destination = path.join(root, key);
+  if (fs.existsSync(destination)) return;
+  const temporary = path.join(root, `.qa-${randomUUID()}`);
+  fs.mkdirSync(temporary);
+  try {
+    for (const cell of record.cases || []) {
+      for (const item of [...(cell.screenshots || []), ...(cell.gifs || [])]) {
+        if (item.missing) continue;
+        const file = assertSafeBasename(item.path, "previous QA media");
+        const original = path.join(source, file);
+        if (fs.lstatSync(original, { throwIfNoEntry: false })?.isFile()) {
+          fs.copyFileSync(original, path.join(temporary, file));
+        }
+      }
+    }
+    writeJson(path.join(temporary, "run-result.json"), record);
+    fs.renameSync(temporary, destination);
+  } finally {
+    fs.rmSync(temporary, { force: true, recursive: true });
+  }
+}
+
+export function listHistoricalQaRuns(projectRoot, taskId) {
+  const id = validateTaskId(taskId);
+  const root = path.join(getDefaultArtifactsRoot(projectRoot), id, "_history");
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const runs = [];
+  for (const target of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!target.isDirectory()) continue;
+    const directory = path.join(root, target.name);
+    for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.name.startsWith(".")) continue;
+      const record = readJsonIfExists(path.join(directory, item.name, "run-result.json"), null);
+      if (!record) continue;
+      const artifactBaseUrl = [id, "_history", target.name, item.name].map(encodeURIComponent).join("/");
+      const cases = (record.cases || []).map((cell) => ({ ...cell, artifactBaseUrl: `/api/artifacts/${artifactBaseUrl}` }));
+      runs.push({ ...record, label: record.targetLabel, cases });
+    }
+  }
+  return runs;
 }
 
 export function ingestQaRun(projectRoot, resultInput, { sourceDir = "" } = {}) {
@@ -187,9 +251,18 @@ export function ingestQaRun(projectRoot, resultInput, { sourceDir = "" } = {}) {
   if (!isPathInside(artifactsRoot, destDir) || !isPathInside(artifactsRoot, baselinesDir)) {
     throw new Error("Artifact destination escaped artifacts root.");
   }
-  fs.mkdirSync(destDir, { recursive: true });
-  fs.mkdirSync(baselinesDir, { recursive: true });
+  ensureEvidenceDirectory(artifactsRoot, taskId, targetId);
+  ensureEvidenceDirectory(artifactsRoot, "_baselines", targetId);
 
+  if (!isPathInside(fs.realpathSync(artifactsRoot), fs.realpathSync(destDir)) ||
+      !isPathInside(fs.realpathSync(artifactsRoot), fs.realpathSync(baselinesDir))) {
+    throw new Error("QA evidence directory escaped artifacts root.");
+  }
+  const resultFile = path.join(destDir, "run-result.json");
+  if (fs.lstatSync(resultFile, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error("QA result file cannot be a symbolic link.");
+  }
+  archivePreviousQaRun(artifactsRoot, taskId, targetId, destDir);
   const mediaBaseDir = sourceDir ? path.resolve(sourceDir) : destDir;
   const normalizedCases = resultInput.cases.map((c) => {
     const safeCaseId = assertSafeIdentifier(c.id, "case.id");
@@ -256,7 +329,7 @@ export function ingestQaRun(projectRoot, resultInput, { sourceDir = "" } = {}) {
     cases: normalizedCases,
   };
 
-  writeJson(path.join(destDir, "run-result.json"), record);
+  writeJson(resultFile, record);
   return record;
 }
 
@@ -290,7 +363,9 @@ export function getTaskQaMatrix(projectRoot, taskId) {
       arch: run.arch || cfg?.arch || "",
       status: run.status,
       commit: run.commit || "",
+      startedAt: run.startedAt || "",
       finishedAt: run.finishedAt || "",
+      summary: run.summary || "",
     };
   });
 
@@ -301,7 +376,7 @@ export function getTaskQaMatrix(projectRoot, taskId) {
       if (!casesMap.has(c.id)) {
         casesMap.set(c.id, { id: c.id, title: c.title });
       }
-      if (!cells[c.id]) cells[c.id] = {};
+      if (!Object.hasOwn(cells, c.id)) Object.defineProperty(cells, c.id, { value: Object.create(null), enumerable: true });
       cells[c.id][run.targetId] = {
         ...c,
         targetId: run.targetId,

@@ -54,6 +54,7 @@ import {
   pushTaskTestBranches,
   tagReleaseAcrossRepos,
 } from "../src/core/worktree.mjs";
+import { mutateTaskTimeline } from "../src/core/timeline.mjs";
 import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
 import { startUiServer } from "../src/ui/server.mjs";
@@ -167,6 +168,8 @@ Commands:
   duoship mcp                                 Run MCP stdio server (for Antigravity/Claude/Cursor)
   duoship node init|start [...]               Configure or run symmetric Peer Node daemon
   duoship task list|create|update|delete      Manage file-based Kanban task cards
+  duoship timeline append --task <id> --phase <phase> --status <status> --title <text>
+                                              Record a stage, progress event or media attachment
   duoship models list|set [...]               View or configure exact AI models per role
   duoship worktree create|status|diff|push-test|land|clean|tag-release
                                               Manage isolated single/polyrepo Git worktrees
@@ -482,6 +485,20 @@ async function main() {
   }
 
   if (cmd === "node") return await cmdNode(projectRoot, positionals.slice(1), flags);
+
+  if (cmd === "timeline" && positionals[1] === "append") {
+    const stage = mutateTaskTimeline(projectRoot, flags.task, {
+      stageId: flags["stage-id"],
+      phase: flags.phase,
+      status: flags.status,
+      title: flags.title,
+      summary: flags.summary,
+      event: flags.event,
+      media: flags.media,
+    });
+    console.log(JSON.stringify(stage, null, 2));
+    return;
+  }
 
   if (cmd === "task") {
     const sub = positionals[1];

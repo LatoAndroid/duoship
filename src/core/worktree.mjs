@@ -24,6 +24,7 @@ import {
   localBranchExists,
   runGit,
 } from "./git.mjs";
+import { appendTimelineStage, reviewTimelineStage } from "./timeline.mjs";
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const TAG_RE = /^v\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._-]+)?$/;
@@ -363,11 +364,11 @@ export function getTaskWorkspaceDiff(projectRoot, taskId, { full = false, worksp
   for (const [repoId, info] of Object.entries(manifest.repos || {})) {
     const wt = info.worktreePath;
     const base = info.baseCommit;
-    const status = runGit(wt, ["status", "--short"]).stdout.trim();
+    const status = runGit(wt, ["--no-optional-locks", "status", "--short"]).stdout.trim();
     const commits = runGit(wt, ["log", "--oneline", `${base}..HEAD`]).stdout.trim();
-    const stat = runGit(wt, ["diff", "--stat", base]).stdout.trim();
+    const stat = runGit(wt, ["--no-optional-locks", "diff", "--stat", base]).stdout.trim();
     const headCommit = runGit(wt, ["rev-parse", "HEAD"]).stdout.trim();
-    const changedFiles = runGit(wt, ["diff", "--name-only", base])
+    const changedFiles = runGit(wt, ["--no-optional-locks", "diff", "--name-only", base])
       .stdout.split(/\r?\n/)
       .filter(Boolean);
     const entry = {
@@ -382,7 +383,7 @@ export function getTaskWorkspaceDiff(projectRoot, taskId, { full = false, worksp
       changedFiles,
     };
     if (full) {
-      entry.diff = runGit(wt, ["diff", base]).stdout;
+      entry.diff = runGit(wt, ["--no-optional-locks", "diff", base]).stdout;
     }
     repos.push(entry);
   }
@@ -447,6 +448,7 @@ export function recordReviewVerdict(
     recordedAt: nowIso(),
   };
   writeJson(path.join(manifest.taskDir, ".task-meta", "review-verdict.json"), record);
+  appendTimelineStage(projectRoot, taskId, reviewTimelineStage(record));
   return record;
 }
 

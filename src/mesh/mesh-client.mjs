@@ -149,14 +149,29 @@ export function createMeshClient(projectRoot) {
     return !target || target === "local" || target === "self" || target === mesh.self;
   }
 
+  function snapshotRemote(target, jobId, snap) {
+    const record = { ...snap, jobId, target };
+    if (record.taskId) {
+      const file = resolveContainedFile(stateDir, `${jobId}.json`);
+      const temporary = `${file}.${process.pid}.tmp`;
+      const snapshot = JSON.stringify(record, null, 2) + "\n";
+      if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== snapshot) {
+        fs.writeFileSync(temporary, snapshot);
+        fs.renameSync(temporary, file);
+      }
+    }
+    return record;
+  }
+
   async function getSnapshot(jobId) {
     const local = localRunner.get(jobId);
-    if (local) return { ...local, target: "local" };
+    if (local && !local.target) return { ...local, target: "local" };
     const route = remoteRoutes.get(jobId);
     if (route) {
       const snap = await peerFetch(route.target, `/jobs/${encodeURIComponent(route.remoteJobId)}`);
-      return { ...snap, jobId, target: route.target };
+      return snapshotRemote(route.target, jobId, snap);
     }
+    if (local?.target) return local;
     throw new Error(`Job not found: ${jobId}`);
   }
 
@@ -223,6 +238,8 @@ export function createMeshClient(projectRoot) {
       reasoningEffort = "",
       role = "",
       taskId = "",
+      stagePhase = "",
+      stageTitle = "",
       waitSeconds = 20,
     }) {
       const liveCfg = loadProjectConfig(projectRoot);
@@ -230,12 +247,15 @@ export function createMeshClient(projectRoot) {
       const effectiveRole = role || (local ? "executor" : "qaRunner");
       const roleProfile = getRoleAgentProfile(liveCfg, effectiveRole);
 
+      let stageRound;
+      const phase = stagePhase || ({ reviewer: "review", qaRunner: "qa" })[effectiveRole] || "coding";
       let taskAdapter = "";
       let taskModel = "";
       if (taskId) {
         try {
           const card = getBoardTask(projectRoot, taskId);
           if (card) {
+            stageRound = card.reviewRound + 1;
             if (effectiveRole === "reviewer") {
               taskAdapter = card.reviewerAdapter || "";
               taskModel = card.reviewerModel || "";
@@ -268,6 +288,9 @@ export function createMeshClient(projectRoot) {
           model: resolvedModel,
           reasoningEffort: resolvedEffort,
           taskId,
+          stagePhase: phase,
+          stageTitle,
+          stageRound,
         });
         return await waitJob(snap.jobId, waitSeconds);
       }
@@ -281,12 +304,16 @@ export function createMeshClient(projectRoot) {
           model: resolvedModel,
           reasoningEffort: resolvedEffort,
           taskId,
+          stagePhase: phase,
+          stageTitle,
+          stageRound,
         },
       });
       const wrappedId = `${target}__${remoteSnap.jobId}`;
       remoteRoutes.set(wrappedId, { target, remoteJobId: remoteSnap.jobId });
       persistRoutes();
-      return await waitJob(wrappedId, waitSeconds);
+      const started = snapshotRemote(target, wrappedId, remoteSnap);
+      return waitSeconds > 0 ? await waitJob(wrappedId, waitSeconds) : started;
     },
 
     waitJob,
@@ -294,7 +321,7 @@ export function createMeshClient(projectRoot) {
 
     async replyJob(jobId, { prompt, waitSeconds = 60 }) {
       const local = localRunner.get(jobId);
-      if (local) {
+      if (local && !local.target) {
         localRunner.reply(jobId, { prompt });
         return await waitJob(jobId, waitSeconds);
       }
@@ -309,7 +336,7 @@ export function createMeshClient(projectRoot) {
 
     async cancelJob(jobId) {
       const local = localRunner.get(jobId);
-      if (local) return { ...localRunner.cancel(jobId), target: "local" };
+      if (local && !local.target) return { ...localRunner.cancel(jobId), target: "local" };
       const route = remoteRoutes.get(jobId);
       if (!route) throw new Error(`Job not found: ${jobId}`);
       const snap = await peerFetch(
@@ -317,7 +344,7 @@ export function createMeshClient(projectRoot) {
         `/jobs/${encodeURIComponent(route.remoteJobId)}/cancel`,
         { method: "POST" }
       );
-      return { ...snap, jobId, target: route.target };
+      return snapshotRemote(route.target, jobId, snap);
     },
 
     async pullRemoteArtifacts(peerName, taskId, targetId) {

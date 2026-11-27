@@ -1,0 +1,264 @@
+import { setText } from "./dom.js";
+import { PHASE_BY_STATUS } from "./timeline-view.js";
+
+export const ACTIVE_STATUSES = ["coding", "review", "testing"];
+export const BOARD_LANES = ["backlog", "coding", "needs_human", "shipped"];
+
+export function taskLane(status) {
+  return ACTIVE_STATUSES.includes(status) ? "coding" : status;
+}
+
+export function createBoardView(options) {
+  const { state, $, t, isZh, isDevMode, taskTitle, taskPlainSummary, formatStepText, formatShortDate,
+    escapeHtml, apiJson, openDrawer, patchTask, showToast, showFeedbackBanner, loadState, renderAll } = options;
+  function matchesDateFilter(task) {
+    if (state.dateFilter === "all") return true;
+    const raw = task.updatedAt || task.createdAt;
+    if (!raw) return true;
+    const ts = Date.parse(raw);
+    if (Number.isNaN(ts)) return true;
+    const now = new Date();
+    if (state.dateFilter === "today") {
+      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      return ts >= startOfDay;
+    }
+    const days = state.dateFilter === "7d" ? 7 : 30;
+    return ts >= Date.now() - days * 86400 * 1000;
+  }
+
+  function taskActivity(task) {
+    if (!ACTIVE_STATUSES.includes(task.status)) return null;
+    const phase = PHASE_BY_STATUS[task.status];
+    const job = state.liveJobs.find((item) => item.taskId === task.id && item.status === "running" &&
+      (!item.stagePhase || item.stagePhase === phase));
+    const stage = state.activity.get(task.id)?.stages?.findLast((item) => item.status === "running" && item.phase === phase);
+    if (!job && !stage) return null;
+    const event = stage?.events?.at(-1);
+    return {
+      step: job?.currentStep || job?.tailEvents?.at(-1) ||
+        (isZh() ? event?.textZh || event?.text || stage?.summaryZh : event?.text) || stage?.summary || "",
+      actor: job?.model || stage?.model || job?.adapter || stage?.actor || "",
+    };
+  }
+
+  let liveTaskId;
+  function renderLiveActivityBanner() {
+    const banner = $("live-activity-banner");
+    liveTaskId = null;
+    for (const card of $("kanban-grid").querySelectorAll("[data-live-task]")) {
+      const task = state.tasks.find(({ id }) => id === card.dataset.liveTask);
+      const activity = task && taskActivity(task);
+      const line = task && ACTIVE_STATUSES.includes(task.status) ? formatStepText(activity?.step) : "";
+      setText(card.querySelector(".card-live-text"), line);
+      card.hidden = !line;
+    }
+    for (const task of state.tasks) {
+      const activity = taskActivity(task);
+      if (!activity) continue;
+      liveTaskId = task.id;
+      setText($("live-task-label"), taskTitle(task));
+      setText($("live-step-label"), formatStepText(activity.step) || t(`board.status.${task.status}`));
+      setText($("live-actor-label"), activity.actor);
+      $("live-actor-label").hidden = !activity.actor;
+      break;
+    }
+    banner.classList.toggle("hidden", !liveTaskId);
+  }
+
+  function renderBoard() {
+    const archCount = (state.archivedTasks || []).length;
+    $("btn-toggle-archive").textContent = state.showArchive
+      ? t("action.backToBoard")
+      : `${t("archive.toggle")} (${archCount})`;
+
+    const layoutSwitch = $("layout-switch");
+    layoutSwitch.hidden = state.showArchive;
+    for (const option of layoutSwitch.querySelectorAll("button")) {
+      option.setAttribute("aria-pressed", String(option.dataset.layout === state.layout));
+    }
+
+    if (state.showArchive) {
+      $("kanban-grid").classList.add("hidden");
+      $("archive-view").classList.remove("hidden");
+      renderArchiveView();
+      return;
+    }
+
+    $("kanban-grid").classList.remove("hidden");
+    $("archive-view").classList.add("hidden");
+
+    const query = state.search.trim().toLowerCase();
+    const filtered = state.tasks.filter((task) => {
+      if (state.priorityFilter !== "all" && task.priority !== state.priorityFilter) return false;
+      if (!matchesDateFilter(task)) return false;
+      if (!query) return true;
+      const hay = `${task.id} ${task.title} ${task.titleEn || ""} ${task.executorModel || ""} ${(task.repos || []).join(" ")}`.toLowerCase();
+      return hay.includes(query);
+    });
+
+    const grid = $("kanban-grid");
+    grid.classList.toggle("list-layout", state.layout === "list");
+    grid.innerHTML = BOARD_LANES.map((lane) => {
+      const cards = filtered.filter((task) => taskLane(task.status) === lane);
+      const attention = lane === "needs_human" && cards.length > 0 ? "lane-attention" : "";
+      const archiveBtn =
+        lane === "shipped" && cards.length > 0
+          ? `<button type="button" id="btn-archive-shipped" class="btn btn-ghost btn-xs">${escapeHtml(t("action.archiveShipped"))}</button>`
+          : "";
+      return `
+        <div class="lane ${attention}" data-lane="${lane}">
+          <div class="lane-header">
+            <h2 class="lane-title">${escapeHtml(t(`board.lane.${lane}`))}</h2>
+            <div class="lane-header-right">
+              ${archiveBtn}
+              <span class="lane-count">${cards.length}</span>
+            </div>
+          </div>
+          ${cards.length ? cards.map(renderCardHtml).join("") : `<div class="lane-empty">${escapeHtml(t("lane.empty"))}</div>`}
+        </div>
+      `;
+    }).join("");
+
+    const archAllBtn = $("btn-archive-shipped");
+    if (archAllBtn) {
+      archAllBtn.addEventListener("click", async () => {
+        if (state.demoMode) {
+          const moved = state.tasks.filter((x) => x.status === "shipped");
+          state.archivedTasks.unshift(...moved.map((x) => ({ ...x, archived: true })));
+          state.tasks = state.tasks.filter((x) => x.status !== "shipped");
+          showToast(t("toast.archived"));
+          renderAll();
+          return;
+        }
+        const res = await apiJson("/api/tasks/archive-shipped", {
+          method: "POST",
+          body: JSON.stringify({ lang: state.lang }),
+        });
+        showFeedbackBanner("info", isZh() ? `已归档 ${res.count} 个已完成任务。` : `Archived ${res.count} shipped task(s).`, 5000);
+        await loadState();
+      });
+    }
+
+    renderLiveActivityBanner();
+    grid.querySelectorAll(".task-card").forEach((card) => {
+      card.addEventListener("click", () => openDrawer(card.dataset.id));
+      card.addEventListener("dragstart", (e) => {
+        e.dataTransfer.setData("text/plain", card.dataset.id);
+        e.dataTransfer.effectAllowed = "move";
+      });
+    });
+
+    if (!isDevMode()) return;
+    grid.querySelectorAll(".lane").forEach((laneEl) => {
+      laneEl.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        laneEl.classList.add("drag-over");
+      });
+      laneEl.addEventListener("dragleave", () => laneEl.classList.remove("drag-over"));
+      laneEl.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        laneEl.classList.remove("drag-over");
+        const taskId = e.dataTransfer.getData("text/plain");
+        const nextStatus = laneEl.dataset.lane;
+        const task = state.tasks.find(({ id }) => id === taskId);
+        if (task && taskLane(task.status) !== nextStatus) {
+          try {
+            await patchTask(taskId, { status: nextStatus });
+          } catch (error) {
+            showToast(error.message);
+          }
+        }
+      });
+    });
+  }
+
+  function renderCardHtml(task) {
+    const active = ACTIVE_STATUSES.indexOf(task.status);
+    const challenge = task.challengeActive ? `<span class="tag challenge">${escapeHtml(t("card.challengeSimple"))}</span>` : "";
+    const summary = taskPlainSummary(task);
+    const date = formatShortDate(task.updatedAt || task.createdAt);
+    const stage = active < 0 ? "" : `<span class="card-phase">
+        <span class="phase-dots" aria-hidden="true">${ACTIVE_STATUSES.map((_, index) =>
+          `<i class="${index < active ? "done" : index === active ? "current" : ""}"></i>`).join("")}</span>
+        ${escapeHtml(t(`board.status.${task.status}`))}
+      </span>`;
+    const meta = isDevMode() ? [task.executorModel, ...(task.repos || [])].filter(Boolean).join(" / ") : "";
+    return `
+      <button type="button" class="task-card${task.challengeActive ? " has-challenge" : ""}"
+          draggable="${isDevMode()}" data-id="${escapeHtml(task.id)}">
+        <span class="card-top"><span class="tag">${escapeHtml(t(`priority.${task.priority}`))}</span>${stage}${challenge}</span>
+        <strong class="card-title">${escapeHtml(taskTitle(task))}</strong>
+        ${summary ? `<span class="card-plain-desc">${escapeHtml(summary)}</span>` : ""}
+        <span class="card-live-step" data-live-task="${escapeHtml(task.id)}" hidden>
+          <span class="pulse-dot" aria-hidden="true"></span><span class="card-live-text"></span>
+        </span>
+        <span class="card-footer">
+          ${meta ? `<span class="mono" translate="no">${escapeHtml(meta)}</span>` : ""}
+          <time class="tabular">${escapeHtml(date)}</time>
+        </span>
+      </button>`;
+  }
+
+  function renderArchiveView() {
+    const container = $("archive-view");
+    const list = state.archivedTasks || [];
+    if (!list.length) {
+      container.innerHTML = `
+        <div class="panel-header">
+          <h2>${escapeHtml(t("archive.title"))}</h2>
+        </div>
+        <p class="muted">${escapeHtml(t("archive.empty"))}</p>
+      `;
+      return;
+    }
+    container.innerHTML = `
+      <div class="panel-header">
+        <h2>${escapeHtml(t("archive.title"))} (${list.length})</h2>
+      </div>
+      <div class="archive-list">
+        ${list
+          .map(
+            (item) => `
+            <div class="archive-row">
+              <div>
+                <button type="button" class="btn btn-ghost archive-task-title" data-id="${escapeHtml(item.id)}">${escapeHtml(taskTitle(item))}</button>
+                <div class="muted mono">${escapeHtml(item.id)} · ${escapeHtml(formatShortDate(item.updatedAt || item.createdAt))}</div>
+              </div>
+              <div class="action-bar">
+                <button type="button" class="btn btn-secondary btn-sm btn-restore-archive" data-id="${escapeHtml(item.id)}">${escapeHtml(t("action.restore"))}</button>
+              </div>
+            </div>`
+          )
+          .join("")}
+      </div>
+    `;
+    container.querySelectorAll(".archive-task-title").forEach((btn) => {
+      btn.addEventListener("click", () => openDrawer(btn.dataset.id));
+    });
+    container.querySelectorAll(".btn-restore-archive").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.id;
+        if (state.demoMode) {
+          const idx = state.archivedTasks.findIndex((x) => x.id === id);
+          if (idx >= 0) {
+            const [restored] = state.archivedTasks.splice(idx, 1);
+            state.tasks.unshift({ ...restored, archived: false });
+          }
+          showToast(t("toast.restored"));
+          renderAll();
+          return;
+        }
+        await apiJson(`/api/tasks/${encodeURIComponent(id)}/restore`, {
+          method: "POST",
+          body: JSON.stringify({ lang: state.lang }),
+        });
+        showToast(t("toast.restored"));
+        await loadState();
+      });
+    });
+  }
+
+
+  $("btn-live-open").addEventListener("click", () => { if (liveTaskId) openDrawer(liveTaskId); });
+  return { renderBoard, renderLiveActivityBanner };
+}

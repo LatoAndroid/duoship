@@ -93,15 +93,12 @@ const DEMO_INTERACTIVE_ANIM = svgDataUri(`
   <text x="56" y="64" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="15" font-weight="700">Interactive Recording — Dark Mode Toggle → Export PDF Preview</text>
   <rect x="56" y="88" width="688" height="316" rx="10" fill="#0b1220" stroke="#334155"/>
   <rect x="86" y="114" width="210" height="36" rx="8" fill="#2563eb">
-    <animate attributeName="fill" values="#2563eb;#1d4ed8;#16a34a;#2563eb" dur="3.6s" repeatCount="indefinite"/>
   </rect>
   <text x="128" y="137" fill="#ffffff" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Export as PDF</text>
   <rect x="86" y="170" width="628" height="10" rx="5" fill="#1e293b"/>
   <rect x="86" y="170" width="628" height="10" rx="5" fill="#22c55e">
-    <animate attributeName="width" values="40;290;628;628;40" dur="3.6s" repeatCount="indefinite"/>
   </rect>
   <rect x="86" y="200" width="628" height="178" rx="10" fill="#ffffff">
-    <animate attributeName="opacity" values="0.35;0.85;1;1;0.35" dur="3.6s" repeatCount="indefinite"/>
   </rect>
   <text x="112" y="242" fill="#0f172a" font-family="system-ui,sans-serif" font-size="19" font-weight="700">Q4 Product Roadmap — Crisp Light Print Ink</text>
   <rect x="112" y="264" width="460" height="12" rx="5" fill="#cbd5e1"/>
@@ -109,8 +106,6 @@ const DEMO_INTERACTIVE_ANIM = svgDataUri(`
   <rect x="112" y="320" width="210" height="34" rx="8" fill="#dcfce7"/>
   <text x="130" y="342" fill="#15803d" font-family="system-ui,sans-serif" font-size="12" font-weight="700">Contrast check: 15.1:1 OK</text>
   <circle cx="192" cy="132" r="10" fill="#facc15" opacity="0.9">
-    <animate attributeName="cx" values="192;192;520;192" dur="3.6s" repeatCount="indefinite"/>
-    <animate attributeName="cy" values="132;132;242;132" dur="3.6s" repeatCount="indefinite"/>
   </circle>
 </svg>
 `);
@@ -379,6 +374,122 @@ export function createDemoBundle() {
     },
   };
 
+  const pdfTask = tasks[0];
+  const req = tasks.find(({ status }) => status === "shipped");
+  const ready = {
+    ...req, id: "20261126-export-approval", status: "needs_human", priority: "medium",
+    title: "导出长笔记时保留页脚页码", titleEn: "Keep page numbers when exporting long notes",
+    plainSummary: "三个设备已完成验收，可以核对导出效果。", plainSummaryEn: "Three devices passed the export checks.",
+    body: "## Objective\nKeep page numbering visible across multi-page exports.",
+  };
+  tasks.push(ready);
+  const exampleCell = qaReports[pdfTask.id].cells["pdf-dark-header"];
+  const diffs = {
+    [pdfTask.id]: { repos: [{ repoId: "export-engine", diff: "--- a/print.css\n+++ b/print.css\n@@ -1 +1 @@\n-.page-header { color: var(--ink); }\n+.page-header { color: #0f172a; }" }] },
+  };
+
+  for (const task of tasks) {
+    if (task === pdfTask) continue;
+    const deviceList = targets.slice(0, 3).map((target) => ({ ...target, status: "pass" }));
+    const before = DEMO_SHOT_BASELINE;
+    const after = task === ready ? DEMO_SHOT_PASS : svgDataUri(`
+      <svg xmlns="http://www.w3.org/2000/svg" width="800" height="500" viewBox="0 0 800 500">
+        <rect width="800" height="500" fill="#e7edf5"/>
+        <rect x="62" y="44" width="676" height="412" rx="12" fill="white" stroke="#bfcde0"/>
+        <rect x="62" y="44" width="676" height="58" rx="12" fill="#192940"/>
+        <text x="92" y="80" fill="white" font-family="system-ui" font-size="18">NoteCraft Studio</text>
+        <text x="105" y="148" fill="#54657d" font-family="system-ui" font-size="14">DEMO PREVIEW / 演示预览</text>
+        <text x="105" y="189" fill="#192940" font-family="system-ui" font-size="20">${task.titleEn.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</text>
+        <rect x="105" y="228" width="540" height="54" rx="8" fill="#e9f2ed"/>
+        <rect x="122" y="249" width="394" height="10" rx="5" fill="#8aaea0"/>
+        <rect x="105" y="317" width="490" height="11" rx="5" fill="#dce4ef"/>
+        <rect x="105" y="346" width="414" height="11" rx="5" fill="#e5eaf2"/>
+      </svg>`);
+    const checked = ["needs_human", "shipped"].includes(task.status) && !task.challengeActive;
+    const status = checked ? "pass" : "skipped";
+    qaReports[task.id] = {
+      taskId: task.id,
+      summary: { pass: checked ? deviceList.length : 0, fail: 0, blocked: 0 },
+      targets: deviceList.map((item) => ({ ...item, status })),
+      cases: [{ id: "preview", title: "Preview Comparison", titleZh: "画面对比" }],
+      cells: {
+        preview: Object.fromEntries(deviceList.map((target) => [target.id, {
+          id: "preview", title: "Preview Comparison", titleZh: "画面对比", status,
+          plainStatus: checked ? "页面内容和操作入口均已检查。" : "以下为演示样例，实际验收结果尚未记录。",
+          plainStatusEn: checked ? "Page content and controls passed." : "Sample evidence. No test result has been recorded yet.",
+          baselineUrl: before, screenshots: [{ path: after, label: "Preview", labelZh: "预览", directUrl: true }],
+        }])),
+      },
+    };
+  }
+
+  const timelines = {};
+  const past = (minutes) => new Date(Date.now() - minutes * 60000).toISOString();
+  const sampleStage = (id, phase, status, summaryZh, summary, options = {}) => ({
+    id, phase, status, summaryZh, summary,
+    startedAt: past(options.start ?? 35), finishedAt: status === "running" ? "" : past((options.start ?? 35) - 3),
+    actor: options.actor || "", actorZh: options.actorZh || "", model: options.model || "", round: options.round,
+    verdict: options.verdict,
+    events: (options.steps || []).map(([textZh, text], index) => ({ seq: index + 1, textZh, text })),
+    media: options.media || [],
+  });
+  for (const task of tasks) {
+    const rank = { backlog: 0, coding: 1, review: 2, testing: 3, needs_human: 4, shipped: 5 }[task.status];
+    const stages = [sampleStage("scope", "plan", "passed", "已确认需求范围和验收条件。", "Scope and checks are defined.", {
+      start: 61, actor: "Orchestrator", actorZh: "编排者",
+      steps: [["确认目标设备。", "Chose the target devices."], ["记录改动边界。", "Recorded the change boundaries."]],
+    })];
+    if (rank >= 1) stages.push(sampleStage("coding-1", "coding", task.challengeActive ? "failed" : rank === 1 ? "running" : "passed",
+      task.challengeActive ? "需要确认同步冲突提醒出现的时机。" : "已沿用户路径检查主要改动。",
+      task.challengeActive ? "Need a decision on when to show sync conflicts." : "Checked the changed user flow.", {
+        start: 49, actor: "Codex", model: task.executorModel, round: 1,
+        steps: [["核对现有行为。", "Checked current behavior."], ["更新受影响的模块。", "Updated the affected module."],
+          ["运行针对性测试。", "Ran targeted tests."], ["记录过程截图。", "Recorded a milestone screenshot."]],
+        media: rank > 1 ? [{ url: qaReports[task.id].cells[task === pdfTask ? "pdf-dark-header" : "preview"]["web-chrome"].screenshots[0].path,
+          labelZh: "实现预览", label: "Implementation preview" }] : [],
+      }));
+    if (rank >= 2 && !task.challengeActive) stages.push(sampleStage("review-1", "review", rank === 2 ? "running" : task === ready ? "failed" : "passed",
+      task === ready ? "页脚在长文档中跨页时被裁切。" : "独立检查了改动与回归范围。",
+      task === ready ? "Found clipped page footers in long documents." : "Checked the change and regression scope.", {
+        start: 36, actor: "Independent reviewer", actorZh: "独立审查员", round: 1,
+        verdict: rank === 2 ? undefined : task === ready ? "REWORK" : "PASS",
+        steps: [["核对异常输入和键盘路径。", "Checked edge cases and keyboard navigation."]],
+      }));
+    if (task === ready) stages.push(
+      sampleStage("coding-2", "coding", "passed", "修复跨页裁切，并补测长笔记。", "Fixed clipping and checked long notes.", {
+        start: 27, actor: "Codex", model: task.executorModel, round: 2,
+        steps: [["调整页脚边距。", "Adjusted footer margins."], ["验证多页导出。", "Verified multi-page exports."]],
+      }),
+      sampleStage("review-2", "review", "passed", "已确认跨页页脚完整显示。", "Confirmed footers display across pages.", {
+        start: 17, actor: "Independent reviewer", actorZh: "独立审查员", round: 2, verdict: "PASS",
+      }),
+    );
+    if (rank >= 3 && !task.challengeActive) stages.push(sampleStage("qa-final", "qa", task === pdfTask ? "running" : "passed",
+      task === pdfTask ? "正在复核 Windows 页眉对比度。" : "已检查目标设备上的操作和画面。",
+      task === pdfTask ? "Checking Windows header contrast." : "Checked the flow and visuals on the target devices.", {
+        start: 9, actor: "QA runner", actorZh: "验收执行器", round: task === ready ? 2 : 1,
+        steps: [["保存改动前的截图。", "Saved the baseline screenshot."], ["按同一路径复测并保存结果。", "Replayed the flow and saved the result."]],
+        media: task === pdfTask ? [{ url: exampleCell["win-desktop"].screenshots[0].path, label: "Windows QA", labelZh: "Windows 验收截图" }] : [],
+      }));
+    if (rank === 5) stages.push(sampleStage("land", "land", "passed", "成果已合入主干。", "Merged the approved changes.", { start: 3 }));
+    timelines[task.id] = stages;
+  }
+
+  for (const [caseId, cells] of Object.entries(qaReports[pdfTask.id].cells)) {
+    const titles = {
+      "pdf-dark-header": ["深色模式页眉对比度", "Dark-mode Header Contrast"],
+      "pdf-high-dpi": ["高分屏布局", "High-DPI Layout"],
+      "export-speed": ["长文档导出流程", "Long-document Export"],
+    };
+    const [titleZh, title] = titles[caseId];
+    Object.assign(qaReports[pdfTask.id].cases.find(({ id }) => id === caseId), { titleZh, title });
+    for (const cell of Object.values(cells)) {
+      cell.titleZh = titleZh;
+      for (const shot of cell.screenshots) shot.labelZh ||= "导出预览";
+      for (const clip of cell.gifs) clip.labelZh ||= "导出过程";
+    }
+  }
+
   const nodes = {
     self: "dev-mac",
     nodes: [
@@ -415,6 +526,8 @@ export function createDemoBundle() {
     tasks,
     archivedTasks: [],
     liveJobs,
+    timelines,
+    diffs,
     qaReports,
     nodes,
     detectedDefaults,

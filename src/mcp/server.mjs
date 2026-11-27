@@ -37,6 +37,8 @@ import {
 } from "../core/worktree.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
 
+import { mutateTaskTimeline, TIMELINE_PHASES, TIMELINE_STATUSES } from "../core/timeline.mjs";
+
 const TOOLS = [
   {
     name: "duoship_env_detect",
@@ -101,6 +103,26 @@ const TOOLS = [
         worktreeDir: { type: "string" },
         body: { type: "string" },
         appendLog: { type: "string" },
+      },
+      required: ["task_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "duoship_timeline_append",
+    description: "Record a task stage, a progress event, or a media attachment. Supply stage_id to update an existing stage.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_root: { type: "string" },
+        task_id: { type: "string" },
+        stage_id: { type: "string" },
+        phase: { type: "string", enum: TIMELINE_PHASES },
+        status: { type: "string", enum: TIMELINE_STATUSES },
+        title: { type: "string" },
+        summary: { type: "string" },
+        event: { type: "string" },
+        media: { type: "string" },
       },
       required: ["task_id"],
       additionalProperties: false,
@@ -214,6 +236,8 @@ const TOOLS = [
         reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
         role: { type: "string", enum: ["executor", "reviewer", "qaRunner"] },
         task_id: { type: "string" },
+        stage_phase: { type: "string", enum: TIMELINE_PHASES },
+        stage_title: { type: "string" },
         wait_seconds: { type: "number", default: 20 },
       },
       required: ["prompt"],
@@ -356,6 +380,8 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
       }
       case "duoship_board_update":
         return updateBoardTask(root, args.task_id, args);
+      case "duoship_timeline_append":
+        return mutateTaskTimeline(root, args.task_id, { ...args, stageId: args.stage_id });
       case "duoship_worktree_create": {
         const manifest = createTaskWorkspace(root, {
           taskId: args.task_id,
@@ -423,6 +449,8 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
           reasoningEffort: args.reasoning_effort || "",
           role: args.role || "",
           taskId: args.task_id || "",
+          stagePhase: args.stage_phase,
+          stageTitle: args.stage_title,
           waitSeconds: args.wait_seconds ?? 20,
         });
       case "duoship_models_config": {

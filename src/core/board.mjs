@@ -12,6 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DUOSHIP_DIRNAME, nowIso } from "./config.mjs";
+import { appendTimelineStage, hasBoardPlan } from "./timeline.mjs";
 import { validateTaskId } from "./worktree.mjs";
 
 export const BOARD_COLUMNS = [
@@ -183,8 +184,11 @@ export function createBoardTask(projectRoot, input) {
   const rawId = input.id ? validateTaskId(input.id) : validateTaskId(slugifyTaskId(input.title));
   let id = rawId;
   let counter = 2;
-  while (fs.existsSync(path.join(dir, `${id}.md`))) {
-    id = `${rawId}-${counter++}`;
+  while (fs.existsSync(path.join(dir, `${id}.md`)) ||
+      fs.existsSync(path.join(getArchiveDir(projectRoot), `${id}.md`)) ||
+      hasBoardPlan(projectRoot, id)) {
+    const suffix = `-${counter++}`;
+    id = `${rawId.slice(0, 64 - suffix.length)}${suffix}`;
   }
 
   const ts = nowIso();
@@ -221,6 +225,15 @@ export function createBoardTask(projectRoot, input) {
 
   const fullPath = path.join(dir, `${id}.md`);
   fs.writeFileSync(fullPath, `${serializeFrontmatter(meta)}\n\n${body.trim()}\n`, "utf8");
+  try {
+    appendTimelineStage(projectRoot, id, {
+      id: "plan", phase: "plan", status: "passed", startedAt: ts, finishedAt: ts,
+      summary: "The task and its scope are on the workbench.", summaryZh: "需求和任务边界已记录。",
+    });
+  } catch (error) {
+    fs.unlinkSync(fullPath);
+    throw error;
+  }
   return getBoardTask(projectRoot, id);
 }
 
