@@ -5,7 +5,7 @@
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20-brightgreen.svg)](./package.json)
 [![Zero Runtime Deps](https://img.shields.io/badge/Runtime%20Dependencies-0-16a34a.svg)](./package.json)
 
 ---
@@ -21,10 +21,10 @@ Running a single AI coding agent in a chat window breaks down fast when you ship
 
 **DuoShip solves all four with a lightweight, file-backed architecture:**
 
-1. **Verified Antigravity + Codex Adversarial Pairing (with Open Extension Interface)**: officially dogfooded end-to-end with **Antigravity** (Orchestrator & Independent Fresh-Eyes Subagent Reviewer via standard MCP) + **Codex CLI** (Coding Executor & QA Runner). Codex roles automatically track your latest CLI default model (`high` reasoning for coding, `medium` for QA) and support exact `--model` / reasoning effort overrides via the UI or `duoship models set`. Want to plug in Claude Code, Gemini CLI, or OpenCode? Use the built-in `custom` CLI interface or see [Adapter Extension Guide](./docs/adapters.md).
-2. **Simple View for Everyone + Developer Mode**: non-developers see plain-language progress stages, visual GIF/screenshot QA evidence, and clear one-click decisions without wading through Git jargon; developers flip on **Developer Mode** anytime for multi-repo diffs, branches, worktrees, adapter/model overrides, and CLI prompts.
+1. **Verified Antigravity + Codex Adversarial Pairing (with Open Extension Interface)**: officially dogfooded end-to-end with **Antigravity** (Orchestrator & Independent Fresh-Eyes Subagent Reviewer via standard MCP) + **Codex CLI** (Coding Executor & Playwright QA Runner). Codex roles automatically track your latest CLI default model (`xhigh` reasoning for coding, `high` for QA) and support instant auto-saving overrides via the topbar model pill or `duoship models set`. Want to plug in another CLI? Use the built-in `custom` CLI interface or see [Adapter Extension Guide](./docs/adapters.md).
+2. **Unified Calm Workbench (Simple View + Developer Mode)**: a focused 4-column board (plus list & archive views) with a zero-flicker collapsible **multi-stage live timeline** (`Plan → Coding R1/R2 → Independent Review → Visual QA → Shipped`), sticky auto-scroll, state-machine-driven primary CTAs, inline rework notes, and in-place Before/After comparison + lightbox without jumping across tabs. Flip on **Developer Mode** anytime for multi-repo diffs, worktrees, and CLI prompts.
 3. **30-Second Agent-First Setup (`duoship-setup` Skill)**: install DuoShip's built-in Skills and tell your agent *"Set up DuoShip for this project"*—it inspects your single/polyrepo layout, installed AI CLIs, and local VM runtimes (UTM, VMware, Parallels, Docker), then generates clean configs automatically. Manual CLI & JSON setup is fully supported too.
-4. **Visual QA Matrix + Interactive GIFs + Baseline Diff Slider**: single laptop or multi-OS matrix—view animated interaction GIFs/WebMs, drag a before/after baseline screenshot slider, click once to send failures back for rework, or export a standalone single-file `report.html`.
+4. **In-Place Visual QA + Interactive WebM/GIF + Baseline Diff Slider**: single laptop or multi-OS matrix—switch devices, drag a 16:10 before/after baseline screenshot slider, watch real interaction recordings, inspect full-res images in a keyboard-friendly lightbox, or export a standalone single-file `report.html`.
 5. **Symmetric Peer Mesh (Optional)**: starts in **zero-config single-machine mode**. When you add extra machines (Windows / macOS / Linux), every machine runs the same `duoship` binary and can act as **Controller OR QA Worker anytime**—over LAN IP, Tailscale, EasyTier, ZeroTier, or SSH tunnels.
 
 > **Polyrepo Isolation Boundary**: in multi-repo workspaces, target repositories for a task receive isolated `git worktree` checkouts while untouched sibling repositories are symlinked read-through so cross-repo imports and shared builds keep working without duplicating gigabytes of code. DuoShip records baseline HEAD SHAs for every sibling repo at worktree creation time and flags any unexpected sibling dirty files or HEAD drift during `duoship worktree diff`.
@@ -66,7 +66,7 @@ flowchart TB
 
 ## ⚡ Quick Start (Single Laptop — 30 Seconds)
 
-**Prerequisites**: `Git`, `Node.js 22+`, and at least one AI coding CLI (e.g. `codex`, `claude`, `gemini`, or `opencode`). No database, no Docker, no Python required.
+**Prerequisites**: `Git`, `Node.js 20+` (`22+` recommended), and **Codex CLI** (plus **Antigravity** or any MCP host; custom CLIs are supported via `docs/adapters.md`). No database, no Docker, no Python required.
 
 ### Option A: Agent-First Setup (Recommended)
 

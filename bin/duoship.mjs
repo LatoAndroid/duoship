@@ -4,7 +4,7 @@
  *
  * Usage:
  *   duoship doctor [--json]
- *   duoship init [--executor codex|claude|gemini|opencode] [--force]
+ *   duoship init [--executor codex] [--force]
  *   duoship install-skills [--target all|antigravity|codex|claude] [--with-mcp]
  *   duoship ui [--port 4600] [--host 127.0.0.1] [--demo]
  *   duoship mcp [--project-root <dir>]
@@ -138,10 +138,13 @@ function registerAntigravityMcp(mcpConfigPath, projectRoot) {
   fs.mkdirSync(path.dirname(mcpConfigPath), { recursive: true });
   let cfg = {};
   if (fs.existsSync(mcpConfigPath)) {
-    cfg = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8"));
-    const backup = `${mcpConfigPath}.bak.${Date.now()}`;
-    fs.copyFileSync(mcpConfigPath, backup);
-    console.log(`Backed up MCP config: ${backup}`);
+    const raw = fs.readFileSync(mcpConfigPath, "utf8").trim();
+    if (raw) {
+      cfg = JSON.parse(raw);
+      const backup = `${mcpConfigPath}.bak.${Date.now()}`;
+      fs.copyFileSync(mcpConfigPath, backup);
+      console.log(`Backed up MCP config: ${backup}`);
+    }
   }
   cfg.mcpServers = cfg.mcpServers || {};
   cfg.mcpServers.duoship = {

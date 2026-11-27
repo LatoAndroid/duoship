@@ -5,7 +5,7 @@
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20-brightgreen.svg)](./package.json)
 [![零运行时依赖](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6%E4%BE%9D%E8%B5%96-0-16a34a.svg)](./package.json)
 
 ---
@@ -21,10 +21,10 @@
 
 **DuoShip 用最轻的本地文件架构一次解决这 4 个问题：**
 
-- **实测验证的 Antigravity + Codex 双核对抗（保留开放扩展接口）**：官方端到端实测 **Antigravity（标准 MCP 主控 + 独立干净子代理对抗审校） + Codex CLI（编码执行 + 真机 QA）**，不虚假承诺未真测过的第三方 CLI。Codex 默认自动追踪本机最新默认模型（复杂编码 `high`、测试 `medium`），也可在工作台「AI 与模型」页或 `duoship models set` 精确指定模型 ID 与推理强度；同时保留 `custom` 自定义 CLI 模板与 `registerAdapter` 扩展点，方便社区接入其他工具（见 [适配器扩展指南](./docs/adapters.md)）。执行端拥有 **Freedom Zone（自主优化权）** 与 **`[CHALLENGE]` 质疑权**，独立审校看真实 `git diff` 并硬限最多 2 轮防死循环。
-- **普通人看得懂、开发者用得爽的双模式界面**：默认「简洁视图」用白话呈现任务进度、交互 GIF 与前后对比图，产品/设计师/非技术负责人一眼就能看懂并拍板；点右上角切换「开发者模式」立刻展开多仓 Git Diff、分支与 Worktree、单任务模型覆盖与编排指令。
+- **实测验证的 Antigravity + Codex 双核对抗（保留开放扩展接口）**：官方端到端实测 **Antigravity（标准 MCP 主控 + 独立干净子代理对抗审校） + Codex CLI（编码执行 + Playwright 真机 QA）**，不虚假承诺未真测过的第三方 CLI。Codex 默认自动追踪本机最新默认模型（复杂编码 `xhigh`、实机验收 `high`），可在顶栏精简模型设置弹窗（即时自动保存）或 `duoship models set` 精确指定模型 ID 与推理强度；同时保留 `custom` 自定义 CLI 模板与 `registerAdapter` 扩展点（见 [适配器扩展指南](./docs/adapters.md)）。执行端拥有 **Freedom Zone（自主优化权）** 与 **`[CHALLENGE]` 质疑权**，独立审校看真实 `git diff` 并硬限最多 2 轮防死循环。
+- **一体化冷静工作台（简洁视图 + 开发者模式）**：清爽的 4 栏聚焦首页（支持看板/列表与归档切换）；点开任意任务在**同一面板内**即可完整查看 **零闪烁分阶段手风琴实时流**（`立项 → 编码 R1/R2 → 独立盲审 → 实机验收 → 确认上线`，支持 Sticky Auto-Scroll 上滑暂停与「↓ 回到最新」）、状态机驱动的单一主按钮、内联多行返工意见框，以及 **16:10 前后对比滑块、录屏与同页键盘灯箱**，全程不跳页。切换「开发者模式」随时展开多仓 Git Diff 与编排指令。
 - **30 秒 Skill 全自动配置（也支持完整手动配置）**：把内置 `duoship-setup` Skill 交给你的 Agent 说一句“帮我给当前项目配好 DuoShip”，它会自动扫描单仓/多仓、构建测试脚本、本机 AI CLI 与虚拟机（UTM / VMware / Parallels / Docker 通用），生成全部配置与首批测试用例卡。
-- **高颜值可视化测试矩阵页（支持交互 GIF + 基线滑块对比）**：单机展示清爽列表，多端自动展成「平台 × 专项用例」红绿灯矩阵；点任意格看 **3～8 秒交互 GIF/录屏、高清截图、与上次通过基线图的左右拖拽对比**，一键“带报错打回修复”或导出**单文件 `report.html`**。
+- **同页可视化实机验收（支持交互 WebM/GIF + 16:10 基线滑块对比）**：单机或多设备结果直接在任务详情内切换查看，拖动前后对比滑块、播放 3～8 秒真实交互录屏、同页灯箱翻页缩放，一键内联退回修改或导出**单文件 `report.html`**。
 - **全对等节点网格（单机零配置，多机随时切换主控）**：只有 1 台电脑时 3 分钟开箱即用；有多台测试机时每台装同一套 `duoship`，坐哪台开工作台哪台就是主控，其余在线机器自动当带 FIFO 排队锁的测试节点——网络层零绑定（局域网 IP / Tailscale / EasyTier / ZeroTier / SSH 隧道均可）。
 
 > **多仓 Worktree 隔离边界说明**：在 Polyrepo 模式下，本次涉及修改的目标仓库会创建独立 `git worktree` 与短期 `task/<id>` 分支；未涉及的兄弟仓库以符号链接透传，保证跨仓依赖与联调构建立即可用而无需重复拷贝数 GB 代码。DuoShip 会在创建工作区时记录所有兄弟仓库的基线 `HEAD` 提交，若执行端意外修改了非目标仓库或切换了其提交，`duoship worktree diff` 会自动高亮告警。
@@ -66,7 +66,7 @@ flowchart TB
 
 ## ⚡ 30 秒快速上手（单机零门槛）
 
-**前置条件**：只需 `Git` + `Node.js 22+` + 至少 1 个你已登录的 AI CLI（如 `codex` / `claude` / `gemini` / `opencode`）。无需数据库、无需 Docker、无需 Python。
+**前置条件**：只需 `Git` + `Node.js 20+`（推荐 `22+`）+ **Codex CLI**（配合 **Antigravity** 或任意支持标准 MCP 的宿主；也可通过 `docs/adapters.md` 接入自定义 CLI）。无需数据库、无需 Docker、无需 Python。
 
 ### 方式 A：Agent 全自动配置（推荐）
 
