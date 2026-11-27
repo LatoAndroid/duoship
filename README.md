@@ -144,7 +144,7 @@ When two computers are in different places (not on the same Wi-Fi), they cannot 
    ```text
    Help me connect my second computer to DuoShip and give me a short message I can paste to the AI on that computer.
    ```
-3. **Pass one message back and forth**: paste that message to the AI on your second computer, then paste its reply back to your main computer's AI. No IP math, no editing JSON—open the **Devices** tab and your second computer shows up **Online**.
+3. **Pair your devices**: paste that message to the AI on your second computer. Exchange the pairing files between your devices using a private transfer such as Tailscale Taildrop. Keep the files out of the chat. Open **Devices** to confirm the second computer shows up **Online**.
 
 ### 3. Get One Unified Link for Your Phone & All Computers
 

@@ -53,17 +53,18 @@ When a user wants to connect another computer (e.g. Mac Mini, Windows desktop, L
 
 ### On the Primary Machine (Controller)
 1. Detect the best reachable private address: prefer `tailscale ip -4` if Tailscale is active, otherwise local LAN IP (`ipconfig getifaddr en0` on macOS, `ipconfig` on Windows, `hostname -I` on Linux).
-2. Ensure this machine's Peer Node is initialized and listening on `0.0.0.0:4590`:
-   - `node <duoship>/bin/duoship.mjs node init --name <self-name> --bind-host 0.0.0.0 --port 4590`
-   - `node <duoship>/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root <projectRoot>`
+2. Reuse an existing Peer Node when available. Otherwise, initialize and start it on the private address that the other device can reach:
+   - `node <duoship>/bin/duoship.mjs node init --name <self-name> --bind-host <private-ip> --port 4590`
+   - `node <duoship>/bin/duoship.mjs node start --host <private-ip> --port 4590 --project-root <projectRoot>`
+   - Suppress `node init` output when running it through an agent tool because it prints the node credential.
 3. Give the user **ONE copy-paste paragraph** to send to the second machine's Agent (Antigravity / Codex). That prompt MUST instruct the peer Agent to:
    - Clone/pull `https://github.com/LatoAndroid/duoship.git` into `~/duoship`
    - Verify Node `>= 20`, Git, Codex CLI, and run `install-skills --target all --with-mcp`
-   - Run `node init --name <peer-name> --bind-host 0.0.0.0 --port 4590` and start `node start --host 0.0.0.0 --port 4590 --project-root <repo>` in the background
+   - Reuse its running Peer Node, or initialize and start it on its own private address with the commands above.
    - Probe `curl -s -o /dev/null -w "%{http_code}" http://<primary-ip>:4590/health` (expecting `401` to confirm network & firewall reachability)
-   - Reply with its verified Tailscale/LAN IP + ready-to-paste peer JSON snippet (`url`, `token`, `defaultAdapter`, `tags`).
-4. When the user pastes the peer Agent's reply back:
-   - Automatically merge that peer entry into `~/.duoship/mesh.json` (`chmod 600`), never committing it to Git.
+   - Exchange only the two devices' own peer entries using an existing private transfer such as Taildrop or SCP. Report the device name and connection status in chat. Keep the token and the peer JSON out of chat, command output, and Git.
+4. When the transferred peer entry arrives:
+   - Merge it into `~/.duoship/mesh.json` (`chmod 600`), preserve all other entries, and remove the temporary transfer copy after import.
    - Verify connectivity via `duoship_agent_nodes` (or `/api/nodes`) and confirm the new device shows **Online** in the Workbench's **Devices** tab.
 
 ---
