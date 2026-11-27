@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://duoship.dev/schemas/run-result.v1.json",
+  "title": "DuoShip QA Run Result v1",
+  "type": "object",
+  "required": ["taskId", "targetId", "cases"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "taskId": { "type": "string", "minLength": 2 },
+    "targetId": { "type": "string", "minLength": 1 },
+    "targetLabel": { "type": "string" },
+    "os": { "type": "string" },
+    "arch": { "type": "string" },
+    "hostApp": { "type": "string" },
+    "commit": { "type": "string" },
+    "branch": { "type": "string" },
+    "runnerAdapter": { "type": "string" },
+    "status": { "type": "string", "enum": ["pass", "fail", "blocked", "skipped"] },
+    "summary": { "type": "string" },
+    "startedAt": { "type": "string", "format": "date-time" },
+    "finishedAt": { "type": "string", "format": "date-time" },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "status": { "type": "string", "enum": ["pass", "fail", "blocked", "skipped"] },
+          "durationMs": { "type": "number", "minimum": 0 },
+          "assertions": { "type": "array", "items": { "type": "string" } },
+          "error": { "type": "string" },
+          "logExcerpt": { "type": "string" },
+          "screenshots": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path"],
+              "properties": {
+                "path": { "type": "string" },
+                "label": { "type": "string" }
+              }
+            }
+          },
+          "gifs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path"],
+              "properties": {
+                "path": { "type": "string" },
+                "label": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

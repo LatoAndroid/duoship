@@ -1,0 +1,231 @@
+/**
+ * Environment, Repository, AI CLI, and VM Runtime Auto-Detector.
+ * Powers both `duoship doctor`, `duoship init`, and the `duoship-setup` Agent-First Skill.
+ */
+
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { buildWindowsCmdLine, findCodexBin, resolveExecutableOnPath } from "./adapters.mjs";
+import { getCurrentBranch, getGitVersion } from "./git.mjs";
+
+function probeCommand(cmd, args = ["--version"]) {
+  const resolved = resolveExecutableOnPath(cmd);
+  let res;
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(resolved)) {
+    const comspec = process.env.ComSpec || "cmd.exe";
+    const cmdLine = `"${buildWindowsCmdLine(resolved, args)}"`;
+    res = spawnSync(comspec, ["/d", "/s", "/c", cmdLine], {
+      encoding: "utf8",
+      timeout: 4000,
+      windowsVerbatimArguments: true,
+    });
+  } else {
+    res = spawnSync(resolved, args, { encoding: "utf8", timeout: 4000 });
+  }
+  if (res.status === 0) {
+    const lines = `${res.stdout || ""}\n${res.stderr || ""}`
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("WARNING:"));
+    return {
+      available: true,
+      bin: resolved,
+      output: lines[0] || "",
+    };
+  }
+  return { available: false, bin: resolved, output: "" };
+}
+
+export function detectRepositories(rootDir) {
+  const resolved = path.resolve(rootDir);
+  const repos = [];
+  const rootHasGit = fs.existsSync(path.join(resolved, ".git"));
+
+  const childRepos = [];
+  for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const childDir = path.join(resolved, entry.name);
+    if (fs.existsSync(path.join(childDir, ".git"))) {
+      childRepos.push({
+        id: entry.name,
+        path: entry.name,
+        branch: safeBranch(childDir),
+        stack: detectStack(childDir),
+      });
+    }
+  }
+
+  if (childRepos.length > 0) {
+    return { mode: "polyrepo", rootHasGit, repos: childRepos };
+  }
+  if (rootHasGit) {
+    repos.push({
+      id: path.basename(resolved),
+      path: ".",
+      branch: safeBranch(resolved),
+      stack: detectStack(resolved),
+    });
+    return { mode: "single", rootHasGit: true, repos };
+  }
+  return { mode: "single", rootHasGit: false, repos: [] };
+}
+
+function safeBranch(dir) {
+  try {
+    return getCurrentBranch(dir);
+  } catch {
+    return "unknown";
+  }
+}
+
+function detectStack(dir) {
+  const tags = [];
+  if (fs.existsSync(path.join(dir, "package.json"))) {
+    tags.push("node");
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+      const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+      if (deps.electron) tags.push("electron");
+      if (deps.next) tags.push("nextjs");
+      if (deps.vue) tags.push("vue");
+      if (deps.react) tags.push("react");
+      if (deps.playwright || deps["@playwright/test"]) tags.push("playwright");
+    } catch {
+      // ignore
+    }
+  }
+  if (fs.existsSync(path.join(dir, "pom.xml"))) tags.push("java-maven");
+  if (fs.existsSync(path.join(dir, "pyproject.toml")) || fs.existsSync(path.join(dir, "requirements.txt"))) {
+    tags.push("python");
+  }
+  if (fs.existsSync(path.join(dir, "Cargo.toml"))) tags.push("rust");
+  if (fs.existsSync(path.join(dir, "go.mod"))) tags.push("go");
+  if (fs.readdirSync(dir).some((f) => f.endsWith(".csproj") || f.endsWith(".sln"))) {
+    tags.push("dotnet");
+  }
+  return tags;
+}
+
+export function detectAiClis() {
+  const codexBin = findCodexBin();
+  return {
+    codex: probeCommand(codexBin, ["--version"]),
+    agy: probeCommand("agy", ["--version"]),
+  };
+}
+
+export function detectVmRuntimes() {
+  const runtimes = [];
+
+  // 1. UTM (macOS Apple Silicon / QEMU)
+  const utmBins = ["utmctl", "/Applications/UTM.app/Contents/MacOS/utmctl"];
+  for (const bin of utmBins) {
+    if (bin.startsWith("/") && !fs.existsSync(bin)) continue;
+    const res = spawnSync(bin, ["list"], { encoding: "utf8", timeout: 4000 });
+    if (res.status === 0) {
+      const vms = (res.stdout || "")
+        .split(/\r?\n/)
+        .slice(1)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      runtimes.push({ type: "utm", bin, available: true, vms });
+      break;
+    }
+  }
+
+  // 2. VMware Fusion / Workstation (vmrun)
+  const vmrunBins = [
+    "vmrun",
+    "/Applications/VMware Fusion.app/Contents/Public/vmrun",
+    "C:\\Program Files (x86)\\VMware\\VMware Workstation\\vmrun.exe",
+  ];
+  for (const bin of vmrunBins) {
+    if ((bin.startsWith("/") || bin.includes(":\\")) && !fs.existsSync(bin)) continue;
+    const res = spawnSync(bin, ["list"], { encoding: "utf8", timeout: 4000 });
+    if (res.status === 0) {
+      const runningVms = (res.stdout || "")
+        .split(/\r?\n/)
+        .slice(1)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const discovered = new Set(runningVms.map((p) => path.basename(p, ".vmx")));
+      // Also scan standard VMware Fusion bundle directory so stopped VMs are discovered too.
+      const fusionDir = path.join(os.homedir(), "Virtual Machines.localized");
+      try {
+        if (fs.existsSync(fusionDir)) {
+          for (const entry of fs.readdirSync(fusionDir, { withFileTypes: true })) {
+            if (entry.isDirectory() && entry.name.endsWith(".vmwarevm")) {
+              discovered.add(entry.name.replace(/\.vmwarevm$/, ""));
+            }
+          }
+        }
+      } catch {
+        // ignore sandbox / permission restriction
+      }
+      runtimes.push({ type: "vmware", bin, available: true, vms: [...discovered] });
+      break;
+    }
+  }
+
+  // 3. Parallels Desktop (prlctl)
+  const prl = probeCommand("prlctl", ["list", "--all"]);
+  if (prl.available) {
+    runtimes.push({ type: "parallels", bin: "prlctl", available: true, vms: [] });
+  }
+
+  // 4. Docker
+  const docker = probeCommand("docker", ["--version"]);
+  if (docker.available) {
+    runtimes.push({ type: "docker", bin: "docker", available: true, vms: [] });
+  }
+
+  return runtimes;
+}
+
+export function detectCliDefaultModels() {
+  const defaults = {
+    codex: { model: "", reasoningEffort: "", source: "" },
+  };
+
+  // Codex CLI default from env or ~/.codex/config.toml (read-only best effort)
+  if (process.env.CODEX_MODEL) {
+    defaults.codex.model = process.env.CODEX_MODEL.trim();
+    defaults.codex.source = "env:CODEX_MODEL";
+  } else {
+    try {
+      const codexCfg = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "config.toml");
+      if (fs.existsSync(codexCfg)) {
+        const text = fs.readFileSync(codexCfg, "utf8");
+        const m = text.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+        const e = text.match(/^\s*model_reasoning_effort\s*=\s*["']([^"']+)["']/m);
+        if (m) {
+          defaults.codex.model = m[1].trim();
+          defaults.codex.source = "~/.codex/config.toml";
+        }
+        if (e) defaults.codex.reasoningEffort = e[1].trim();
+      }
+    } catch {
+      // sandbox or unreadable home config
+    }
+  }
+
+  return defaults;
+}
+
+export function detectEnvironment(rootDir) {
+  return {
+    hostname: os.hostname(),
+    platform: process.platform,
+    arch: process.arch,
+    nodeVersion: process.version,
+    gitVersion: getGitVersion(),
+    ffmpeg: probeCommand("ffmpeg", ["-version"]),
+    tailscale: probeCommand("tailscale", ["version"]),
+    aiClis: detectAiClis(),
+    cliDefaultModels: detectCliDefaultModels(),
+    vmRuntimes: detectVmRuntimes(),
+    workspace: detectRepositories(rootDir),
+  };
+}

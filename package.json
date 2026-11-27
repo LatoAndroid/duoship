@@ -1,0 +1,42 @@
+{
+  "name": "duoship",
+  "version": "0.1.0",
+  "description": "Local-first, provider-agnostic dual-agent coding, adversarial review, peer-mesh QA matrix, and visual GIF test workbench.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "duoship": "./bin/duoship.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skills/",
+    "docs/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "ui": "node bin/duoship.mjs ui",
+    "mcp": "node bin/duoship.mjs mcp",
+    "doctor": "node bin/duoship.mjs doctor"
+  },
+  "keywords": [
+    "ai-agent",
+    "dual-agent",
+    "adversarial-review",
+    "codex",
+    "claude-code",
+    "gemini",
+    "antigravity",
+    "mcp",
+    "git-worktree",
+    "kanban",
+    "qa-matrix",
+    "visual-testing"
+  ]
+}

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NoteCraft Studio — Export Preview Demo</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="theme-dark">
+  <header class="topbar">
+    <div class="brand">NoteCraft Studio <span class="pill">Demo App</span></div>
+    <div class="controls">
+      <button id="btn-theme" class="btn">Editor: Dark Mode</button>
+      <span id="contrast-badge" class="status-pill">Checking...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="editor-pane">
+      <h2>Markdown Editor</h2>
+      <label class="field-label">Document Title</label>
+      <input id="note-title" class="input" value="Q4 Product Roadmap — NoteCraft" />
+      <label class="field-label">Body</label>
+      <textarea id="note-body" class="textarea" rows="10">## Key Milestones
+- Ship crisp PDF export across Light & Dark themes
+- Guarantee WCAG AAA (>= 7.0:1) contrast on exported white-paper headers
+- Preserve on-screen Dark Mode editor comfort while printing cleanly</textarea>
+    </section>
+
+    <section class="preview-pane">
+      <h2>PDF Export Preview (White Paper)</h2>
+      <div id="pdf-paper" class="pdf-paper">
+        <div id="pdf-header" class="pdf-header">
+          <div id="pdf-title" class="pdf-title">Q4 Product Roadmap — NoteCraft</div>
+          <div id="pdf-meta" class="pdf-meta">Page 1 of 4 · Exported via NoteCraft</div>
+        </div>
+        <div id="pdf-body" class="pdf-body"></div>
+      </div>
+      <div id="audit-note" class="audit-note"></div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

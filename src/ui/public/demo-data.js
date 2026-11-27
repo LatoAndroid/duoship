@@ -1,0 +1,423 @@
+/**
+ * Self-contained realistic product demo for `duoship ui --demo` and GitHub Pages Live Demo.
+ * Showcases "NoteCraft Studio" — a generic open-source cross-platform Notes & Whiteboard app
+ * (Web, macOS, Windows, Linux VM) with zero private or personal information.
+ */
+
+function svgDataUri(svg) {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.trim())}`;
+}
+
+const DEMO_SHOT_BASELINE = svgDataUri(`
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500" viewBox="0 0 800 500">
+  <rect width="800" height="500" fill="#0f172a"/>
+  <rect x="28" y="24" width="744" height="452" rx="14" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+  <rect x="28" y="24" width="744" height="44" rx="14" fill="#0f172a"/>
+  <circle cx="54" cy="46" r="6" fill="#ef4444"/><circle cx="74" cy="46" r="6" fill="#f59e0b"/><circle cx="94" cy="46" r="6" fill="#22c55e"/>
+  <text x="122" y="51" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="13" font-weight="600">NoteCraft Studio — Export Preview (Baseline v2.0)</text>
+  <rect x="64" y="92" width="672" height="352" rx="10" fill="#ffffff"/>
+  <rect x="64" y="92" width="672" height="60" rx="10" fill="#f8fafc"/>
+  <text x="92" y="128" fill="#0f172a" font-family="system-ui,sans-serif" font-size="22" font-weight="700">Q4 Product Roadmap — NoteCraft</text>
+  <text x="612" y="126" fill="#475569" font-family="system-ui,sans-serif" font-size="12">Page 1 of 4</text>
+  <line x1="92" y1="152" x2="708" y2="152" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="92" y="176" width="380" height="14" rx="5" fill="#cbd5e1"/>
+  <rect x="92" y="204" width="560" height="12" rx="5" fill="#e2e8f0"/>
+  <rect x="92" y="226" width="510" height="12" rx="5" fill="#e2e8f0"/>
+  <rect x="92" y="264" width="286" height="144" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="114" y="294" fill="#1d4ed8" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Key Milestones</text>
+  <rect x="114" y="312" width="210" height="10" rx="4" fill="#93c5fd"/>
+  <rect x="114" y="334" width="180" height="10" rx="4" fill="#bfdbfe"/>
+  <rect x="114" y="356" width="228" height="10" rx="4" fill="#bfdbfe"/>
+  <rect x="400" y="264" width="308" height="144" rx="10" fill="#f0fdf4" stroke="#bbf7d0"/>
+  <text x="422" y="294" fill="#15803d" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Header Contrast: 14.8:1 (AAA)</text>
+  <rect x="422" y="314" width="240" height="10" rx="4" fill="#86efac"/>
+  <rect x="422" y="336" width="205" height="10" rx="4" fill="#bbf7d0"/>
+</svg>
+`);
+
+const DEMO_SHOT_PASS = svgDataUri(`
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500" viewBox="0 0 800 500">
+  <rect width="800" height="500" fill="#0f172a"/>
+  <rect x="28" y="24" width="744" height="452" rx="14" fill="#1e293b" stroke="#22c55e" stroke-width="2"/>
+  <rect x="28" y="24" width="744" height="44" rx="14" fill="#0f172a"/>
+  <circle cx="54" cy="46" r="6" fill="#ef4444"/><circle cx="74" cy="46" r="6" fill="#f59e0b"/><circle cx="94" cy="46" r="6" fill="#22c55e"/>
+  <text x="122" y="51" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="13" font-weight="600">NoteCraft Studio — Dark Mode PDF Export (Verified PASS)</text>
+  <rect x="64" y="92" width="672" height="352" rx="10" fill="#ffffff"/>
+  <rect x="64" y="92" width="672" height="60" rx="10" fill="#f8fafc"/>
+  <text x="92" y="128" fill="#0f172a" font-family="system-ui,sans-serif" font-size="22" font-weight="700">Q4 Product Roadmap — NoteCraft</text>
+  <text x="612" y="126" fill="#334155" font-family="system-ui,sans-serif" font-size="12">Page 1 of 4</text>
+  <line x1="92" y1="152" x2="708" y2="152" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="92" y="176" width="380" height="14" rx="5" fill="#cbd5e1"/>
+  <rect x="92" y="204" width="560" height="12" rx="5" fill="#e2e8f0"/>
+  <rect x="92" y="226" width="510" height="12" rx="5" fill="#e2e8f0"/>
+  <rect x="92" y="264" width="286" height="144" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="114" y="294" fill="#1d4ed8" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Key Milestones</text>
+  <rect x="114" y="312" width="210" height="10" rx="4" fill="#93c5fd"/>
+  <rect x="114" y="334" width="180" height="10" rx="4" fill="#bfdbfe"/>
+  <rect x="114" y="356" width="228" height="10" rx="4" fill="#bfdbfe"/>
+  <rect x="400" y="264" width="308" height="144" rx="10" fill="#dcfce7" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="422" y="294" fill="#15803d" font-family="system-ui,sans-serif" font-size="13" font-weight="700">PASS · Contrast 15.1:1 · DPI 200%</text>
+  <text x="422" y="320" fill="#166534" font-family="system-ui,sans-serif" font-size="12">Print stylesheet forced light ink cleanly.</text>
+  <rect x="598" y="400" width="122" height="30" rx="15" fill="#16a34a"/>
+  <text x="626" y="420" fill="#ffffff" font-family="system-ui,sans-serif" font-size="12" font-weight="700">VERIFIED</text>
+</svg>
+`);
+
+const DEMO_SHOT_FAIL = svgDataUri(`
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500" viewBox="0 0 800 500">
+  <rect width="800" height="500" fill="#0f172a"/>
+  <rect x="28" y="24" width="744" height="452" rx="14" fill="#1e293b" stroke="#ef4444" stroke-width="2.5"/>
+  <rect x="28" y="24" width="744" height="44" rx="14" fill="#0f172a"/>
+  <circle cx="54" cy="46" r="6" fill="#ef4444"/><circle cx="74" cy="46" r="6" fill="#f59e0b"/><circle cx="94" cy="46" r="6" fill="#22c55e"/>
+  <text x="122" y="51" fill="#fecaca" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Windows 11 Desktop — Faded Header Text Detected (150% DPI)</text>
+  <rect x="64" y="92" width="672" height="352" rx="10" fill="#ffffff"/>
+  <rect x="64" y="92" width="672" height="60" rx="10" fill="#f8fafc"/>
+  <text x="92" y="128" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="22" font-weight="700">Q4 Product Roadmap — NoteCraft</text>
+  <text x="612" y="126" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="12">Page 1 of 4</text>
+  <rect x="82" y="98" width="440" height="48" rx="8" fill="none" stroke="#ef4444" stroke-width="2.5" stroke-dasharray="7 5"/>
+  <rect x="530" y="104" width="186" height="32" rx="6" fill="#fef2f2" stroke="#ef4444"/>
+  <text x="544" y="124" fill="#b91c1c" font-family="system-ui,sans-serif" font-size="12" font-weight="700">Contrast 1.6:1 (&lt; 4.5:1)</text>
+  <line x1="92" y1="152" x2="708" y2="152" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="92" y="176" width="380" height="14" rx="5" fill="#cbd5e1"/>
+  <rect x="92" y="204" width="560" height="12" rx="5" fill="#e2e8f0"/>
+  <rect x="92" y="264" width="616" height="144" rx="10" fill="#fef2f2" stroke="#fecaca"/>
+  <text x="116" y="298" fill="#991b1b" font-family="system-ui,sans-serif" font-size="14" font-weight="700">Issue: Windows print webview inherited dark-theme variable --ink-header</text>
+  <text x="116" y="324" fill="#b91c1c" font-family="system-ui,sans-serif" font-size="12">Header rendered in #cbd5e1 on white PDF paper when OS High-Contrast/Dark mode is active.</text>
+</svg>
+`);
+
+const DEMO_INTERACTIVE_ANIM = svgDataUri(`
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460">
+  <rect width="800" height="460" fill="#0f172a"/>
+  <rect x="30" y="26" width="740" height="408" rx="14" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+  <text x="56" y="64" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="15" font-weight="700">Interactive Recording — Dark Mode Toggle → Export PDF Preview</text>
+  <rect x="56" y="88" width="688" height="316" rx="10" fill="#0b1220" stroke="#334155"/>
+  <rect x="86" y="114" width="210" height="36" rx="8" fill="#2563eb">
+    <animate attributeName="fill" values="#2563eb;#1d4ed8;#16a34a;#2563eb" dur="3.6s" repeatCount="indefinite"/>
+  </rect>
+  <text x="128" y="137" fill="#ffffff" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Export as PDF</text>
+  <rect x="86" y="170" width="628" height="10" rx="5" fill="#1e293b"/>
+  <rect x="86" y="170" width="628" height="10" rx="5" fill="#22c55e">
+    <animate attributeName="width" values="40;290;628;628;40" dur="3.6s" repeatCount="indefinite"/>
+  </rect>
+  <rect x="86" y="200" width="628" height="178" rx="10" fill="#ffffff">
+    <animate attributeName="opacity" values="0.35;0.85;1;1;0.35" dur="3.6s" repeatCount="indefinite"/>
+  </rect>
+  <text x="112" y="242" fill="#0f172a" font-family="system-ui,sans-serif" font-size="19" font-weight="700">Q4 Product Roadmap — Crisp Light Print Ink</text>
+  <rect x="112" y="264" width="460" height="12" rx="5" fill="#cbd5e1"/>
+  <rect x="112" y="288" width="520" height="12" rx="5" fill="#e2e8f0"/>
+  <rect x="112" y="320" width="210" height="34" rx="8" fill="#dcfce7"/>
+  <text x="130" y="342" fill="#15803d" font-family="system-ui,sans-serif" font-size="12" font-weight="700">Contrast check: 15.1:1 OK</text>
+  <circle cx="192" cy="132" r="10" fill="#facc15" opacity="0.9">
+    <animate attributeName="cx" values="192;192;520;192" dur="3.6s" repeatCount="indefinite"/>
+    <animate attributeName="cy" values="132;132;242;132" dur="3.6s" repeatCount="indefinite"/>
+  </circle>
+</svg>
+`);
+
+export function createDemoBundle() {
+  const targets = [
+    { id: "web-chrome", label: "Web (Chrome)", labelZh: "网页端 Chrome", os: "web", arch: "browser", peer: "dev-mac", defaultEnabled: true },
+    { id: "mac-desktop", label: "macOS Desktop", labelZh: "macOS 桌面端", os: "darwin", arch: "arm64", peer: "dev-mac", defaultEnabled: true },
+    { id: "win-desktop", label: "Windows 11 Desktop", labelZh: "Windows 11 桌面端", os: "win32", arch: "x64", peer: "qa-win", defaultEnabled: true },
+    { id: "linux-vm", label: "Ubuntu Linux VM", labelZh: "Ubuntu Linux 虚拟机", os: "linux", arch: "x64", peer: "qa-linux", defaultEnabled: false },
+  ];
+
+  const project = {
+    name: "NoteCraft Studio (Demo)",
+    mode: "polyrepo",
+    agents: {
+      orchestrator: "antigravity",
+      executor: "codex",
+      reviewer: "antigravity-subagent",
+      qaRunner: "codex",
+    },
+    agentProfiles: {
+      orchestrator: { adapter: "antigravity", model: "", reasoningEffort: "" },
+      executor: { adapter: "codex", model: "", reasoningEffort: "xhigh" },
+      reviewer: { adapter: "antigravity-subagent", model: "", reasoningEffort: "" },
+      qaRunner: { adapter: "codex", model: "", reasoningEffort: "high" },
+    },
+    modelCatalog: {
+      codex: ["gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex"],
+      custom: [],
+    },
+    repos: [
+      { id: "web-app", path: "web-app" },
+      { id: "desktop-shell", path: "desktop-shell" },
+      { id: "export-engine", path: "export-engine" },
+      { id: "sync-api", path: "sync-api" },
+    ],
+  };
+
+  const detectedDefaults = {
+    codex: { model: "gpt-6.2-sol", reasoningEffort: "high", source: "~/.codex/config.toml" },
+  };
+
+  const tasks = [
+    {
+      id: "20261126-dark-pdf-export",
+      title: "修复深色模式下导出 PDF 页眉文字发灰看不清",
+      titleEn: "Fix faded PDF header text when exporting in Dark Mode",
+      plainSummary: "3 个平台验收通过，Windows 11 桌面端仍发现页眉对比度过低，附前后对比滑块图。",
+      plainSummaryEn: "3 of 4 platforms passed; Windows 11 Desktop still has low-contrast header ink (compare slider attached).",
+      status: "testing",
+      priority: "high",
+      repos: ["export-engine", "desktop-shell"],
+      qaLevel: "L2",
+      qaTargets: ["web-chrome", "mac-desktop", "win-desktop", "linux-vm"],
+      executorAdapter: "codex",
+      executorModel: "gpt-5.4",
+      reviewerAdapter: "antigravity-subagent",
+      reviewerModel: "",
+      qaAdapter: "codex",
+      qaModel: "",
+      reviewRound: 1,
+      maxReviewRounds: 2,
+      challengeActive: false,
+      updatedAt: "2026-11-26T09:15:00Z",
+      body: "## Objective\nEnsure exported PDF headers and footers always render in crisp dark ink on white paper even when the user enables Dark Mode.\n\n## Hard Invariants\n- Do not alter on-screen Dark Mode palette.\n- Maintain >= 7:1 WCAG AAA contrast on exported PDF headers at 100%–200% DPI.\n\n## Activity Log\n- [08:10] Antigravity Orchestrator scoped contract & isolated worktree (slot 1).\n- [08:26] Codex Executor (gpt-5.4 / high) added explicit `@media print` token overrides + unit tests.\n- [08:34] Antigravity Fresh-Eyes Reviewer Round 1: PASS (0 P0/P1).\n- [08:52] Cross-device QA completed: Web, macOS & Linux VM PASS; Windows 11 Desktop flagged faded header ink under OS Dark theme.",
+    },
+    {
+      id: "20261126-offline-merge-banner",
+      title: "断网重连后显示笔记同步冲突提醒条",
+      titleEn: "Show sync conflict banner after reconnecting offline edits",
+      plainSummary: "AI 在检查代码时发现原方案会误弹窗，主动提出了更轻量的优化方案等你确认。",
+      plainSummaryEn: "The coding AI spotted an unnecessary popup in the original spec and proposed a cleaner alternative for your approval.",
+      status: "needs_human",
+      priority: "urgent",
+      repos: ["web-app", "sync-api"],
+      qaLevel: "L2",
+      qaTargets: ["web-chrome", "mac-desktop"],
+      executorAdapter: "codex",
+      executorModel: "gpt-5.4",
+      reviewerAdapter: "antigravity-subagent",
+      reviewerModel: "",
+      qaAdapter: "codex",
+      qaModel: "",
+      reviewRound: 0,
+      maxReviewRounds: 2,
+      challengeActive: true,
+      updatedAt: "2026-11-26T08:50:00Z",
+      body: "## [CHALLENGE] Raised by Codex Executor (gpt-5.4 / high)\n- Conflict: `sync-api/src/crdt.ts:118` already auto-merges edits on different paragraphs cleanly.\n- Risk: Showing a blocking conflict banner on every offline reconnect will interrupt users unnecessarily.\n- Proposal: Only display the yellow banner when two edits collide on the exact same paragraph, and show a subtle green 'Synced' pill otherwise.\n\n## Activity Log\n- [08:50] Executor paused and raised [CHALLENGE] awaiting Antigravity orchestrator & human decision.",
+    },
+    {
+      id: "20261126-quick-search-shortcuts",
+      title: "全局快捷键 Cmd/Ctrl+K 快速搜笔记并高亮",
+      titleEn: "Add global Cmd/Ctrl+K quick search with keyword highlighting",
+      plainSummary: "功能代码已完成，正在由 Antigravity 独立审校子代理检查边缘情况与性能。",
+      plainSummaryEn: "Implementation finished; an independent Antigravity Fresh-Eyes subagent is reviewing edge cases and keyboard navigation.",
+      status: "review",
+      priority: "medium",
+      repos: ["web-app", "desktop-shell"],
+      qaLevel: "L1",
+      qaTargets: ["web-chrome", "mac-desktop"],
+      executorAdapter: "codex",
+      executorModel: "gpt-5.4",
+      reviewerAdapter: "antigravity-subagent",
+      reviewerModel: "",
+      qaAdapter: "codex",
+      qaModel: "",
+      reviewRound: 1,
+      maxReviewRounds: 2,
+      challengeActive: false,
+      updatedAt: "2026-11-26T07:45:00Z",
+      body: "## Objective\nLet users press Cmd/Ctrl+K anywhere in NoteCraft to search notes instantly with arrow-key navigation and matched phrase highlights.\n\n## Activity Log\n- [07:10] Codex Executor completed fuzzy index + shortcut listener.\n- [07:45] Independent Fresh-Eyes Review (antigravity-subagent) in progress.",
+    },
+    {
+      id: "20261126-canvas-snap-grid",
+      title: "白板卡片拖拽自动吸附网格与对齐参考线",
+      titleEn: "Snap whiteboard cards to grid with smart alignment guides",
+      plainSummary: "Codex 正在独立副本里编写拖拽吸附逻辑，不会影响你当前正在用的版本。",
+      plainSummaryEn: "Codex is building magnetic alignment guides inside an isolated worktree without touching your main branch.",
+      status: "coding",
+      priority: "medium",
+      repos: ["web-app"],
+      qaLevel: "L1",
+      qaTargets: ["web-chrome"],
+      executorAdapter: "codex",
+      executorModel: "gpt-5.3-codex",
+      reviewerAdapter: "antigravity-subagent",
+      reviewerModel: "",
+      qaAdapter: "codex",
+      qaModel: "",
+      reviewRound: 0,
+      maxReviewRounds: 2,
+      challengeActive: false,
+      updatedAt: "2026-11-26T07:00:00Z",
+      body: "## Objective\nSnap cards to 8px grid increments and display smart purple alignment guides when edges align with neighboring cards.",
+    },
+    {
+      id: "20261126-voice-memo-card",
+      title: "在笔记中插入语音便签并自动生成文字摘要",
+      titleEn: "Insert voice memo cards with automatic text summary",
+      plainSummary: "排队待办，随时可安排 AI 接手开发。",
+      plainSummaryEn: "Queued in backlog — ready to assign whenever you want.",
+      status: "backlog",
+      priority: "low",
+      repos: ["web-app", "sync-api"],
+      qaLevel: "L2",
+      qaTargets: ["web-chrome", "mac-desktop"],
+      executorAdapter: "codex",
+      executorModel: "",
+      reviewerAdapter: "antigravity-subagent",
+      reviewerModel: "",
+      qaAdapter: "codex",
+      qaModel: "",
+      reviewRound: 0,
+      maxReviewRounds: 2,
+      challengeActive: false,
+      updatedAt: "2026-11-26T06:20:00Z",
+      body: "## Objective\nAllow recording a short voice note inside any document and collapsing the transcript underneath.",
+    },
+    {
+      id: "20261125-markdown-table-paste",
+      title: "从表格软件直接粘贴自动转为 Markdown 表格",
+      titleEn: "Auto-convert pasted spreadsheet cells into Markdown tables",
+      plainSummary: "已通过全部检查并安全上线。",
+      plainSummaryEn: "Passed all checks and merged cleanly.",
+      status: "shipped",
+      priority: "low",
+      repos: ["web-app"],
+      qaLevel: "L0",
+      qaTargets: [],
+      executorAdapter: "codex",
+      executorModel: "",
+      reviewerAdapter: "antigravity-subagent",
+      reviewerModel: "",
+      qaAdapter: "codex",
+      qaModel: "",
+      reviewRound: 1,
+      maxReviewRounds: 2,
+      challengeActive: false,
+      updatedAt: "2026-11-25T19:10:00Z",
+      body: "## Objective\nConvert TSV/HTML clipboard payloads into clean GFM tables with alignment preservation.\n\n## Activity Log\n- [19:10] Passed 28 unit tests & independent review; landed cleanly to main.",
+    },
+  ];
+
+  const qaReports = {
+    "20261126-dark-pdf-export": {
+      taskId: "20261126-dark-pdf-export",
+      summary: { pass: 8, fail: 1, blocked: 0, skipped: 1 },
+      targets: [
+        { id: "web-chrome", label: "Web (Chrome)", labelZh: "网页端 Chrome", os: "web", arch: "browser", status: "pass" },
+        { id: "mac-desktop", label: "macOS Desktop", labelZh: "macOS 桌面端", os: "darwin", arch: "arm64", status: "pass" },
+        { id: "linux-vm", label: "Ubuntu Linux VM", labelZh: "Ubuntu Linux 虚拟机", os: "linux", arch: "x64", status: "pass" },
+        { id: "win-desktop", label: "Windows 11 Desktop", labelZh: "Windows 11 桌面端", os: "win32", arch: "x64", status: "fail" },
+      ],
+      cases: [
+        { id: "pdf-dark-header", title: "深色模式导出 PDF 页眉清晰度 / Dark Mode PDF Header" },
+        { id: "pdf-high-dpi", title: "高分屏缩放排版完整性 / 150%–200% DPI Layout" },
+        { id: "export-speed", title: "导出进度条与大文档耗时 / Large Doc Export Flow" },
+      ],
+      cells: {
+        "pdf-dark-header": {
+          "web-chrome": {
+            id: "pdf-dark-header",
+            title: "Dark Mode PDF Header Contrast",
+            plainStatus: "网页端导出正常，页眉文字清晰（对比度 15.1:1）。",
+            plainStatusEn: "Web export passed — crisp header text on white paper (15.1:1 contrast).",
+            status: "pass",
+            durationMs: 3800,
+            assertions: ["Header text rendered in #0f172a on white paper (15.1:1)", "On-screen dark editor remained unchanged"],
+            screenshots: [{ path: DEMO_SHOT_PASS, label: "Chrome Dark Mode PDF preview", directUrl: true }],
+            gifs: [{ path: DEMO_INTERACTIVE_ANIM, label: "Toggle Dark Mode & Export PDF", directUrl: true }],
+            baselineUrl: DEMO_SHOT_BASELINE,
+          },
+          "mac-desktop": {
+            id: "pdf-dark-header",
+            title: "Dark Mode PDF Header Contrast",
+            plainStatus: "macOS 桌面端导出清晰，Retina 200% 缩放无模糊。",
+            plainStatusEn: "macOS Desktop export passed — sharp text at 200% Retina scaling.",
+            status: "pass",
+            durationMs: 4900,
+            assertions: ["Header contrast 15.1:1 on Retina 2x display", "Zero Electron printToPDF warnings"],
+            screenshots: [{ path: DEMO_SHOT_PASS, label: "macOS Desktop PDF preview", directUrl: true }],
+            gifs: [{ path: DEMO_INTERACTIVE_ANIM, label: "macOS export preview animation", directUrl: true }],
+            baselineUrl: DEMO_SHOT_BASELINE,
+          },
+          "linux-vm": {
+            id: "pdf-dark-header",
+            title: "Dark Mode PDF Header Contrast",
+            plainStatus: "Ubuntu Linux 虚拟机导出清晰，字体回退正常。",
+            plainStatusEn: "Ubuntu Linux VM export passed — clean contrast and CJK font fallback.",
+            status: "pass",
+            durationMs: 7400,
+            assertions: ["Header contrast 14.9:1 on Ubuntu 24.04", "Embedded Noto Sans CJK fonts cleanly"],
+            screenshots: [{ path: DEMO_SHOT_PASS, label: "Ubuntu VM PDF preview", directUrl: true }],
+            gifs: [],
+            baselineUrl: DEMO_SHOT_BASELINE,
+          },
+          "win-desktop": {
+            id: "pdf-dark-header",
+            title: "Dark Mode PDF Header Contrast",
+            plainStatus: "发现问题：Windows 11 开启系统深色主题时，导出的 PDF 页眉文字变浅灰，几乎看不清。可拖动下方滑块对比修复前后的画面。",
+            plainStatusEn: "Issue found: when Windows 11 OS Dark Mode is enabled, exported PDF header ink renders pale gray and is hard to read. Drag the slider below to compare Baseline vs Current.",
+            status: "fail",
+            durationMs: 6200,
+            assertions: ["Export completed in 2.1s", "FAIL: Header contrast measured 1.6:1 (expected >= 4.5:1)"],
+            screenshots: [{ path: DEMO_SHOT_FAIL, label: "Windows 11 faded header regression", directUrl: true }],
+            gifs: [{ path: DEMO_INTERACTIVE_ANIM, label: "Windows 11 export capture", directUrl: true }],
+            baselineUrl: DEMO_SHOT_BASELINE,
+            error: "AssertionError: PDF header text computed color #cbd5e1 on #ffffff background (contrast 1.6:1 < 4.5:1 threshold).",
+            logExcerpt: "[win-desktop] OS prefers-color-scheme: dark (150% DPI)\n[win-desktop] export-engine/print.css missing `color-scheme: light only` on WebView2 host\n[win-desktop] Captured 01-dark-pdf-preview.png & 01-export-flow.gif",
+          },
+        },
+        "pdf-high-dpi": {
+          "web-chrome": { id: "pdf-high-dpi", title: "150%–200% DPI Layout", status: "pass", durationMs: 2400, assertions: ["No cropped margins at 150% zoom"], screenshots: [{ path: DEMO_SHOT_PASS, label: "Chrome 150% zoom", directUrl: true }], gifs: [], baselineUrl: DEMO_SHOT_BASELINE },
+          "mac-desktop": { id: "pdf-high-dpi", title: "150%–200% DPI Layout", status: "pass", durationMs: 3100, assertions: ["Retina 200% grid aligned"], screenshots: [{ path: DEMO_SHOT_PASS, label: "macOS Retina layout", directUrl: true }], gifs: [], baselineUrl: DEMO_SHOT_BASELINE },
+          "linux-vm": { id: "pdf-high-dpi", title: "150%–200% DPI Layout", status: "pass", durationMs: 5200, assertions: ["125% fractional scaling clean"], screenshots: [{ path: DEMO_SHOT_PASS, label: "Ubuntu 125% layout", directUrl: true }], gifs: [], baselineUrl: DEMO_SHOT_BASELINE },
+          "win-desktop": { id: "pdf-high-dpi", title: "150%–200% DPI Layout", status: "pass", durationMs: 4300, assertions: ["Margins and footer page numbers intact at 150% DPI"], screenshots: [{ path: DEMO_SHOT_PASS, label: "Windows 150% margins", directUrl: true }], gifs: [], baselineUrl: DEMO_SHOT_BASELINE },
+        },
+        "export-speed": {
+          "web-chrome": { id: "export-speed", title: "Large Doc Export Flow", status: "pass", durationMs: 4100, assertions: ["40-page note exported in 2.4s"], screenshots: [], gifs: [{ path: DEMO_INTERACTIVE_ANIM, label: "Progress bar animation", directUrl: true }] },
+          "mac-desktop": { id: "export-speed", title: "Large Doc Export Flow", status: "pass", durationMs: 3900, assertions: ["Zero UI freeze during export"], screenshots: [], gifs: [] },
+          "linux-vm": { id: "export-speed", title: "Large Doc Export Flow", status: "skipped", durationMs: 0, assertions: ["Skipped in L2 focused run"], screenshots: [], gifs: [] },
+          "win-desktop": { id: "export-speed", title: "Large Doc Export Flow", status: "pass", durationMs: 4600, assertions: ["Export dialog closed cleanly"], screenshots: [], gifs: [] },
+        },
+      },
+    },
+  };
+
+  const nodes = {
+    self: "dev-mac",
+    nodes: [
+      { id: "dev-mac", self: true, online: true, platform: "darwin", arch: "arm64", busy: false, queueLength: 0, defaultAdapter: "codex", defaultModel: "gpt-5.4", tags: ["controller", "macos", "arm64", "utm"], vms: ["UTM: Ubuntu-24.04-ARM"] },
+      { id: "qa-win", self: false, online: true, platform: "win32", arch: "x64", busy: false, queueLength: 0, defaultAdapter: "codex", defaultModel: "gpt-5.4", tags: ["peer", "windows", "x64", "desktop"], vms: [] },
+      { id: "qa-linux", self: false, online: true, platform: "linux", arch: "x64", busy: true, queueLength: 1, defaultAdapter: "codex", defaultModel: "gpt-5.3-codex", tags: ["peer", "linux", "x64", "docker"], vms: ["Docker: playwright-chromium"] },
+    ],
+  };
+
+  const liveJobs = [
+    {
+      jobId: "job_demo_snap_grid",
+      taskId: "20261126-canvas-snap-grid",
+      adapter: "codex",
+      status: "running",
+      model: "gpt-6.2-sol",
+      reasoningEffort: "xhigh",
+      currentStep: "file.change: snap-guides.mjs, canvas-board.js",
+      tailEvents: [
+        "turn.started",
+        "thinking: Checking existing 8px grid math and pointer drag handlers",
+        "file.change: snap-guides.mjs",
+        "cmd.start: node --test test/snap-guides.test.mjs",
+        "cmd.done (exit 0): node --test test/snap-guides.test.mjs",
+        "file.change: snap-guides.mjs, canvas-board.js",
+      ],
+      startedAt: new Date(Date.now() - 28000).toISOString(),
+    },
+  ];
+
+  return {
+    project,
+    qaMatrix: { targets },
+    tasks,
+    archivedTasks: [],
+    liveJobs,
+    qaReports,
+    nodes,
+    detectedDefaults,
+    availableAdapters: ["codex", "custom"],
+  };
+}
