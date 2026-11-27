@@ -129,10 +129,15 @@ function setupWorkbenchDom(t) {
     children = [];
     dataset = {};
     classList = { add() {}, toggle() {} };
+    style = { setProperty() {} };
     scrollTop = 0;
     clientHeight = 0;
     scrollHeight = 0;
     #open = false;
+    constructor(tagName) {
+      super();
+      this.tagName = tagName;
+    }
     get childNodes() { return this.children; }
     get firstChild() { return this.children[0]; }
     get lastChild() { return this.children.at(-1); }
@@ -155,6 +160,28 @@ function setupWorkbenchDom(t) {
       this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, node);
     }
     replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    matches(selector) {
+      return selector.split(",").some((entry) => {
+        const rule = entry.trim();
+        if (rule.startsWith(".")) return this.className?.split(" ").includes(rule.slice(1));
+        if (rule === "[data-full-image]") return Object.hasOwn(this.dataset, "fullImage");
+        if (rule === "[hidden]") return this.hidden;
+        if (rule === "details:not([open])") return this.tagName === "details" && !this.open;
+        throw new Error(`Unsupported test selector: ${rule}`);
+      });
+    }
+    closest(selector) {
+      for (let node = this; node; node = node.parent) {
+        if (node.matches(selector)) return node;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      return this.children.flatMap((child) => [
+        ...(child.matches(selector) ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    }
     setAttribute() {}
     removeAttribute() {}
     focus() {}
@@ -166,7 +193,7 @@ function setupWorkbenchDom(t) {
   const original = Object.fromEntries(["document", "requestAnimationFrame", "matchMedia"].map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]
   ));
-  globalThis.document = { createElement: () => new Node(), createDocumentFragment: () => Object.assign(new Node(), { isFragment: true }) };
+  globalThis.document = { createElement: (tag) => new Node(tag), createDocumentFragment: () => Object.assign(new Node(), { isFragment: true }) };
   globalThis.requestAnimationFrame = queueMicrotask;
   globalThis.matchMedia = () => ({ matches: false });
   t.after(() => {
@@ -1020,6 +1047,21 @@ test("时间线完整保留两轮作业、盲审与验收证据，并合并持�
   assert.equal(buildTaskTimeline(root, task.id, { jobsDir }).stages.some(({ phase }) => phase === "land"), true);
 });
 
+test("立项固定在时间线开头，其余阶段按时间和阶段次序排列", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-timeline-plan-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const task = createBoardTask(root, { id: "backfilled-stages", title: "补录交付历史" });
+  const at = (minute) => new Date(Date.parse(task.createdAt) + minute * 60000).toISOString();
+  for (const [id, phase, minute] of [
+    ["review-one", "review", -2], ["coding-one", "coding", -2],
+    ["older-plan", "plan", -1], ["coding-two", "coding", 1],
+  ]) {
+    appendTimelineStage(root, task.id, { id, phase, startedAt: at(minute) });
+  }
+  const { stages } = buildTaskTimeline(root, task.id, { jobsDir: path.join(root, "jobs") });
+  assert.deepEqual(stages.map(({ id }) => id), ["plan", "older-plan", "coding-one", "review-one", "coding-two"]);
+});
+
 test("执行器留存 120 条日志，静默中的作业仍写出实时步骤", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-tail-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -1079,7 +1121,28 @@ test("开发者模式返工后只复制包含意见的继续指令", async (t) =
   assert.deepEqual(actions, [["revision", "修复键盘导航"], ["copy", prompt]]);
 });
 
-test("实时日志交互会中止平滑跟随，上滑不会改变阶段自动折叠", async (t) => {
+test("阶段标题在两种语言中只显示一次轮次", (t) => {
+  const dom = setupWorkbenchDom(t);
+  const root = dom.node();
+  let lang = "zh-CN";
+  const view = createTimelineView(root, {
+    t: (key) => DICT[lang][key] || key, lang: () => lang, formatStep: (text) => text,
+  });
+  const stages = [
+    { id: "coding", phase: "coding", titleZh: "编码实现 · 第 1 轮", titleEn: "Coding · ROUND 1", round: 1 },
+    { id: "review", phase: "review", title: "Review Round2 (independent)", round: 2 },
+    { id: "qa", phase: "qa", titleZh: "实机验收", titleEn: "Device QA", round: 2 },
+    { id: "land", phase: "land", title: "Merge" },
+  ];
+  const titles = () => root.querySelectorAll(".stage-title").map(({ textContent }) => textContent);
+  view.patch({ stages });
+  assert.deepEqual(titles(), ["编码实现 · 第 1 轮", "Review Round2 (independent)", "实机验收 · 第 2 轮", "Merge"]);
+  lang = "en-US";
+  view.patch({ stages }, true);
+  assert.deepEqual(titles(), ["Coding · ROUND 1", "Review Round2 (independent)", "Device QA · Round 2", "Merge"]);
+});
+
+test("实时日志交互会中止平滑跟随，暂停阅读时完成阶段和新增阶段都保留展开", async (t) => {
   const dom = setupWorkbenchDom(t);
   const root = dom.node();
   const view = createTimelineView(root, { t: (key) => key, lang: () => "zh-CN", formatStep: (text) => text });
@@ -1114,27 +1177,93 @@ test("实时日志交互会中止平滑跟随，上滑不会改变阶段自动�
   await Promise.resolve();
   assert.equal(log.scrollTop, 200);
 
+  const later = { id: "review", phase: "review", status: "info" };
+  view.patch({ stages: [stage, later] });
+  assert.equal(details.open, true);
+  assert.equal(log.scrollTop, 200);
+
   stage.status = "passed";
-  const next = { id: "review", phase: "review", status: "running" };
-  view.patch({ stages: [stage, next] });
-  assert.equal(details.open, false);
-  const summary = dom.find(details, "stage-summary");
-  summary.dispatchEvent(new Event("click"));
-  details.open = true;
+  view.patch({ stages: [stage, later] });
   await Promise.resolve();
+  assert.equal(details.open, true);
   assert.equal(jump.hidden, false);
+  assert.equal(log.scrollTop, 200);
+
+  const next = { id: "qa", phase: "qa", status: "running" };
+  view.patch({ stages: [stage, later, next] });
+  assert.deepEqual(root.querySelectorAll(".timeline-stage").map(({ open }) => open), [true, false, true]);
+  assert.equal(jump.hidden, false);
+  assert.equal(log.scrollTop, 200);
+
   jump.dispatchEvent(new Event("click"));
-  summary.dispatchEvent(new Event("click"));
-  details.open = false;
-  await Promise.resolve();
+  log.scrollTop = log.scrollHeight - log.clientHeight;
+  log.dispatchEvent(new Event("scrollend"));
+  assert.equal(jump.hidden, true);
+  assert.equal(log.scrollTop, 400);
+  assert.equal(details.open, true);
+
+  next.status = "passed";
+  const last = { id: "land", phase: "land", status: "info" };
+  view.patch({ stages: [stage, later, next, last] });
+  assert.deepEqual(root.querySelectorAll(".timeline-stage").map(({ open }) => open), [false, false, false, true]);
+
+  // 手动收起暂停中的日志后，增量刷新仍尊重用户选择。
+  const summary = dom.find(details, "stage-summary");
   summary.dispatchEvent(new Event("click"));
   details.open = true;
   await Promise.resolve();
   log.scrollTop = 200;
   log.dispatchEvent(new Event("scroll"));
   assert.equal(jump.hidden, false);
-  view.patch({ stages: [stage, next] });
-  assert.equal(details.open, true);
+  summary.dispatchEvent(new Event("click"));
+  details.open = false;
+  view.patch({ stages: [stage, later, next, last] });
+  assert.equal(details.open, false);
+});
+
+test("灯箱按阶段、验收截图和对比图分组，并跳过隐藏图片与重复来源", (t) => {
+  const dom = setupWorkbenchDom(t);
+  const root = dom.node();
+  const galleries = [];
+  const sheet = createTaskSheet(root, {
+    t: (key) => DICT["zh-CN"][key] || key, lang: () => "zh-CN", isDev: () => false,
+    resolveUrl: (url) => url, formatStep: (text) => text,
+    lightbox: {
+      open(items, current, trigger) {
+        galleries.push({ sources: items.map(({ src }) => src), count: `${items.indexOf(current) + 1} / ${items.length}`, trigger });
+      },
+    },
+  });
+  const media = (url) => ({ url });
+  const shot = (path) => ({ path, directUrl: true });
+  sheet.patchTimeline({
+    stages: [
+      { id: "coding", phase: "coding", status: "passed", media: [media("/coding.png")] },
+      { id: "qa", phase: "qa", status: "running", media: [media("/after.png"), media("/process.png")] },
+    ],
+    qa: {
+      targets: [{ id: "mac" }], cases: [{ id: "flow" }],
+      cells: { flow: { mac: {
+        status: "pass", baselineUrl: "/before.png",
+        screenshots: [shot("/after.png"), shot("/detail.png"), shot("/after.png"), shot("/hidden.png")],
+      } } },
+    },
+  });
+  const screenshots = root.querySelectorAll(".qa-media")[0];
+  screenshots.children.at(-1).hidden = true;
+  const thumbs = screenshots.querySelectorAll("[data-full-image]");
+  const compare = dom.find(root, "compare-stage").querySelectorAll("[data-full-image]");
+  const process = root.querySelectorAll(".stage-media")[1].querySelectorAll("[data-full-image]");
+
+  for (const [trigger, sources, count] of [
+    [thumbs[0], ["/after.png", "/detail.png"], "1 / 2"],
+    [thumbs[2], ["/after.png", "/detail.png"], "1 / 2"],
+    [compare[1], ["/after.png", "/before.png"], "2 / 2"],
+    [process[1], ["/after.png", "/process.png"], "2 / 2"],
+  ]) {
+    trigger.dispatchEvent(new Event("click"));
+    assert.deepEqual(galleries.pop(), { sources, count, trigger });
+  }
 });
 
 test("空事件的旧阶段可读，陈旧时间线锁回收后并发写入完整保留", async (t) => {

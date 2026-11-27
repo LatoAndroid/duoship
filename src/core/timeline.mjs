@@ -313,7 +313,9 @@ export function buildTaskTimeline(projectRoot, taskId, { jobsDir = path.join(get
     const stage = qaEvidenceStage(target, qa.cases.map(({ id }) => qa.cells[id]?.[target.id]).filter(Boolean));
     stages.set(stage.id, stage);
   }
+  const planOrder = ({ phase, id }) => phase === "plan" ? (id === "plan" ? 0 : 1) : 2;
   const timeline = [...stages.values()].sort((a, b) =>
+    planOrder(a) - planOrder(b) ||
     String(a.startedAt || "").localeCompare(String(b.startedAt || "")) ||
     TIMELINE_PHASES.indexOf(a.phase) - TIMELINE_PHASES.indexOf(b.phase));
   const rounds = new Map();

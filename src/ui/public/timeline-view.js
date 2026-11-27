@@ -175,11 +175,12 @@ export function createTimelineView(root, { t, lang, formatStep, resolveUrl, open
           previous.after(view.details);
         }
         previous = view.details;
-        const shouldOpen = !view.manual && stage.id === active?.id;
-        const opening = shouldOpen && !view.details.open;
+        const shouldOpen = stage.id === active?.id || (view.details.open && !view.pinned);
+        const opening = !view.manual && shouldOpen && !view.details.open;
         if (!view.manual) view.details.open = shouldOpen;
         const label = translated(stage, "title", lang()) || t(`phase.${stage.phase}`);
-        const round = stage.round ? t("timeline.round").replace("{round}", stage.round) : "";
+        const round = stage.round && !/第\s*\d+\s*轮|\bround\s*\d+\b/i.test(label)
+          ? t("timeline.round").replace("{round}", stage.round) : "";
         setText(view.title, round ? `${label} · ${round}` : label);
         setText(view.mark, ICON[stage.status] || "–");
         view.details.dataset.status = stage.status;

@@ -64,10 +64,14 @@ export function createTaskSheet(root, options) {
   let moveLang;
 
   function gallery(trigger) {
-    const available = [...root.querySelectorAll("[data-full-image]")];
-    const visible = available.filter((node) => node === trigger || !node.closest("[hidden],details:not([open])"));
-    const images = visible.map((node) => ({ src: node.dataset.fullImage, label: node.dataset.imageLabel }));
-    lightbox.open(images, images[visible.indexOf(trigger)], trigger);
+    const group = trigger.closest(".stage-media, .qa-media, .compare-stage");
+    const images = new Map();
+    for (const node of group?.querySelectorAll("[data-full-image]") || [trigger]) {
+      if (node !== trigger && node.closest("[hidden], .hidden, details:not([open])")) continue;
+      const { fullImage: src, imageLabel: label } = node.dataset;
+      if (!images.has(src) || node === trigger) images.set(src, { src, label });
+    }
+    lightbox.open([...images.values()], images.get(trigger.dataset.fullImage), trigger);
   }
 
   const viewOptions = { t, lang, formatStep, resolveUrl, openGallery: gallery };
