@@ -229,3 +229,17 @@ export function detectEnvironment(rootDir) {
     workspace: detectRepositories(rootDir),
   };
 }
+
+export function detectPeerAddress(interfaces = os.networkInterfaces()) {
+  const addresses = Object.values(interfaces).flat().filter((entry) => entry &&
+    (entry.family === "IPv4" || entry.family === 4) && !entry.internal).map((entry) => entry.address);
+  const overlay = addresses.find((ip) => {
+    const [first, second] = ip.split(".").map(Number);
+    return first === 100 && second >= 64 && second <= 127;
+  });
+  const lan = addresses.find((ip) => {
+    const [first, second] = ip.split(".").map(Number);
+    return first === 10 || (first === 192 && second === 168) || (first === 172 && second >= 16 && second <= 31);
+  });
+  return overlay || lan || addresses.find((ip) => !/^(?:0\.|169\.254\.)/.test(ip)) || "127.0.0.1";
+}

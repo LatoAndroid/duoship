@@ -20,7 +20,14 @@
         </div>
         <div>
           <div class="brand-name"><span translate="no">DuoShip</span> <span id="mode-badge" class="badge-subtle dev-only"></span></div>
-          <div id="project-subtitle" class="brand-sub" translate="no"></div>
+          <button id="project-switcher" type="button" class="project-switcher" popovertarget="project-options" aria-expanded="false" aria-controls="project-options">
+            <span id="project-subtitle" translate="no">Project</span><span aria-hidden="true">⌄</span>
+          </button>
+          <div id="project-options" class="project-options" popover>
+            <div id="project-options-list" class="project-options-list"></div>
+            <p id="project-switch-error" class="inline-feedback error" role="status" hidden></p>
+            <button type="button" id="btn-add-project" class="project-add" data-i18n="projects.add">+ Add Project Folder</button>
+          </div>
         </div>
       </div>
 
@@ -144,8 +151,13 @@
       <button id="btn-close-modal" class="icon-btn" data-i18n-label="action.close">✕</button>
     </div>
     <form id="new-task-form" class="modal-body" autocomplete="off">
+      <fieldset class="task-kind">
+        <legend class="sr-only" data-i18n="field.taskKind">Task type</legend>
+        <label><input type="radio" name="taskKind" value="code" checked /><span data-i18n="field.taskKindCode">Code</span></label>
+        <label><input type="radio" name="taskKind" value="artifact" /><span data-i18n="field.taskKindArtifact">Artifact</span></label>
+      </fieldset>
       <label class="field">
-        <span data-i18n="field.title">What would you like to build or fix?</span>
+        <span id="modal-task-title-label" data-i18n="field.title">What would you like to build or fix?</span>
         <input name="title" class="input" required data-i18n-placeholder="field.titlePlaceholder" placeholder="e.g. Fix faded PDF header text in Dark Mode" />
       </label>
       <label class="field">
@@ -174,7 +186,7 @@
       </div>
 
       <details id="modal-dev-options" class="dev-accordion">
-        <summary data-i18n="modal.devOptions">Developer Options (Repos, Models & Test Devices)</summary>
+        <summary data-i18n="modal.devOptions">Developer Options</summary>
         <div class="dev-accordion-body">
           <div class="field-row">
             <label class="field">
@@ -198,9 +210,19 @@
               <datalist id="datalist-modal-reviewer"></datalist>
             </label>
           </div>
-          <div class="field">
+          <div class="field" id="modal-repos-field">
             <span data-i18n="field.repos">Affected Repositories</span>
             <div id="modal-repos-checks" class="chip-checks"></div>
+          </div>
+          <div class="field-row" id="modal-artifact-options" hidden>
+            <label class="field">
+              <span data-i18n="field.artifactDir">Artifact folder (optional)</span>
+              <input name="artifactDir" class="input" spellcheck="false" data-i18n-placeholder="field.artifactDirPlaceholder" />
+            </label>
+            <label class="field">
+              <span data-i18n="field.deliveryHook">Delivery action</span>
+              <select name="deliveryHook" id="modal-delivery-hook" class="select"></select>
+            </label>
           </div>
           <div class="field">
             <span data-i18n="field.qaTargets">Test Devices (optional override)</span>
@@ -213,6 +235,32 @@
       <div class="modal-footer">
         <button type="button" id="btn-cancel-modal" class="btn btn-dismiss" data-i18n="action.cancel">Cancel</button>
         <button type="submit" class="btn btn-primary" data-i18n="action.create">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="project-add-modal" class="modal project-add-modal" aria-labelledby="project-add-title">
+    <div class="modal-header">
+      <h2 id="project-add-title" data-i18n="projects.addTitle">Add Project Folder</h2>
+      <button type="button" id="btn-close-project-add" class="icon-btn" data-i18n-label="action.close">✕</button>
+    </div>
+    <form id="project-add-form" class="modal-body" autocomplete="off">
+      <label class="field">
+        <span data-i18n="projects.folder">Folder path</span>
+        <input class="input" name="path" required spellcheck="false" autocapitalize="off" data-i18n-placeholder="projects.folderPlaceholder" />
+      </label>
+      <label class="field">
+        <span data-i18n="projects.name">Project name (optional)</span>
+        <input class="input" name="name" maxlength="120" />
+      </label>
+      <label class="chip-check project-init">
+        <input type="checkbox" name="autoInit" />
+        <span data-i18n="projects.autoInit">Create .duoship/ if needed</span>
+      </label>
+      <p id="project-add-error" class="inline-feedback error" role="status" hidden></p>
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-project-add" class="btn btn-dismiss" data-i18n="action.cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" data-i18n="projects.addSubmit">Add Project</button>
       </div>
     </form>
   </dialog>

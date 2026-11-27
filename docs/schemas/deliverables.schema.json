@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DuoShip Deliverables v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "taskId", "updatedAt", "manifestSha256", "items"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "taskId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "manifestSha256": { "$ref": "#/$defs/sha256" },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/item" }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}$" },
+        "kind": { "enum": ["video", "audio", "image", "copy", "markdown"] },
+        "role": { "type": "string" },
+        "title": { "type": "string" },
+        "titleEn": { "type": "string" },
+        "path": { "type": "string", "minLength": 1, "description": "Slash-separated path relative to this task's artifact folder." },
+        "url": { "type": "string", "pattern": "^https?://" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "mime": { "type": "string" },
+        "durationSec": { "type": "number", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 0 },
+        "height": { "type": "integer", "minimum": 0 },
+        "provenance": { "type": ["object", "string"] },
+        "text": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["path"] },
+          "then": { "required": ["sha256", "bytes"], "not": { "required": ["url"] } },
+          "else": {
+            "properties": { "kind": { "enum": ["copy", "markdown"] } },
+            "anyOf": [{ "required": ["text"] }, { "required": ["title"] }, { "required": ["titleEn"] }, { "required": ["tags"] }],
+            "not": { "anyOf": [{ "required": ["sha256"] }, { "required": ["bytes"] }] }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -8,6 +8,9 @@
  */
 
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import os from "node:os";
 import path from "node:path";
 import { getBoardTask } from "../core/board.mjs";
@@ -21,6 +24,10 @@ import {
   readJsonIfExists,
   writePrivateFile,
 } from "../core/config.mjs";
+import {
+  DELIVERABLES_FILE, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_TOTAL_BYTES, registerTaskDeliverables, requireArtifactTask,
+  resolveArtifactDir, resolveContainedPath, validateDeliverablesManifest, verifyDeliverablesIntegrity,
+} from "../core/deliverables.mjs";
 import { ingestQaRun, validateRunResult } from "../core/qa.mjs";
 import { createJobRunner, TERMINAL_JOB_STATES } from "../core/runner.mjs";
 import { validateTaskId } from "../core/worktree.mjs";
@@ -60,12 +67,14 @@ function resolvePeerToken(peerCfg) {
 
 export function createMeshClient(projectRoot) {
   const projectCfg = loadProjectConfig(projectRoot);
+  const projectIdentity = fs.realpathSync(projectRoot);
   const homeDir = getHomeStateDir();
   const stateDir = path.join(homeDir, "controller-jobs");
   const routesFile = path.join(homeDir, "controller-routes.json");
 
   const localRunner = createJobRunner({
     stateDir,
+    projectRoot: projectIdentity,
     defaultAdapter: projectCfg.agents?.executor || "codex",
     defaultSandbox: "workspace-write",
     serial: false,
@@ -95,7 +104,7 @@ export function createMeshClient(projectRoot) {
     }
   }
 
-  async function peerFetch(peerName, endpoint, { method = "GET", body, timeoutMs = 15000, raw = false } = {}) {
+  async function peerFetch(peerName, endpoint, { method = "GET", body, timeoutMs = 15000, raw = false, download } = {}) {
     const mesh = loadMeshConfig();
     const cfg = mesh.peers?.[peerName];
     if (!cfg || !cfg.url) {
@@ -107,7 +116,7 @@ export function createMeshClient(projectRoot) {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const headers = {};
-      if (!raw) headers.Accept = "application/json";
+      if (!raw && !download) headers.Accept = "application/json";
       if (token) headers.Authorization = `Bearer ${token}`;
       if (body !== undefined) headers["Content-Type"] = "application/json";
       const resp = await fetch(`${baseUrl}${endpoint}`, {
@@ -115,7 +124,28 @@ export function createMeshClient(projectRoot) {
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
+        ...(download ? { redirect: "error" } : {}),
       });
+      if (download) {
+        if (!resp.ok || !resp.body) {
+          await resp.body?.cancel();
+          throw new Error(`Peer ${peerName} HTTP ${resp.status}`);
+        }
+        if (Number(resp.headers.get("content-length")) > download.limit) {
+          await resp.body.cancel();
+          throw new Error("Remote capture exceeds its byte limit.");
+        }
+        let bytes = 0;
+        const cap = new Transform({
+          transform(chunk, _encoding, done) {
+            bytes += chunk.length;
+            if (bytes > download.limit) return done(new Error("Remote capture exceeds its byte limit."));
+            done(null, chunk);
+          },
+        });
+        await pipeline(Readable.fromWeb(resp.body), cap, fs.createWriteStream(download.file, { flags: "wx" }));
+        return;
+      }
       if (raw) {
         if (!resp.ok) throw new Error(`Peer ${peerName} HTTP ${resp.status}`);
         const contentLen = Number(resp.headers.get("content-length") || 0);
@@ -150,7 +180,7 @@ export function createMeshClient(projectRoot) {
   }
 
   function snapshotRemote(target, jobId, snap) {
-    const record = { ...snap, jobId, target };
+    const record = { ...snap, jobId, target, projectRoot: remoteRoutes.get(jobId)?.projectRoot || projectIdentity };
     if (record.taskId) {
       const file = resolveContainedFile(stateDir, `${jobId}.json`);
       const temporary = `${file}.${process.pid}.tmp`;
@@ -310,7 +340,7 @@ export function createMeshClient(projectRoot) {
         },
       });
       const wrappedId = `${target}__${remoteSnap.jobId}`;
-      remoteRoutes.set(wrappedId, { target, remoteJobId: remoteSnap.jobId });
+      remoteRoutes.set(wrappedId, { target, remoteJobId: remoteSnap.jobId, projectRoot: projectIdentity });
       persistRoutes();
       const started = snapshotRemote(target, wrappedId, remoteSnap);
       return waitSeconds > 0 ? await waitJob(wrappedId, waitSeconds) : started;
@@ -345,6 +375,58 @@ export function createMeshClient(projectRoot) {
         { method: "POST" }
       );
       return snapshotRemote(route.target, jobId, snap);
+    },
+
+    async pullRemoteCapture(peerName, taskId, destDir) {
+      const task = requireArtifactTask(projectRoot, taskId);
+      if (task.status === "shipped") throw new Error("This artifact task has already shipped.");
+      const dir = resolveArtifactDir(projectRoot, task);
+      if (destDir && path.resolve(destDir) !== dir) throw new Error("Destination must be the task artifact folder.");
+      fs.mkdirSync(dir, { recursive: true });
+      const staging = fs.mkdtempSync(path.join(dir, ".capture-"));
+      const prefix = `/captures/${encodeURIComponent(task.id)}`;
+      const receive = (name, limit) => peerFetch(peerName, `${prefix}/${encodeURIComponent(name)}`, {
+        timeoutMs: 120000, download: { file: path.join(staging, name), limit },
+      });
+      try {
+        await receive(DELIVERABLES_FILE, 1024 * 1024);
+        const manifest = validateDeliverablesManifest(readJsonIfExists(path.join(staging, DELIVERABLES_FILE)), task.id);
+        const files = new Map();
+        for (const item of manifest.items) {
+          if (!item.path) continue;
+          const name = assertSafeBasename(item.path, "capture filename");
+          const previous = files.get(name);
+          if (previous && (previous.bytes !== item.bytes || previous.sha256 !== item.sha256)) {
+            throw new Error("Conflicting metadata for remote capture file.");
+          }
+          if (name === DELIVERABLES_FILE || name === "review-verdict.json" || item.bytes > MAX_CAPTURE_FILE_BYTES) {
+            throw new Error("Unsafe or oversized remote capture.");
+          }
+          files.set(name, item);
+        }
+        const total = [...files.values()].reduce((sum, { bytes }) => sum + bytes, 0);
+        if (total > MAX_CAPTURE_TOTAL_BYTES) throw new Error("Remote capture exceeds total byte limit.");
+        for (const [name, item] of files) await receive(name, item.bytes);
+        verifyDeliverablesIntegrity(staging, task.id, manifest);
+        const current = requireArtifactTask(projectRoot, task.id);
+        if (current.status === "shipped" || resolveArtifactDir(projectRoot, current) !== dir) {
+          throw new Error("Task changed during the capture pull. Retry with the current task.");
+        }
+        // 先完成整批校验，再换清单。失败时旧清单及其媒体仍可使用。
+        const generation = `capture-${randomUUID()}`;
+        const installed = resolveContainedPath(dir, generation);
+        fs.unlinkSync(path.join(staging, DELIVERABLES_FILE));
+        if (files.size) fs.renameSync(staging, installed);
+        try {
+          return registerTaskDeliverables(projectRoot, task.id, manifest.items.map((item) =>
+            item.path ? { ...item, path: `${generation}/${item.path}` } : item));
+        } catch (error) {
+          fs.rmSync(installed, { recursive: true, force: true });
+          throw error;
+        }
+      } finally {
+        fs.rmSync(staging, { recursive: true, force: true });
+      }
     },
 
     async pullRemoteArtifacts(peerName, taskId, targetId) {

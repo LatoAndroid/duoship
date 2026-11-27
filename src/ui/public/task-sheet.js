@@ -1,3 +1,4 @@
+import { createArtifactView } from "./artifact-view.js";
 import { button, element, setText } from "./dom.js";
 import { BOARD_LANES, taskLane } from "./board-view.js";
 import { taskBlockers } from "./task-state.js";
@@ -24,17 +25,28 @@ export function createTaskSheet(root, options) {
   const note = element("textarea", "textarea");
   Object.assign(note, { name: "revision", rows: 4, required: true, autocomplete: "off" });
   noteLabel.append(noteText, note);
+  const timing = element("div", "revision-timing");
+  const timeLabel = element("label", "field");
+  const timeLabelText = element("span");
+  const time = element("input", "input tabular");
+  Object.assign(time, { name: "timecode", type: "text", autocomplete: "off", spellcheck: false, placeholder: "0:06" });
+  timeLabel.append(timeLabelText, time);
+  const insert = button("", "btn btn-secondary");
+  timing.append(timeLabel, insert);
+  timing.hidden = true;
   const revisionActions = element("div", "action-bar");
   const submit = button("", "btn btn-primary");
   submit.type = "submit";
   const cancel = button("", "btn btn-dismiss");
   revisionActions.append(submit, cancel);
-  revision.append(noteLabel, revisionActions);
+  revision.append(noteLabel, timing, revisionActions);
   revision.hidden = true;
   feedback.hidden = true;
   actions.append(description, notice, toolbar, revision, feedback);
 
   const evidence = element("section", "workbench-panel");
+  const artifacts = element("section", "workbench-panel artifact-panel");
+  artifacts.hidden = true;
   const technical = element("details", "workbench-panel technical-details");
   technical.open = isDev();
   const technicalTitle = element("summary");
@@ -50,11 +62,13 @@ export function createTaskSheet(root, options) {
   moveSelect.name = "board-lane";
   move.append(moveText, moveSelect);
   technical.append(technicalTitle, targetsTitle, targets, move, contractTitle, contract, diff);
-  right.append(actions, evidence, technical);
+  right.append(actions, artifacts, evidence, technical);
   root.replaceChildren(left, right);
 
   let task;
   let timeline;
+  let deliverables;
+  let itemId = "";
   let busy = false;
   let revisionOpen = false;
   let continuation = "";
@@ -77,6 +91,17 @@ export function createTaskSheet(root, options) {
   const viewOptions = { t, lang, formatStep, resolveUrl, openGallery: gallery };
   const timelineView = createTimelineView(timelineRoot, viewOptions);
   const qaView = createQaView(evidence, viewOptions);
+  const artifactView = createArtifactView(artifacts, {
+    t, lang, isDev, lightbox, mediaUrl: (item) => options.artifactMediaUrl(task, item),
+    copy: (text) => onAction("copy", task, text),
+  });
+  insert.addEventListener("click", () => {
+    const position = artifactView.playbackPosition();
+    if (!position) return;
+    time.value = position.timecode;
+    itemId = position.itemId;
+    time.focus();
+  });
 
   function setFeedback(text = "", failed = false) {
     feedback.hidden = !text;
@@ -92,9 +117,12 @@ export function createTaskSheet(root, options) {
     try {
       const result = await onAction(action, task, text);
       if (["launch", "resume", "copy"].includes(action)) setFeedback(t("toast.copied"));
+      if (action === "deliver") setFeedback(t("artifact.delivered"));
       if (action === "revision") {
         revisionOpen = false;
         note.value = "";
+        time.value = "";
+        itemId = "";
         continuation = result?.reworkPrompt || "";
         setFeedback(t("workbench.revisionSaved"));
       }
@@ -109,13 +137,19 @@ export function createTaskSheet(root, options) {
   function patchActions() {
     if (!task) return;
     const { status, challengeActive } = task;
+    const artifact = task.taskKind === "artifact";
+    const hook = artifact && options.hooks?.()[task.deliveryHook];
+    const hookLabel = lang() === "zh-CN" ? hook?.labelZh || hook?.label : hook?.label;
     const qa = timeline?.qa;
     const { failedQa, failedReview } = taskBlockers(task, timeline);
-    const blocked = challengeActive || failedQa || failedReview;
+    const artifactBlocked = artifact && (!deliverables?.reviewPassed || deliverables.verified === false);
+    const blocked = challengeActive || failedQa || (artifact ? artifactBlocked : failedReview);
     const accepting = status === "needs_human";
-    const canRevise = accepting || (challengeActive && ["coding", "review", "testing"].includes(status));
+    const limitReached = artifact && task.reviewRound >= 2;
+    const canRevise = !limitReached && (accepting || (artifact && status === "review") ||
+      (challengeActive && ["coding", "review", "testing"].includes(status)));
     const key = JSON.stringify([status, challengeActive, failedQa, failedReview, !!timeline, !!qa?.targets?.length,
-      busy, revisionOpen, continuation, lang(), isDev(), task.archived]);
+      busy, revisionOpen, continuation, lang(), isDev(), task.archived, artifactBlocked, hookLabel, limitReached]);
     if (key !== actionsKey) {
       actionsKey = key;
       toolbar.replaceChildren();
@@ -132,8 +166,12 @@ export function createTaskSheet(root, options) {
       } else if (status === "backlog") {
         append("workbench.copyLaunch", "primary", () => act("launch"));
       } else if (accepting && timeline) {
-        if (!blocked) append("action.land", "primary", () => act("land"));
-        if (!revisionOpen) append(blocked ? "workbench.requestChange" : "workbench.revise", blocked ? "primary" : "secondary", showRevision, false);
+        if (!blocked && artifact) {
+          if (hookLabel) append(hookLabel, "primary", () => act("deliver", { mode: "hook", hookId: task.deliveryHook }));
+          append("artifact.markShipped", hookLabel ? "secondary" : "primary", () => act("deliver", { mode: "mark_shipped" }));
+        }
+        if (!blocked && !artifact) append("action.land", "primary", () => act("land"));
+        if (canRevise && !revisionOpen) append(blocked ? "workbench.requestChange" : "workbench.revise", blocked ? "primary" : "secondary", showRevision, false);
       } else if (status === "shipped") {
         append("workbench.archive", "secondary", () => act("archive"));
         if (qa?.targets?.length) append("workbench.export", "ghost", () => act("export"));
@@ -147,21 +185,28 @@ export function createTaskSheet(root, options) {
 
       const message = task.archived || status === "backlog" || status === "shipped" ? ""
         : challengeActive ? t("workbench.challenge") : accepting && failedQa ? t("workbench.blockedQa")
-          : accepting && failedReview ? t("workbench.blockedReview") : accepting && !timeline ? t("workbench.checking")
-            : t(`workbench.status.${status}`);
+          : accepting && artifactBlocked ? t(limitReached ? "artifact.reviewLimit" : "artifact.awaitingReview")
+            : accepting && failedReview && !artifact ? t("workbench.blockedReview") : accepting && !timeline ? t("workbench.checking")
+            : accepting && artifact ? t("artifact.ready") : t(`workbench.status.${status}`);
       notice.hidden = !message;
       notice.classList.toggle("warning", blocked && (accepting || challengeActive));
       setText(notice, message);
       revision.hidden = !revisionOpen || !canRevise;
       setText(noteText, t(challengeActive ? "workbench.responseLabel" : "workbench.revisionLabel"));
       note.placeholder = t("workbench.revisionPlaceholder");
+      setText(timeLabelText, t("artifact.timecode"));
+      setText(insert, t("artifact.insertTime"));
       setText(submit, t(busy ? "workbench.saving" : "workbench.sendRevision"));
       setText(cancel, t("action.cancel"));
       submit.disabled = cancel.disabled = busy;
       submit.classList.toggle("btn-primary", blocked || !accepting);
       submit.classList.toggle("btn-secondary", !blocked && accepting);
     }
-    patchStepper(options.stepper, status, t, blocked);
+    timing.hidden = !artifact;
+    insert.hidden = !artifactView.hasPlayer();
+    const stepLabel = (key) => artifact && ["step.coding", "step.land"].includes(key)
+      ? t(`artifact.${key.split(".").at(-1)}`) : t(key);
+    patchStepper(options.stepper, status, stepLabel, blocked);
   }
 
   function showRevision() {
@@ -191,7 +236,9 @@ export function createTaskSheet(root, options) {
       note.focus();
       return;
     }
-    act("revision", note.value.trim());
+    const text = note.value.trim();
+    act("revision", task.taskKind === "artifact"
+      ? { note: text, timecode: time.value.trim(), ...(itemId ? { itemId } : {}) } : text);
   });
 
   return {
@@ -208,7 +255,12 @@ export function createTaskSheet(root, options) {
       setText(targetsTitle, t("drawer.qaTargets"));
       setText(contractTitle, t("drawer.spec"));
       setText(contract, task.body);
-      move.hidden = task.archived || !isDev();
+      const artifact = task.taskKind === "artifact";
+      artifacts.hidden = !artifact;
+      evidence.hidden = artifact;
+      diff.hidden = artifact;
+      move.hidden = task.archived || !isDev() || artifact;
+      if (artifact) artifactView.patch(deliverables);
       if (moveLang !== lang()) {
         moveLang = lang();
         setText(moveText, t("workbench.move"));
@@ -247,7 +299,12 @@ export function createTaskSheet(root, options) {
     patchTimeline(data, relabel = false) {
       timeline = data;
       timelineView.patch(data, relabel);
-      qaView.patch(data.qa);
+      if (task?.taskKind !== "artifact") qaView.patch(data.qa);
+      patchActions();
+    },
+    patchDeliverables(data) {
+      deliverables = data;
+      artifactView.patch(data);
       patchActions();
     },
     patchDiff(data) {

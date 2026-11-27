@@ -11,8 +11,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { DUOSHIP_DIRNAME, nowIso } from "./config.mjs";
+import { DUOSHIP_DIRNAME, loadProjectConfig, nowIso } from "./config.mjs";
 import { appendTimelineStage, hasBoardPlan } from "./timeline.mjs";
+import { resolveArtifactDir } from "./deliverables.mjs";
 import { validateTaskId } from "./worktree.mjs";
 
 export const BOARD_COLUMNS = [
@@ -58,6 +59,9 @@ function serializeFrontmatter(meta) {
   const orderedKeys = [
     "id",
     "title",
+    "taskKind",
+    "artifactDir",
+    "deliveryHook",
     "status",
     "priority",
     "repos",
@@ -107,42 +111,7 @@ export function slugifyTaskId(title) {
 }
 
 export function listBoardTasks(projectRoot) {
-  const dir = getTasksDir(projectRoot);
-  if (!fs.existsSync(dir)) return [];
-  const tasks = [];
-  for (const file of fs.readdirSync(dir).sort()) {
-    if (!file.endsWith(".md")) continue;
-    const fullPath = path.join(dir, file);
-    const content = fs.readFileSync(fullPath, "utf8");
-    const { meta, body } = parseFrontmatter(content);
-    const id = meta.id || file.replace(/\.md$/, "");
-    tasks.push({
-      id,
-      title: meta.title || id,
-      status: BOARD_COLUMNS.includes(meta.status) ? meta.status : "backlog",
-      priority: meta.priority || "medium",
-      repos: Array.isArray(meta.repos) ? meta.repos : [],
-      qaLevel: meta.qaLevel || "L1",
-      qaTargets: Array.isArray(meta.qaTargets) ? meta.qaTargets : [],
-      qaSuites: Array.isArray(meta.qaSuites) ? meta.qaSuites : [],
-      executorAdapter: meta.executorAdapter || "",
-      executorModel: meta.executorModel || "",
-      reviewerAdapter: meta.reviewerAdapter || "",
-      reviewerModel: meta.reviewerModel || "",
-      qaAdapter: meta.qaAdapter || "",
-      qaModel: meta.qaModel || "",
-      reviewRound: Number(meta.reviewRound || 0),
-      maxReviewRounds: Number(meta.maxReviewRounds || 2),
-      challengeActive: Boolean(meta.challengeActive),
-      worktreeDir: meta.worktreeDir || "",
-      createdByNode: meta.createdByNode || "",
-      createdAt: meta.createdAt || "",
-      updatedAt: meta.updatedAt || "",
-      body: body.trim(),
-      filePath: fullPath,
-    });
-  }
-  return tasks.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  return readTasksFromDir(getTasksDir(projectRoot));
 }
 
 export function getBoardTask(projectRoot, taskId) {
@@ -153,6 +122,7 @@ export function getBoardTask(projectRoot, taskId) {
   const { meta, body } = parseFrontmatter(content);
   return {
     id,
+    ...readTaskKind(meta),
     title: meta.title || id,
     status: BOARD_COLUMNS.includes(meta.status) ? meta.status : "backlog",
     priority: meta.priority || "medium",
@@ -167,7 +137,7 @@ export function getBoardTask(projectRoot, taskId) {
     qaAdapter: meta.qaAdapter || "",
     qaModel: meta.qaModel || "",
     reviewRound: Number(meta.reviewRound || 0),
-    maxReviewRounds: Number(meta.maxReviewRounds || 2),
+    maxReviewRounds: meta.taskKind === "artifact" ? 2 : Number(meta.maxReviewRounds || 2),
     challengeActive: Boolean(meta.challengeActive),
     worktreeDir: meta.worktreeDir || "",
     createdByNode: meta.createdByNode || "",
@@ -176,6 +146,27 @@ export function getBoardTask(projectRoot, taskId) {
     body: body.trim(),
     filePath: fullPath,
   };
+}
+
+function readTaskKind(meta) {
+  return {
+    taskKind: meta.taskKind === "artifact" ? "artifact" : "code",
+    artifactDir: meta.artifactDir || "",
+    deliveryHook: meta.deliveryHook || "",
+  };
+}
+
+function normalizeTaskKind(projectRoot, id, input) {
+  const kind = input.taskKind ?? "code";
+  if (!["code", "artifact"].includes(kind)) throw new Error("Invalid taskKind.");
+  if (kind === "code") return { taskKind: kind };
+  if (input.artifactDir !== undefined && typeof input.artifactDir !== "string") throw new Error("Invalid artifact folder.");
+  const dir = resolveArtifactDir(projectRoot, id, input.artifactDir || "");
+  const hook = input.deliveryHook || "";
+  if (hook && (typeof hook !== "string" || !Object.hasOwn(loadProjectConfig(projectRoot).deliveryHooks, hook))) {
+    throw new Error("Delivery hook is not declared in project.json.");
+  }
+  return { taskKind: kind, artifactDir: path.relative(fs.realpathSync(projectRoot), dir).split(path.sep).join("/"), deliveryHook: hook };
 }
 
 export function createBoardTask(projectRoot, input) {
@@ -191,13 +182,17 @@ export function createBoardTask(projectRoot, input) {
     id = `${rawId.slice(0, 64 - suffix.length)}${suffix}`;
   }
 
+  const kind = normalizeTaskKind(projectRoot, id, input);
+  const artifact = kind.taskKind === "artifact";
+  if (artifact && input.status === "shipped") throw new Error("Use the artifact delivery operation to ship.");
   const ts = nowIso();
   const meta = {
+    ...kind,
     id,
     title: input.title || id,
     status: BOARD_COLUMNS.includes(input.status) ? input.status : "backlog",
     priority: input.priority || "medium",
-    repos: Array.isArray(input.repos) ? input.repos : [],
+    repos: !artifact && Array.isArray(input.repos) ? input.repos : [],
     qaLevel: input.qaLevel || "L1",
     qaTargets: Array.isArray(input.qaTargets) ? input.qaTargets : [],
     qaSuites: Array.isArray(input.qaSuites) ? input.qaSuites : [],
@@ -208,9 +203,9 @@ export function createBoardTask(projectRoot, input) {
     qaAdapter: input.qaAdapter || "",
     qaModel: input.qaModel || "",
     reviewRound: 0,
-    maxReviewRounds: Number(input.maxReviewRounds ?? 2),
+    maxReviewRounds: artifact ? 2 : Number(input.maxReviewRounds ?? 2),
     challengeActive: false,
-    worktreeDir: input.worktreeDir || "",
+    worktreeDir: artifact ? "" : input.worktreeDir || "",
     createdByNode: input.createdByNode || "",
     createdAt: ts,
     updatedAt: ts,
@@ -237,18 +232,28 @@ export function createBoardTask(projectRoot, input) {
   return getBoardTask(projectRoot, id);
 }
 
-export function updateBoardTask(projectRoot, taskId, patch) {
+export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered = false } = {}) {
   const existing = getBoardTask(projectRoot, taskId);
   if (!existing) {
     throw new Error(`Board task not found: ${taskId}`);
   }
+  if (patch.taskKind !== undefined && patch.taskKind !== existing.taskKind) throw new Error("Task type cannot be changed.");
+  const artifact = existing.taskKind === "artifact";
+  if (artifact && existing.status !== "shipped" && patch.status === "shipped" && !artifactDelivered) {
+    throw new Error("Use the artifact delivery operation to ship.");
+  }
+  const kind = artifact && (patch.artifactDir !== undefined || patch.deliveryHook !== undefined)
+    ? normalizeTaskKind(projectRoot, existing.id, { ...existing, ...patch }) : readTaskKind(existing);
   const ts = nowIso();
-  const nextMaxRounds =
+  const nextMaxRounds = artifact ? 2 :
     patch.maxReviewRounds !== undefined
       ? Number(patch.maxReviewRounds)
       : existing.maxReviewRounds;
   const nextRound =
     patch.reviewRound !== undefined ? Number(patch.reviewRound) : existing.reviewRound;
+  if (artifact && (!Number.isInteger(nextRound) || nextRound < existing.reviewRound)) {
+    throw new Error("Artifact review rounds cannot be reset.");
+  }
   if (!patch.forceOverride && nextRound > nextMaxRounds) {
     throw new Error(
       `Review round limit exceeded for "${existing.id}": ${nextRound} > maxReviewRounds (${nextMaxRounds}). Pass forceOverride=true to override.`
@@ -270,11 +275,12 @@ export function updateBoardTask(projectRoot, taskId, patch) {
   }
 
   const nextMeta = {
+    ...kind,
     id: existing.id,
     title: patch.title ?? existing.title,
     status: requestedStatus,
     priority: patch.priority ?? existing.priority,
-    repos: Array.isArray(patch.repos) ? patch.repos : existing.repos,
+    repos: artifact ? [] : Array.isArray(patch.repos) ? patch.repos : existing.repos,
     qaLevel: patch.qaLevel ?? existing.qaLevel,
     qaTargets: Array.isArray(patch.qaTargets) ? patch.qaTargets : existing.qaTargets,
     qaSuites: Array.isArray(patch.qaSuites) ? patch.qaSuites : existing.qaSuites,
@@ -290,7 +296,7 @@ export function updateBoardTask(projectRoot, taskId, patch) {
       patch.challengeActive !== undefined
         ? Boolean(patch.challengeActive)
         : existing.challengeActive,
-    worktreeDir: patch.worktreeDir ?? existing.worktreeDir,
+    worktreeDir: artifact ? "" : patch.worktreeDir ?? existing.worktreeDir,
     createdByNode: existing.createdByNode,
     createdAt: existing.createdAt,
     updatedAt: ts,
@@ -333,8 +339,9 @@ function readTasksFromDir(dir, archived = false) {
     const id = meta.id || file.replace(/\.md$/, "");
     tasks.push({
       id,
+      ...readTaskKind(meta),
       title: meta.title || id,
-      status: BOARD_COLUMNS.includes(meta.status) ? meta.status : "shipped",
+      status: BOARD_COLUMNS.includes(meta.status) ? meta.status : archived ? "shipped" : "backlog",
       priority: meta.priority || "medium",
       repos: Array.isArray(meta.repos) ? meta.repos : [],
       qaLevel: meta.qaLevel || "L1",
@@ -347,13 +354,13 @@ function readTasksFromDir(dir, archived = false) {
       qaAdapter: meta.qaAdapter || "",
       qaModel: meta.qaModel || "",
       reviewRound: Number(meta.reviewRound || 0),
-      maxReviewRounds: Number(meta.maxReviewRounds || 2),
+      maxReviewRounds: meta.taskKind === "artifact" ? 2 : Number(meta.maxReviewRounds || 2),
       challengeActive: Boolean(meta.challengeActive),
       worktreeDir: meta.worktreeDir || "",
       createdByNode: meta.createdByNode || "",
       createdAt: meta.createdAt || "",
       updatedAt: meta.updatedAt || "",
-      archived,
+      ...(archived ? { archived } : {}),
       body: body.trim(),
       filePath: fullPath,
     });

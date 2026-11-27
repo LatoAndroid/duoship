@@ -22,6 +22,12 @@ import {
   writePrivateFile,
 } from "../core/config.mjs";
 import { detectAiClis, detectVmRuntimes } from "../core/detect.mjs";
+import {
+  DELIVERABLES_FILE, MAX_CAPTURE_FILE_BYTES, findDeliverableFile, loadDeliverables,
+  resolveArtifactDir, resolveContainedPath,
+} from "../core/deliverables.mjs";
+import { getBoardTask } from "../core/board.mjs";
+import { validateTaskId } from "../core/worktree.mjs";
 import { createJobRunner } from "../core/runner.mjs";
 
 const SANDBOX_RANK = {
@@ -185,6 +191,47 @@ export function createPeerNodeServer({
       const cancelMatch = pathname.match(/^\/jobs\/([^/]+)\/cancel$/);
       if (req.method === "POST" && cancelMatch) {
         return sendJson(res, 200, runner.cancel(decodeURIComponent(cancelMatch[1])));
+      }
+
+      const captureMatch = pathname.match(/^\/captures\/([^/]+)\/([^/]+)$/);
+      if (req.method === "GET" && captureMatch) {
+        const taskId = validateTaskId(decodeURIComponent(captureMatch[1]));
+        const name = assertSafeBasename(decodeURIComponent(captureMatch[2]), "capture filename");
+        let dir;
+        if (projectRoot) {
+          const task = getBoardTask(projectRoot, taskId);
+          if (task && task.taskKind !== "artifact") return sendJson(res, 404, { error: "Capture not found" });
+          dir = resolveArtifactDir(projectRoot, task || taskId);
+        } else {
+          dir = resolveContainedPath(getHomeStateDir(), `artifacts/${taskId}/deliverables`);
+        }
+        if (!fs.existsSync(dir)) return sendJson(res, 404, { error: "Capture not found" });
+        const manifestFile = resolveContainedPath(dir, DELIVERABLES_FILE);
+        const cap = name === DELIVERABLES_FILE ? 1024 * 1024 : MAX_CAPTURE_FILE_BYTES;
+        const manifestStat = fs.statSync(manifestFile, { throwIfNoEntry: false });
+        if (!manifestStat?.isFile()) return sendJson(res, 404, { error: "Capture not found" });
+        if (manifestStat.size > 1024 * 1024) return sendJson(res, 413, { error: "Capture manifest exceeds byte limit" });
+        const manifest = loadDeliverables(dir, taskId);
+        const file = name === DELIVERABLES_FILE ? manifestFile : findDeliverableFile(dir, manifest, name);
+        const stat = file && fs.statSync(file, { throwIfNoEntry: false });
+        if (!stat?.isFile()) return sendJson(res, 404, { error: "Capture file not found" });
+        if (stat.size > cap) return sendJson(res, 413, { error: "Capture exceeds byte limit" });
+        const stream = fs.createReadStream(file, {
+          flags: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0),
+          ...(stat.size ? { end: stat.size - 1 } : {}),
+        });
+        stream.once("open", () => {
+          if (res.destroyed) return stream.destroy();
+          res.writeHead(200, { "Content-Length": stat.size, "X-Content-Type-Options": "nosniff" });
+          if (stat.size) stream.pipe(res);
+          else {
+            stream.destroy();
+            res.end();
+          }
+        });
+        stream.once("error", () => res.headersSent ? res.destroy() : sendJson(res, 404, { error: "Capture file not found" }));
+        res.once("close", () => stream.destroy());
+        return;
       }
 
       // Artifact listing & file download with cross-platform path.relative containment checks.

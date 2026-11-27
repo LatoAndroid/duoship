@@ -20,13 +20,16 @@ export function translated(item, key, lang) {
   return (lang === "zh-CN" ? item?.[`${key}Zh`] : item?.[`${key}En`]) || item?.[key] || "";
 }
 
-export function artifactUrl(raw, { demo, token } = {}) {
+export function artifactUrl(raw, { demo, token, projectId } = {}) {
   if (typeof raw !== "string" || !raw) return "";
-  if (demo && /^data:image\/(?:svg\+xml|png|gif|webp|jpeg)[;,]/i.test(raw)) return raw;
+  if (demo && /^data:(?:image\/(?:svg\+xml|png|gif|webp|jpeg)|video\/(?:webm|mp4)|audio\/wav)[;,]/i.test(raw)) return raw;
   try {
     const url = new URL(raw, location.href);
-    if (raw.startsWith("/api/artifacts/") && url.origin === location.origin && url.pathname.startsWith("/api/artifacts/")) {
+    const isLocalMedia = (value) => value.startsWith("/api/artifacts/") ||
+      /^\/api\/tasks\/[^/]+\/deliverables\/file\//.test(value);
+    if (isLocalMedia(raw) && url.origin === location.origin && isLocalMedia(url.pathname)) {
       if (token) url.searchParams.set("token", token);
+      if (projectId) url.searchParams.set("project", projectId);
       return url.href;
     }
     if (/^https?:\/\//i.test(raw) && !url.username && !url.password) return url.href;

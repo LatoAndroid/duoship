@@ -76,6 +76,14 @@ Switch between local or remote test devices in place, drag the **16:10 Before/Af
 
 ---
 
+### Switch Projects, Review Media, and Ship Deliverables
+
+The top bar shows the active project. Choose another folder to switch the running workbench, or use **Add Project Folder** to register one. Each folder keeps its own board. Use `duoship project list`, `duoship project add <dir> [--name <label>]`, or `duoship project use <id-or-path>` from the CLI.
+
+Choose **Artifact** when creating a task for a video, audio tracks, image cards, or copy. The task sheet plays media, shows cards in order, copies text, and lets you attach a playback time to feedback. An independent review is tied to the registered files and text. After approval, mark the task shipped or run a delivery action configured by the project. Open the **Content Studio** workspace in the demo to try both samples.
+
+[Project setup and artifact workflow](./docs/configuration.md#4-project-folders-and-artifact-tasks)
+
 ## Architecture
 
 ```mermaid

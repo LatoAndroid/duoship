@@ -5,7 +5,7 @@ description: >-
   requirements on the file-based Kanban board, scope hard invariants while
   preserving executor autonomy and CHALLENGE rights, isolate work in Git
   worktrees, perform independent Fresh-Eyes adversarial code review against real
-  git diffs (strictly capped at 2 rework rounds), route risk-based multi-device
+  git diffs or SHA-256-bound artifact manifests (capped at 2 rework rounds), route risk-based multi-device
   or VM QA with GIF/screenshot evidence, and land cleanly upon approval.
 ---
 
@@ -15,12 +15,24 @@ Use this skill whenever the user wants you to plan, delegate, review, test, and 
 
 ## Core Principles
 
-1. **Cross-Model Adversarial Integrity**: never let the same model instance self-approve its own code. The orchestrator scopes hard invariants and runs an independent, clean-context reviewer against **real Git diffs**.
+1. **Cross-Model Adversarial Integrity**: never let the same model instance self-approve its own code. The orchestrator scopes hard invariants and runs an independent, clean-context reviewer against **real Git diffs** for code or **the current manifest and media** for artifacts.
 2. **Respect Executor Autonomy**: write **Hard Invariants** (contracts, data safety, forbidden scopes), NOT rigid line-by-line micromanagement. Explicitly grant a **Freedom Zone** and the **`[CHALLENGE]`** right so the executor agent can optimize implementation or push back on flawed specs.
 3. **Zero Infinite Loops**: cap P0/P1 adversarial rework at **2 rounds** (`maxReviewRounds`). Escalate to `needs_human` cleanly if round 2 still fails or the same error repeats twice.
 4. **Graceful Multi-Machine Degradation**: if an optional remote peer or VM is offline, never abort the whole task—complete local dev + adversarial review, push `task/<id>`, and include a ready-to-paste fallback prompt in the final report.
 
-## 6-Phase Workflow
+## Choose the Project and Task Type
+
+Call `duoship_projects_list` and pass the chosen `project_root` on calls that target a specific workspace. Read the task card. A missing `taskKind` means `code`. Use the Git workflow below for code.
+
+## Artifact Tasks
+
+1. Create a card with `taskKind: "artifact"`. Keep the contract in the card and place output in its `artifactDir` (default `.duoship/artifacts/<taskId>/deliverables`). Give the executor the requirements, acceptance checks, output folder, and `[CHALLENGE]` rights. Work from the project folder with the configured adapter.
+2. Register the ordered outputs through `duoship_deliverables_register`. For optional peer capture, dispatch capture instructions with the same task ID. Register capture files on the peer using single-segment filenames, then run `duoship_capture_pull`. This path needs no Git worktree, commit, or test branch.
+3. Give a fresh read-only reviewer the task contract and the registered files. Ask them to check the rendered media and text against the brief and cite evidence using an item ID, image order, or playback time. Record the result through `duoship_review_record`, passing the inspected `manifestSha256` with `PASS`, `FAIL`, `REWORK`, or `ESCALATE`.
+4. For actionable feedback, record a revision in the workbench, optionally with `timecode` and `itemId`. Register the revised outputs and review the new manifest. At two rework rounds, escalate continuing failures to `needs_human`.
+5. After approval, use the workbench delivery button or `duoship_artifact_deliver`. Use a declared hook for a requested delivery action or `mode: "mark_shipped"` to record completion directly. Confirm the timeline records delivery and the task is `shipped`.
+
+## 6-Phase Code Workflow
 
 ### Phase 1: Board Card & Hard Contract
 1. Inspect the codebase truth first (source files, contracts, existing tests).

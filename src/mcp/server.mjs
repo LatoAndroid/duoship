@@ -7,6 +7,7 @@
  * Strict protocol invariant: stdout carries ONLY JSON-RPC frames; all logs go to stderr.
  */
 
+import path from "node:path";
 import readline from "node:readline";
 import {
   createBoardTask,
@@ -18,6 +19,7 @@ import {
   findProjectRoot,
   loadMeshConfig,
   loadProjectConfig,
+  loadProjectRegistry,
   saveAgentSettings,
 } from "../core/config.mjs";
 import { detectCliDefaultModels, detectEnvironment } from "../core/detect.mjs";
@@ -35,11 +37,61 @@ import {
   pushTaskTestBranches,
   recordReviewVerdict,
 } from "../core/worktree.mjs";
+import { deliverArtifact, registerTaskDeliverables } from "../core/deliverables.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
 
 import { mutateTaskTimeline, TIMELINE_PHASES, TIMELINE_STATUSES } from "../core/timeline.mjs";
 
+const taskInput = { project_root: { type: "string" }, task_id: { type: "string" } };
 const TOOLS = [
+  {
+    name: "duoship_projects_list",
+    description: "List registered project folders and the selected project.",
+    inputSchema: { type: "object", additionalProperties: false },
+  },
+  {
+    name: "duoship_deliverables_register",
+    description: "Compute file hashes and register the ordered deliverables for an artifact task.",
+    inputSchema: {
+      type: "object", required: ["task_id", "items"], additionalProperties: false,
+      properties: {
+        ...taskInput,
+        items: {
+          type: "array",
+          items: {
+            type: "object", required: ["id", "kind"], additionalProperties: false,
+            properties: {
+              id: { type: "string" }, kind: { type: "string", enum: ["video", "audio", "image", "copy", "markdown"] },
+              role: { type: "string" }, title: { type: "string" }, titleEn: { type: "string" },
+              path: { type: "string" }, url: { type: "string" }, mime: { type: "string" },
+              durationSec: { type: "number" }, width: { type: "integer" }, height: { type: "integer" },
+              provenance: { anyOf: [{ type: "string" }, { type: "object" }] }, text: { type: "string" },
+              tags: { type: "array", items: { type: "string" } },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "duoship_artifact_deliver",
+    description: "Ship reviewed deliverables, optionally invoking a configured delivery hook after approval.",
+    inputSchema: {
+      type: "object", required: ["task_id"], additionalProperties: false,
+      properties: {
+        ...taskInput, hookId: { type: "string" }, mode: { type: "string", enum: ["hook", "mark_shipped"] },
+        skipReviewGate: { type: "boolean" }, lang: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "duoship_capture_pull",
+    description: "Pull a peer's verified capture manifest and media into an artifact task folder.",
+    inputSchema: {
+      type: "object", required: ["task_id", "peer"], additionalProperties: false,
+      properties: { ...taskInput, peer: { type: "string" } },
+    },
+  },
   {
     name: "duoship_env_detect",
     description: "Inspect current project structure (single/polyrepo), installed AI CLIs, and local VM runtimes (UTM/VMware/Parallels/Docker).",
@@ -59,6 +111,9 @@ const TOOLS = [
         project_root: { type: "string" },
         id: { type: "string" },
         title: { type: "string" },
+        taskKind: { type: "string", enum: ["code", "artifact"] },
+        artifactDir: { type: "string" },
+        deliveryHook: { type: "string" },
         description: { type: "string" },
         status: { type: "string", enum: ["backlog", "coding", "review", "needs_human", "testing", "shipped"] },
         priority: { type: "string", enum: ["low", "medium", "high", "urgent"] },
@@ -88,6 +143,8 @@ const TOOLS = [
         task_id: { type: "string" },
         status: { type: "string", enum: ["backlog", "coding", "review", "needs_human", "testing", "shipped"] },
         priority: { type: "string" },
+        artifactDir: { type: "string" },
+        deliveryHook: { type: "string" },
         repos: { type: "array", items: { type: "string" } },
         qaLevel: { type: "string" },
         qaTargets: { type: "array", items: { type: "string" } },
@@ -186,13 +243,14 @@ const TOOLS = [
   },
   {
     name: "duoship_review_record",
-    description: "Record an independent Fresh-Eyes adversarial review verdict (PASS / REWORK / ESCALATE) bound to the exact current commit SHAs in the task worktree.",
+    description: "Record independent review bound to the current worktree commits or artifact manifest SHA-256.",
     inputSchema: {
       type: "object",
       properties: {
         project_root: { type: "string" },
         task_id: { type: "string" },
-        verdict: { type: "string", enum: ["PASS", "REWORK", "ESCALATE"] },
+        manifestSha256: { type: "string", description: "Manifest SHA-256 inspected by the artifact reviewer." },
+        verdict: { type: "string", enum: ["PASS", "FAIL", "REWORK", "ESCALATE"] },
         reviewer: { type: "string" },
         summary: { type: "string" },
       },
@@ -360,7 +418,7 @@ const TOOLS = [
 export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) {
   const meshClients = new Map();
   function getClient(projectRoot) {
-    const key = findProjectRoot(projectRoot || defaultProjectRoot);
+    const key = projectRoot ? path.resolve(projectRoot) : defaultProjectRoot;
     if (!meshClients.has(key)) {
       meshClients.set(key, createMeshClient(key));
     }
@@ -368,6 +426,7 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
   }
 
   async function callTool(name, args = {}) {
+    if (name === "duoship_projects_list") return loadProjectRegistry();
     const { root, client } = getClient(args.project_root);
     switch (name) {
       case "duoship_env_detect":
@@ -380,6 +439,12 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
       }
       case "duoship_board_update":
         return updateBoardTask(root, args.task_id, args);
+      case "duoship_deliverables_register":
+        return registerTaskDeliverables(root, args.task_id, args.items);
+      case "duoship_artifact_deliver":
+        return deliverArtifact(root, args.task_id, args);
+      case "duoship_capture_pull":
+        return await client.pullRemoteCapture(args.peer, args.task_id);
       case "duoship_timeline_append":
         return mutateTaskTimeline(root, args.task_id, { ...args, stageId: args.stage_id });
       case "duoship_worktree_create": {
@@ -422,8 +487,9 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
           verdict: args.verdict,
           reviewer: args.reviewer || "independent-reviewer",
           summary: args.summary || "",
+          manifestSha256: args.manifestSha256,
         });
-        if (getBoardTask(root, args.task_id)) {
+        if (!rec.manifestSha256 && getBoardTask(root, args.task_id)) {
           updateBoardTask(root, args.task_id, {
             status: rec.verdict === "ESCALATE" ? "needs_human" : undefined,
             appendLog: `Adversarial review verdict: ${rec.verdict} (${rec.reviewer}) ${rec.summary}`.trim(),

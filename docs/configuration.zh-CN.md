@@ -46,3 +46,56 @@ duoship timeline append --task <id> --phase review --status passed --title "独�
 
 - 同一局域网可直接填 `192.168.x.x`；跨公司和家里推荐通过 **Tailscale**（私有内网 `100.x.x.x`，切勿用 `funnel`）、EasyTier、ZeroTier 或 SSH 隧道互通。
 - 跨设备实时访问工作台（含手机/平板）：在主力机运行 `duoship ui --port 4600`，配合 `tailscale serve --bg http://127.0.0.1:4600` 即可获得仅本人设备可见的私有 HTTPS 入口。
+
+## 4. 项目文件夹与内容产物
+
+项目列表保存在 `~/.duoship/projects.json`，也可用 `DUOSHIP_HOME` 指定位置。在顶栏添加项目时，勾选自动初始化会为尚未配置的目录创建最小的 `.duoship/project.json`。从列表移除项目会保留磁盘文件。
+
+```bash
+duoship project add ./studio --name "Content Studio"
+duoship project list
+duoship project use ./studio
+duoship ui
+```
+
+带 `--project-root <目录>` 启动工作台会登记并选中该目录。顶栏切换会让已连接的工作台一起切换。命令行的 `project use` 为下次启动工作台选择默认目录。其他项目命令优先使用明确指定的目录或从当前目录找到的项目。MCP 可用 `project_root` 选择具体项目。演示项目仅保存在页面内存中。
+
+### 登记、盲审与交付
+
+1. 新建「内容产物」，把文件放入该任务的产物目录。默认目录为 `.duoship/artifacts/<任务 ID>/deliverables`。自定义目录须位于项目内，避开符号链接和仓库内部元数据。生成的媒体文件留在本地。
+2. 用 `duoship_deliverables_register` 或 `POST /api/tasks/<id>/deliverables` 登记有序的 `items`。可登记 `video`、`audio`、`image`、`copy` 和 `markdown`。每项填写唯一 `id`。媒体填写相对目录的 `path`，文案可填写 `text` 或提供文本文件。登记时会计算文件 SHA-256 和字节数。[清单 v1 格式](./schemas/deliverables.schema.json)
+3. 由独立审查员核对当前清单及其文件，再调用 `duoship_review_record`，提交任务 ID、审查结论和审阅过的 `manifestSha256`。交付会重算文件哈希，核对通过结论是否对应当前清单和返工轮次。改动产物后需要重新登记、重新审阅。
+4. 批准后在工作台确认交付，或调用 `duoship_artifact_deliver`。可直接标记完成，也可先运行项目配置的交付动作。显式传入 `skipReviewGate: true` 可跳过盲审结论核对，文件完整性仍会校验。
+
+登记过的文件由 `/api/tasks/<id>/deliverables/file/<path>` 提供，支持 `HEAD` 和单段字节范围。调用 `POST /api/tasks/<id>/rework` 时可随意见填写 `timecode`，例如 `0:06`，也可指定 `itemId`。
+
+### 交付动作
+
+在项目的 `.duoship/project.json` 中配置。每个动作指定本地可执行文件和参数数组，占位符各占一个完整参数。程序以项目目录为工作目录启动，参数按字面传入。只使用信任的项目和脚本。
+
+```json
+{
+  "deliveryHooks": {
+    "package": {
+      "label": "Package & Ship",
+      "labelZh": "打包并交付",
+      "command": "node",
+      "args": ["scripts/package-deliverables.mjs", "{artifactDir}", "{manifestPath}", "{taskId}"]
+    }
+  }
+}
+```
+
+创建任务时可选动作，调用 `POST /api/tasks/<id>/deliver` 时也可指定已配置的动作 ID。动作失败会保留任务，修好后可重试。成功后时间线记入「交付完成」，看板进入已交付状态。
+
+### 拉取远端采集
+
+在远端使用同一任务 ID 制作并登记产物，远端文件使用单层文件名，Peer Node 从对应项目目录启动。主控机建好同 ID 的内容产物任务后运行：
+
+```bash
+duoship deliverables pull --peer <节点> --task <任务 ID>
+```
+
+命令和 MCP 的 `duoship_capture_pull` 使用节点令牌认证，校验清单和其中声明的媒体，再装入主控机的任务目录。清单上限 1 MiB，单文件上限 100 MiB，单次拉取上限 256 MiB。交付前审阅装入主控机的清单。此流程可独立于 Git 测试分支运行。
+
+使用 `duoship node init --bind-host 0.0.0.0` 时，配置示例优先填入 Tailscale 网段的本机 IPv4 地址，其次选局域网地址。仅有回环地址时，请在分享配置前换成其他节点能访问的地址。

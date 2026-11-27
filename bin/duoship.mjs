@@ -34,12 +34,13 @@ import {
   getNodeTokenPath,
   loadMeshConfig,
   loadProjectConfig,
+  loadProjectRegistry, registerProject, useProject,
   readJsonIfExists,
   saveAgentSettings,
   saveMeshConfig,
   writeJson,
 } from "../src/core/config.mjs";
-import { detectCliDefaultModels, detectEnvironment } from "../src/core/detect.mjs";
+import { detectCliDefaultModels, detectEnvironment, detectPeerAddress } from "../src/core/detect.mjs";
 import {
   exportStaticHtmlReport,
   ingestQaRun,
@@ -57,6 +58,7 @@ import {
 import { mutateTaskTimeline } from "../src/core/timeline.mjs";
 import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
+import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { startUiServer } from "../src/ui/server.mjs";
 
 const nodeMajor = Number((process.versions?.node || "0").split(".")[0]);
@@ -169,7 +171,10 @@ Commands:
   duoship ui [--port 4600] [--host 127.0.0.1] [--demo]
                                               Start bilingual local Web Workbench
   duoship mcp                                 Run MCP stdio server (for Antigravity/Claude/Cursor)
+  duoship project list|add|use               List, register or select a project folder
   duoship node init|start [...]               Configure or run symmetric Peer Node daemon
+  duoship deliverables pull --peer <peer> --task <id>
+                                              Pull a remote capture package
   duoship task list|create|update|delete      Manage file-based Kanban task cards
   duoship timeline append --task <id> --phase <phase> --status <status> --title <text>
                                               Record a stage, progress event or media attachment
@@ -351,6 +356,7 @@ async function cmdNode(projectRoot, subArgs, flags) {
       String(flags.name || os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
     const bindHost = String(flags["bind-host"] || "127.0.0.1");
     const port = Number(flags.port || 4590);
+    const peerHost = bindHost === "0.0.0.0" ? detectPeerAddress() : bindHost;
     const adapter = String(flags.adapter || "codex");
     const tokenFile = getNodeTokenPath();
     const token = ensureNodeToken(tokenFile, { rotate: Boolean(flags["rotate-token"]) });
@@ -358,7 +364,7 @@ async function cmdNode(projectRoot, subArgs, flags) {
     const mesh = loadMeshConfig();
     mesh.self = nodeName;
     mesh.peers[nodeName] = {
-      url: `http://${bindHost}:${port}`,
+      url: `http://${peerHost.includes(":") ? `[${peerHost}]` : peerHost}:${port}`,
       token,
       defaultAdapter: adapter,
       tags: asArray(flags.tags).length
@@ -405,6 +411,9 @@ async function cmdNode(projectRoot, subArgs, flags) {
       console.log(`Activate with: launchctl load -w "${plistPath}"`);
     }
 
+    if (bindHost === "0.0.0.0" && peerHost === "127.0.0.1") {
+      console.warn("No Tailscale or LAN address found. Replace the loopback address before sharing this snippet.");
+    }
     console.log(`\nPeer snippet to add to other machines' ~/.duoship/mesh.json -> peers:`);
     console.log(JSON.stringify({ [nodeName]: mesh.peers[nodeName] }, null, 2));
     return;
@@ -444,9 +453,23 @@ async function main() {
     return;
   }
 
+  if (cmd === "project") {
+    const [action, target] = positionals.slice(1);
+    if (!["list", "add", "use"].includes(action)) throw new Error("Use project list, add <dir>, or use <id-or-path>.");
+    const result = action === "list" ? loadProjectRegistry()
+      : action === "add" ? registerProject(target, { name: flags.name || "" }) : useProject(target);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  const discoveredRoot = findProjectRoot();
+  const registry = !flags["project-root"] && !flags.demo && !process.env.DUOSHIP_PROJECT_ROOT &&
+    (cmd === "ui" || !fs.existsSync(path.join(discoveredRoot, DUOSHIP_DIRNAME, "project.json")))
+    ? loadProjectRegistry() : null;
+  const selectedRoot = registry?.projects.find((project) => project.id === registry.activeId)?.path;
   const projectRoot = flags["project-root"]
     ? path.resolve(String(flags["project-root"]))
-    : findProjectRoot();
+    : selectedRoot || discoveredRoot;
 
   if (cmd === "doctor") {
     const report = detectEnvironment(projectRoot);
@@ -488,6 +511,12 @@ async function main() {
   }
 
   if (cmd === "node") return await cmdNode(projectRoot, positionals.slice(1), flags);
+  if (cmd === "deliverables" && positionals[1] === "pull") {
+    if (typeof flags.peer !== "string" || typeof flags.task !== "string") throw new Error("Use deliverables pull --peer <peer> --task <id>.");
+    const manifest = await createMeshClient(projectRoot).pullRemoteCapture(flags.peer, flags.task);
+    console.log(JSON.stringify(manifest, null, 2));
+    return;
+  }
 
   if (cmd === "timeline" && positionals[1] === "append") {
     const stage = mutateTaskTimeline(projectRoot, flags.task, {
@@ -520,6 +549,9 @@ async function main() {
         id: typeof flags.id === "string" ? flags.id : undefined,
         title: String(flags.title || positionals[2] || "New Task"),
         description: String(flags.description || ""),
+        taskKind: flags["task-kind"] || "code",
+        artifactDir: flags["artifact-dir"],
+        deliveryHook: flags["delivery-hook"],
         priority: String(flags.priority || "medium"),
         repos: asArray(flags.repos),
         qaLevel: String(flags["qa-level"] || "L1"),

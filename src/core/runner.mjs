@@ -24,14 +24,16 @@ import { nowIso, readJsonIfExists } from "./config.mjs";
 
 export const TERMINAL_JOB_STATES = new Set(["completed", "failed", "canceled"]);
 
-export function listPersistedJobs(stateDir, { limit = 30, taskId } = {}) {
+export function listPersistedJobs(stateDir, { limit = 30, taskId, projectRoot, includeLegacyJobs = true } = {}) {
   if (!stateDir || !fs.existsSync(stateDir)) return [];
+  const root = projectRoot && fs.realpathSync(projectRoot);
   const items = [];
   for (const file of fs.readdirSync(stateDir)) {
     if (!file.endsWith(".json")) continue;
     try {
       const data = readJsonIfExists(path.join(stateDir, file), null);
-      if (data?.jobId && (!taskId || data.taskId === taskId)) items.push(data);
+      if (data?.jobId && (!taskId || data.taskId === taskId) &&
+          (!root || (data.projectRoot ? data.projectRoot === root : includeLegacyJobs))) items.push(data);
     } catch {
       // 旧版执行器可能还在直接写入快照，其余作业仍应可见。
     }
@@ -44,6 +46,7 @@ export function listPersistedJobs(stateDir, { limit = 30, taskId } = {}) {
 export function createJobRunner({
   stateDir,
   workspaceRoot = "",
+  projectRoot = "",
   defaultAdapter = "codex",
   defaultModel = "",
   defaultReasoningEffort = "",
@@ -61,6 +64,7 @@ export function createJobRunner({
     return {
       jobId: job.jobId,
       taskId: job.taskId || "",
+      ...(projectRoot ? { projectRoot } : {}),
       adapter: job.adapter,
       status: job.status,
       cwd: job.cwd,

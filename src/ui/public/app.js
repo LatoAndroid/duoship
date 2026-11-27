@@ -1,10 +1,11 @@
-import { createDemoBundle } from "./demo-data.js";
+import { createDemoWorkspaces } from "./demo-data.js";
 import { DICT } from "./i18n.js";
 
 import { artifactUrl, setText } from "./dom.js";
 import { ACTIVE_STATUSES, createBoardView } from "./board-view.js";
 import { createLightbox } from "./lightbox.js";
 import { createWorkbenchControls } from "./workbench-controls.js";
+import { createProjectSwitcher } from "./project-switcher.js";
 import { createTaskSheet } from "./task-sheet.js";
 const state = {
   lang: localStorage.getItem("duoship_lang") || (navigator.language.startsWith("zh") ? "zh-CN" : "en-US"),
@@ -23,6 +24,9 @@ const state = {
   liveJobs: [],
   nodes: null,
   demoBundle: null,
+  demoWorkspaces: null,
+  projectId: "",
+  projectChangePending: false,
   search: "",
   dateFilter: "all",
   priorityFilter: "all",
@@ -151,6 +155,7 @@ function applyI18n() {
     setText($("live-sync-label"), t("status.demo"));
   }
   updateTopbarModelPill();
+  projectSwitcher.render();
 }
 
 function getUiToken() {
@@ -166,6 +171,9 @@ async function apiJson(url, opts = {}) {
   const token = getUiToken();
   const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (state.projectId && !url.startsWith("/api/state") && !url.startsWith("/api/projects")) {
+    headers["X-DuoShip-Project"] = state.projectId;
+  }
   const resp = await fetch(url, { ...opts, headers });
   const data = await resp.json();
   if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -175,7 +183,22 @@ async function apiJson(url, opts = {}) {
 let boardRequest = 0;
 let jobsRequest = 0;
 
-async function loadState(initial = false) {
+function resetProjectView() {
+  closeDrawer();
+  if (sheet) finishDrawerClose();
+  if ($("new-task-modal").open) closeNewTaskModal();
+  if ($("models-modal").open) closeModelsModal();
+  state.modelsModalOpen = false;
+  clearTimeout(state.modelsSaveTimer);
+  state.activity.clear();
+  state.showArchive = false;
+  state.nodes = null;
+  timelineRequests.clear();
+  ++jobsRequest;
+  $("feedback-banner").classList.add("hidden");
+}
+
+async function loadState(initial = false, requestedProject = null) {
   const forceDemo = location.protocol === "file:" || new URLSearchParams(location.search).get("demo") === "1";
   if (!forceDemo) {
     const request = ++boardRequest;
@@ -183,6 +206,10 @@ async function loadState(initial = false) {
       const data = await apiJson("/api/state?summary=1");
       if (request !== boardRequest) return;
       if (data.demo) return enableDemoMode();
+      const switched = state.projectId && state.projectId !== data.projectId;
+      if (switched) resetProjectView();
+      state.projectId = data.projectId;
+      projectSwitcher.render(data.projects || requestedProject);
       state.demoMode = false;
       if (!state.modelsModalOpen) state.project = data.project;
       else if (state.project) state.project.repos = data.project?.repos || state.project.repos;
@@ -191,14 +218,14 @@ async function loadState(initial = false) {
       state.availableAdapters = data.availableAdapters || state.availableAdapters;
       state.tasks = data.tasks || [];
       state.archivedTasks = data.archivedTasks || [];
-      if (initial) state.liveJobs = data.liveJobs || [];
+      if (initial || switched) state.liveJobs = data.liveJobs || [];
       $("demo-banner").classList.add("hidden");
       $("mode-badge").textContent = data.project?.mode || "single";
-      $("project-subtitle").textContent = data.project?.name || "DuoShip";
       renderAll();
-      if (initial) void refreshTimelines(null, false);
+      if (initial || switched) void refreshTimelines(null, false);
       return;
     } catch (error) {
+      if (requestedProject) throw error;
       if (!initial) {
         showToast(error.message);
         return;
@@ -208,8 +235,16 @@ async function loadState(initial = false) {
   enableDemoMode();
 }
 
-function enableDemoMode() {
-  if (!state.demoBundle) state.demoBundle = createDemoBundle();
+function enableDemoMode(id) {
+  if (!state.demoWorkspaces) state.demoWorkspaces = createDemoWorkspaces();
+  const workspaces = state.demoWorkspaces;
+  if (id && workspaces.bundles.has(id) && id !== workspaces.activeId) {
+    state.demoBundle.tasks = state.tasks;
+    state.demoBundle.archivedTasks = state.archivedTasks;
+    resetProjectView();
+    workspaces.activeId = id;
+  }
+  state.demoBundle = workspaces.bundles.get(workspaces.activeId);
   state.demoMode = true;
   state.project = state.demoBundle.project;
   state.qaMatrixCfg = state.demoBundle.qaMatrix;
@@ -221,7 +256,8 @@ function enableDemoMode() {
   state.nodes = state.demoBundle.nodes;
   for (const task of state.tasks) state.activity.set(task.id, demoTimeline(task.id));
   $("demo-banner").classList.remove("hidden");
-  $("project-subtitle").textContent = state.project.name;
+  $("mode-badge").textContent = state.project.mode;
+  projectSwitcher.render(workspaces);
   renderAll();
 }
 
@@ -246,15 +282,21 @@ function connectSse() {
   };
   source.addEventListener("job_delta", (event) => {
     void refreshJobs();
-    const { taskIds } = JSON.parse(event.data);
+    const { taskIds, projectId } = JSON.parse(event.data);
+    if (projectId && projectId !== state.projectId) return;
     if (sheet && (!taskIds || taskIds.includes(sheet.id))) void refreshTimeline(sheet.id);
   });
   source.addEventListener("timeline_delta", (event) => {
-    void refreshTimelines(JSON.parse(event.data).taskIds);
+    const { taskIds, projectId } = JSON.parse(event.data);
+    if (projectId && projectId !== state.projectId) return;
+    void refreshTimelines(taskIds);
+    if (sheet && (!taskIds || taskIds.includes(sheet.id))) void refreshDeliverables(sheet);
   });
   source.addEventListener("board_changed", async () => {
+    if (state.projectChangePending) return;
     await loadState();
     void refreshTimelines(null);
+    if (sheet) void refreshDeliverables(sheet);
   });
 }
 
@@ -308,6 +350,11 @@ let sheet;
 const timelineRequests = new Map();
 
 function launchPrompt(task, resume = false) {
+  if (task.taskKind === "artifact") {
+    return isZh()
+      ? `请用 duoship-orchestrator ${resume ? "继续" : "启动"}内容产物任务「${task.id}」（${task.title}）。请用中文汇报，按任务要求制作、登记和盲审产物。`
+      : `${resume ? "Resume" : "Run"} the artifact task "${task.id}" (${task.title}) with duoship-orchestrator. Create, register, and review the deliverables using the task brief.`;
+  }
   if (isZh()) {
     return `请用 duoship-orchestrator ${resume ? "继续" : "启动"}工作台任务「${task.id}」（${task.title}），全程用中文汇报。涉及仓库：${task.repos?.join("、") || "自动确定"}。验收设备：${task.qaTargets?.join("、") || "自动确定"}。`;
   }
@@ -347,7 +394,16 @@ function openDrawer(id) {
   sheet = { id, opener: document.activeElement };
   sheet.view = createTaskSheet($("drawer-body"), {
     t, lang: () => state.lang, isDev: isDevMode, lightbox, taskTitle, formatStep: formatStepText, formatDate: formatShortDate,
-    resolveUrl: (raw) => artifactUrl(raw, { demo: state.demoMode, token: getUiToken() }),
+    resolveUrl: (raw) => artifactUrl(raw, { demo: state.demoMode, token: getUiToken(), projectId: state.projectId }),
+    artifactMediaUrl: (task, item) => {
+      if (state.demoMode) return artifactUrl(item.url, { demo: true });
+      if (!item.path) return "";
+      const name = item.path.split("/").map(encodeURIComponent).join("/");
+      return artifactUrl(`/api/tasks/${encodeURIComponent(task.id)}/deliverables/file/${name}`, {
+        token: getUiToken(), projectId: state.projectId,
+      });
+    },
+    hooks: () => state.project?.deliveryHooks || {},
     onAction: sheetAction, onTargets: (qaTargets) => patchTask(id, { qaTargets }),
     onMove: (status) => patchTask(id, { status }),
     title: $("drawer-title"), meta: $("drawer-task-id"), stepper: $("pipeline-progress"),
@@ -357,7 +413,8 @@ function openDrawer(id) {
   if (!$("task-drawer").open) $("task-drawer").showModal();
   $("btn-close-drawer").focus();
   void refreshTimeline(id);
-  void refreshDiff(sheet);
+  if (findSheetTask(sheet)?.taskKind === "artifact") void refreshDeliverables(sheet);
+  else void refreshDiff(sheet);
 }
 
 function closeDrawer() {
@@ -387,7 +444,7 @@ async function refreshTimeline(id) {
     current.revision = data.diffRevision;
     current.timeline = data;
     current.view.patchTimeline(data);
-    if (changed) void refreshDiff(current);
+    if (changed && findSheetTask(current)?.taskKind !== "artifact") void refreshDiff(current);
   } catch (error) {
     if (current && sheet === current && timelineRequests.get(id) === ticket) current.view.setFeedback(error.message, true);
   } finally {
@@ -410,6 +467,25 @@ async function refreshDiff(current) {
   }
 }
 
+function findSheetTask(current) {
+  return [...state.tasks, ...state.archivedTasks].find(({ id }) => id === current?.id);
+}
+
+async function refreshDeliverables(current) {
+  if (findSheetTask(current)?.taskKind !== "artifact") return;
+  const ticket = Symbol();
+  current.deliverablesTicket = ticket;
+  try {
+    const data = state.demoMode ? state.demoBundle.deliverables?.[current.id] || { manifest: null }
+      : await apiJson(`/api/tasks/${encodeURIComponent(current.id)}/deliverables?verify=${isDevMode() ? "1" : "0"}`);
+    if (sheet === current && current.deliverablesTicket === ticket) current.view.patchDeliverables(data);
+  } catch (error) {
+    if (sheet === current && current.deliverablesTicket === ticket) {
+      current.view.patchDeliverables({ error: `${t("artifact.loadError")} ${error.message}` });
+    }
+  }
+}
+
 async function sheetAction(action, task, value) {
   if (action === "launch" || action === "resume") return copyText(launchPrompt(task, action === "resume"));
   if (action === "copy") return copyText(value);
@@ -422,16 +498,22 @@ async function sheetAction(action, task, value) {
       to.unshift({ ...task, archived: action === "archive" });
       closeDrawer();
     }
-    if (action === "land" || action === "revision") {
+    if (["land", "deliver", "revision"].includes(action)) {
+      const note = typeof value === "string" ? value : [value?.timecode && `[${value.timecode}]`, value?.note].filter(Boolean).join(" ");
+      const shipping = action !== "revision";
+      const content = action === "deliver";
       const stages = state.demoBundle.timelines[task.id] ||= [];
-      stages.push(action === "land"
-        ? { id: "land-demo", phase: "land", status: "passed", summaryZh: "已合入通过验收的改动。", summary: "Merged the approved changes." }
+      stages.push(shipping
+        ? { id: "land-demo", phase: "land", status: "passed",
+          summaryZh: content ? "交付完成。" : "已合入通过验收的改动。", summary: content ? "Delivery complete." : "Merged the approved changes." }
         : { id: `revision-${stages.length}`, phase: "review", status: "info", titleZh: "已提出修改意见",
-          title: "Revision requested", summary: value, events: [{ seq: 1, text: value }] });
-      await patchTask(task.id, action === "land" ? { status: "shipped" }
+          title: "Revision requested", summary: note, events: [{ seq: 1, text: note }] });
+      if (!shipping && state.demoBundle.deliverables?.[task.id]) state.demoBundle.deliverables[task.id].reviewPassed = false;
+      await patchTask(task.id, shipping ? { status: "shipped" }
         : { status: "coding", challengeActive: false, reviewRound: (task.reviewRound || 0) + 1 });
       await refreshTimeline(task.id);
-      return { reworkPrompt: action === "revision" ? `${launchPrompt(task, true)}\n${value}` : "" };
+      if (sheet) await refreshDeliverables(sheet);
+      return { reworkPrompt: action === "revision" ? `${launchPrompt(task, true)}\n${note}` : "" };
     }
     if (action === "export") return downloadDemo(task);
     renderAll();
@@ -439,7 +521,7 @@ async function sheetAction(action, task, value) {
   }
   const result = await apiJson(`${base}/${action === "revision" ? "rework" : action}`, {
     method: "POST",
-    body: JSON.stringify({ note: value, lang: state.lang, requireReady: action === "land" }),
+    body: JSON.stringify({ ...(typeof value === "object" ? value : { note: value }), lang: state.lang, requireReady: ["land", "deliver"].includes(action) }),
   });
   if (action === "export") {
     const url = artifactUrl(result.downloadUrl, { token: getUiToken() });
@@ -449,7 +531,10 @@ async function sheetAction(action, task, value) {
   }
   if (action === "archive" || action === "restore") closeDrawer();
   await loadState();
-  if (sheet?.id === task.id) await refreshTimeline(task.id);
+  if (sheet?.id === task.id) {
+    await refreshTimeline(task.id);
+    await refreshDeliverables(sheet);
+  }
   return result;
 }
 
@@ -495,6 +580,7 @@ function bindEvents() {
       state.viewMode = btn.dataset.viewMode;
       localStorage.setItem("duoship_view_mode", state.viewMode);
       renderAll();
+      if (sheet) void refreshDeliverables(sheet);
     });
   });
 
@@ -555,7 +641,13 @@ function bindEvents() {
     const data = new FormData(form);
     const payload = Object.fromEntries(["title", "description", "priority", "qaLevel", "executorAdapter",
       "executorModel", "reviewerAdapter", "reviewerModel"].map((key) => [key, String(data.get(key) || "").trim()]));
-    Object.assign(payload, { repos: data.getAll("repos"), qaTargets: data.getAll("qaTargets"), lang: state.lang });
+    payload.taskKind = data.get("taskKind") || "code";
+    Object.assign(payload, { repos: payload.taskKind === "code" ? data.getAll("repos") : [],
+      qaTargets: data.getAll("qaTargets"), lang: state.lang });
+    if (payload.taskKind === "artifact") {
+      payload.artifactDir = String(data.get("artifactDir") || "").trim();
+      payload.deliveryHook = String(data.get("deliveryHook") || "");
+    }
     const submit = form.querySelector('button[type="submit"]');
     submit.disabled = true;
     try {
@@ -588,6 +680,35 @@ const { renderBoard, renderLiveActivityBanner } = createBoardView({
 });
 const { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, openNewTaskModal, closeNewTaskModal } =
   createWorkbenchControls({ state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast });
+
+async function switchLiveProject(url, method, body) {
+  state.projectChangePending = true;
+  try {
+    const registry = await apiJson(url, { method, body: JSON.stringify(body) });
+    await loadState(false, registry);
+  } finally {
+    state.projectChangePending = false;
+  }
+}
+
+const projectSwitcher = createProjectSwitcher({
+  $, t,
+  read: () => state.demoMode ? state.demoWorkspaces : apiJson("/api/projects"),
+  select: (id) => state.demoMode ? enableDemoMode(id) : switchLiveProject("/api/projects/active", "PUT", { id }),
+  add: (input) => {
+    if (!state.demoMode) return switchLiveProject("/api/projects", "POST", input);
+    if (!input.path) throw new Error(t("projects.folderRequired"));
+    const workspaces = state.demoWorkspaces;
+    const registered = workspaces.projects.find(({ path }) => path === input.path);
+    if (registered) return enableDemoMode(registered.id);
+    const id = `demo-${Date.now().toString(36)}`;
+    const name = input.name || input.path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || t("projects.defaultName");
+    workspaces.projects.push({ id, name, path: input.path });
+    workspaces.bundles.set(id, { ...workspaces.bundles.get("demo-content"), project: { name, mode: "polyrepo" },
+      tasks: [], archivedTasks: [], timelines: {}, deliverables: {} });
+    enableDemoMode(id);
+  },
+});
 
 bindEvents();
 switchTab(state.tab);

@@ -196,6 +196,7 @@ export function createBoardView(options) {
   function renderCardHtml(task) {
     const active = ACTIVE_STATUSES.indexOf(task.status);
     const challenge = task.challengeActive ? `<span class="tag challenge">${escapeHtml(t("card.challengeSimple"))}</span>` : "";
+    const artifact = task.taskKind === "artifact" ? `<span class="tag artifact-tag">${escapeHtml(t("artifact.badge"))}</span>` : "";
     const summary = taskPlainSummary(task);
     const date = formatShortDate(task.updatedAt || task.createdAt);
     const stage = active < 0 ? "" : `<span class="card-phase">
@@ -207,7 +208,7 @@ export function createBoardView(options) {
     return `
       <button type="button" class="task-card${task.challengeActive ? " has-challenge" : ""}"
           draggable="${isDevMode()}" data-id="${escapeHtml(task.id)}">
-        <span class="card-top"><span class="tag">${escapeHtml(t(`priority.${task.priority}`))}</span>${stage}${challenge}</span>
+        <span class="card-top"><span class="tag">${escapeHtml(t(`priority.${task.priority}`))}</span>${artifact}${stage}${challenge}</span>
         <strong class="card-title">${escapeHtml(taskTitle(task))}</strong>
         ${summary ? `<span class="card-plain-desc">${escapeHtml(summary)}</span>` : ""}
         <span class="card-live-step" data-live-task="${escapeHtml(task.id)}" hidden>

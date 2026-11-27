@@ -3,7 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   assertSafeBasename, getDefaultArtifactsRoot, getHomeStateDir, isPathInside, nowIso, readJsonIfExists,
+  withDirectoryLock, writeJsonAtomic,
 } from "./config.mjs";
+import { getBoardTask, listArchivedTasks } from "./board.mjs";
 import { getTaskQaMatrix, listHistoricalQaRuns } from "./qa.mjs";
 import { listPersistedJobs } from "./runner.mjs";
 import { loadTaskWorkspaceManifest, validateTaskId } from "./worktree.mjs";
@@ -37,67 +39,14 @@ export function hasBoardPlan(projectRoot, taskId) {
   return readStages(taskDirectory(projectRoot, taskId)).some((stage) => stage.id === "plan");
 }
 
-function reclaimStaleTimelineLock(lock) {
-  const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
-  if (!stat?.isDirectory() || Date.now() - stat.mtimeMs < 30000) return;
-  try {
-    const entries = fs.readdirSync(lock);
-    if (entries.length) {
-      const owner = entries.length === 1 && /^owner-(\d+)-[a-f0-9-]+$/.exec(entries[0]);
-      if (!owner) return;
-      try {
-        process.kill(Number(owner[1]), 0);
-        return;
-      } catch (error) {
-        if (error.code !== "ESRCH") return;
-      }
-      fs.unlinkSync(path.join(lock, entries[0]));
-    }
-    // 新锁始终带独有的标记，另一进程抢到新锁时无法被这次 rmdir 删除。
-    fs.rmdirSync(lock);
-  } catch (error) {
-    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
-  }
-}
-
-// 多个 CLI、MCP 与工作台进程共享此文件。锁覆盖完整的读取、修改和重命名。
 function editStages(projectRoot, taskId, update) {
   const dir = taskDirectory(projectRoot, taskId);
-  fs.mkdirSync(dir, { recursive: true });
-  const lock = path.join(dir, ".timeline.lock");
-  const nonce = randomUUID();
-  const candidate = path.join(dir, `.timeline-${nonce}.lock`);
-  const temporary = path.join(dir, `.timeline-${nonce}.tmp`);
-  fs.mkdirSync(candidate);
-  let acquired = false;
-  try {
-    fs.writeFileSync(path.join(candidate, `owner-${process.pid}-${nonce}`), "");
-    const deadline = Date.now() + 2000;
-    const wait = new Int32Array(new SharedArrayBuffer(4));
-    for (;;) {
-      reclaimStaleTimelineLock(lock);
-      if (!fs.existsSync(lock)) {
-        try {
-          fs.renameSync(candidate, lock);
-          acquired = true;
-          break;
-        } catch (error) {
-          if (!["EEXIST", "ENOTEMPTY"].includes(error.code) && !fs.existsSync(lock)) throw error;
-        }
-      }
-      if (Date.now() >= deadline) throw new Error("Timed out waiting for the timeline lock.");
-      Atomics.wait(wait, 0, 0, 20);
-    }
+  return withDirectoryLock(dir, "timeline", () => {
     const stages = readStages(dir);
     const stage = update(stages);
-    fs.writeFileSync(temporary, JSON.stringify({ version: 1, taskId: validateTaskId(taskId), stages }, null, 2) + "\n", { flag: "wx" });
-    fs.renameSync(temporary, path.join(dir, "timeline.json"));
+    writeJsonAtomic(path.join(dir, "timeline.json"), { version: 1, taskId: validateTaskId(taskId), stages });
     return stage;
-  } finally {
-    if (acquired) fs.renameSync(lock, candidate);
-    fs.rmSync(candidate, { recursive: true, force: true });
-    fs.rmSync(temporary, { force: true });
-  }
+  });
 }
 
 function validateStage(input) {
@@ -150,6 +99,7 @@ export function mutateTaskTimeline(projectRoot, taskId, input) {
     }
     if (Number.isInteger(fields.round) && fields.round > 0) record.round = fields.round;
     if (fields.commits) record.commits = fields.commits;
+    if (fields.manifestSha256) record.manifestSha256 = fields.manifestSha256;
     if (fields.status && fields.finishedAt === undefined) {
       record.finishedAt = fields.status === "running" ? "" : record.finishedAt || now;
     }
@@ -157,6 +107,8 @@ export function mutateTaskTimeline(projectRoot, taskId, input) {
       id: event?.id,
       seq: (record.events.at(-1)?.seq || 0) + 1,
       text: eventText, textZh: typeof event === "object" ? String(event.textZh || "") : "",
+      ...(event?.timecode ? { timecode: event.timecode } : {}),
+      ...(event?.itemId ? { itemId: event.itemId } : {}),
       at: typeof event === "object" && event.at ? String(event.at) : now,
     });
     if (attachment && !record.media.some((entry) => entry.url === attachment.url)) record.media.push(attachment);
@@ -182,6 +134,7 @@ export function reviewTimelineStage(record) {
     id: `review:${record.recordedAt}`.replaceAll(":", "_"),
     phase: "review", status: record.verdict === "PASS" ? "passed" : "failed",
     actor: record.reviewer, summary: record.summary, verdict: record.verdict, commits: record.commits,
+    ...(record.manifestSha256 ? { manifestSha256: record.manifestSha256, round: record.reviewRound + 1 } : {}),
     startedAt: record.recordedAt, finishedAt: record.recordedAt,
   };
 }
@@ -268,7 +221,9 @@ function qaEvidenceStage(target, cases) {
   };
 }
 
-export function buildTaskTimeline(projectRoot, taskId, { jobsDir = path.join(getHomeStateDir(), "controller-jobs") } = {}) {
+export function buildTaskTimeline(projectRoot, taskId, {
+  jobsDir = path.join(getHomeStateDir(), "controller-jobs"), includeLegacyJobs = true,
+} = {}) {
   const id = validateTaskId(taskId);
   const persisted = readStages(taskDirectory(projectRoot, id));
   const byJob = new Map();
@@ -278,7 +233,7 @@ export function buildTaskTimeline(projectRoot, taskId, { jobsDir = path.join(get
     else stages.set(stage.id, stage);
   }
   const seenJobs = new Set();
-  for (const job of listPersistedJobs(jobsDir, { limit: Infinity, taskId: id })) {
+  for (const job of listPersistedJobs(jobsDir, { limit: Infinity, taskId: id, projectRoot, includeLegacyJobs })) {
     if (job.taskId !== id || seenJobs.has(job.jobId)) continue;
     seenJobs.add(job.jobId);
     const live = jobStage(job);
@@ -297,7 +252,8 @@ export function buildTaskTimeline(projectRoot, taskId, { jobsDir = path.join(get
       ...stage, id: `job:${jobId}`, events: (stage.events || []).map((event) => ({ ...event, source: "notes" })),
     });
   }
-  const workspace = taskWorkspace(projectRoot, id);
+  const task = getBoardTask(projectRoot, id) || listArchivedTasks(projectRoot).find((entry) => entry.id === id);
+  const workspace = task?.taskKind === "artifact" ? null : taskWorkspace(projectRoot, id);
   const verdict = workspace?.taskDir
     ? readJsonIfExists(path.join(workspace.taskDir, ".task-meta", "review-verdict.json"), null) : null;
   if (verdict?.recordedAt) {

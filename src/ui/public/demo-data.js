@@ -534,3 +534,194 @@ export function createDemoBundle() {
     availableAdapters: ["codex", "custom"],
   };
 }
+
+// 八秒自制演示短片，内嵌数据避免在线依赖。
+const DESK_LAMP_VIDEO = "data:video/mp4;base64," +
+  "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAVrbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAH0AAAQAAAQAAAAAAAAAAAAAAAAEAAAAA" +
+  "AAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAABJV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAAB" +
+  "AAAAAAAAH0AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAUAAAAC0AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAA" +
+  "AAEAAB9AAAAQAAABAAAAAAQNbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAwAAABgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRl" +
+  "b0hhbmRsZXIAAAADuG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAA3hzdGJsAAAAsHN0c2QA" +
+  "AAAAAAAAAQAAAKBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAUAAtABIAAAASAAAAAAAAAABFUxhdmM2Mi4yOC4xMDAgbGlieDI2NAAAAAAAAAAAAAAA" +
+  "GP//AAAANmF2Y0MBZAAM/+EAGWdkAAys2UFBn54QAAADABAAAAMAwPFCmWABAAZo6+HSyLD9+PgAAAAAFGJ0cnQAAAAAAAAYNgAAAAAAAAAYc3R0cwAAAAAA" +
+  "AAABAAAAMAAACAAAAAAUc3RzcwAAAAAAAAABAAAAAQAAAZBjdHRzAAAAAAAAADAAAAABAAAQAAAAAAEAACgAAAAAAQAAEAAAAAABAAAAAAAAAAEAAAgAAAAA" +
+  "AQAAKAAAAAABAAAQAAAAAAEAAAAAAAAAAQAACAAAAAABAAAoAAAAAAEAABAAAAAAAQAAAAAAAAABAAAIAAAAAAEAACgAAAAAAQAAEAAAAAABAAAAAAAAAAEA" +
+  "AAgAAAAAAQAAKAAAAAABAAAQAAAAAAEAAAAAAAAAAQAACAAAAAABAAAQAAAAAAEAABgAAAAAAQAACAAAAAABAAAoAAAAAAEAABAAAAAAAQAAAAAAAAABAAAI" +
+  "AAAAAAEAACgAAAAAAQAAEAAAAAABAAAAAAAAAAEAAAgAAAAAAQAAKAAAAAABAAAQAAAAAAEAAAAAAAAAAQAACAAAAAABAAAoAAAAAAEAABAAAAAAAQAAAAAA" +
+  "AAABAAAIAAAAAAEAACgAAAAAAQAAEAAAAAABAAAAAAAAAAEAAAgAAAAAAQAAKAAAAAABAAAQAAAAAAEAAAAAAAAAAQAACAAAAAAcc3RzYwAAAAAAAAABAAAA" +
+  "AQAAADAAAAABAAAA1HN0c3oAAAAAAAAAAAAAADAAAAyHAAAAUQAAABcAAAAUAAAAEQAAABkAAAAWAAAAEQAAABEAAAEsAAAAJwAAABQAAAAbAAAB+AAAABoA" +
+  "AAAYAAAAGQAAAmUAAAAcAAAAHAAAABAAAADkAAABxQAAABgAAAA0AAAAEwAAABEAAAANAAAAFgAAAA8AAAANAAAADQAAABYAAAAPAAAADQAAAA0AAAAWAAAA" +
+  "DwAAAA0AAAANAAAAFQAAAA8AAAANAAAADQAAABUAAAAPAAAADQAAAA0AAAAUc3RjbwAAAAAAAAABAAAFmwAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIA" +
+  "AAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNjIuMTIuMTAwAAAACGZyZWUAABg+bWRhdAAAAq0G" +
+  "Bf//qdxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgcjMyMjIgYjM1NjA1YSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAz" +
+  "LTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0w" +
+  "eDM6MHgxMTMgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlz" +
+  "PTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz02IGxvb2thaGVhZF90aHJl" +
+  "YWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJm" +
+  "cmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAg" +
+  "a2V5aW50X21pbj02IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0zMy4wIHFjb21wPTAu" +
+  "NjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAJ0mWIhAAT//7UafMsoLO7WzoCUGf7u3t1RgUL4NxlmVrU" +
+  "gAEjx+BljeYD3bqVeHi+6IY4IqFHPx3DPemWTsswAlwqtQkCvEcoNOcE9zftV0PMY8DhmOVqlZYaldPgLtHUax3TMZgtPEEgqsqQATBCWcrHSyD/bfnKl4Kn" +
+  "W1B439VRAT/O0uTTteq2ZXDgrEi3LleuFFP2M/UtUhBoFbZnjhvYlg1e5NRBCXqRUAAIJztAZMwTcrB3/+BzvPZoVhzqhHsXLdm7cTWAMn0c7JTykKaTMakS" +
+  "qhe6kHlK6UO2m/wn/IIs+RfvGbgF9QenHScRfJATRsEyRn/726wehwidvcNtXOHTREbgmlfVm6KxWVjon1qFPIlKb/AkyH5yYWEOJRRXG5EdykQcId2//IfS" +
+  "H2OgyW0GMBEjEaeYpMqzqOSIv3Mgu/rb2jMuQwKKQS7NtjX0TS+vt0PHGn4KNxVp+bFobvImqjNKQ6eU8mFzJCrV0Zt4k8t/7O8xnbrjev5lviAZlu5IjHQw" +
+  "5HqkX5gDMiGETfD7hYuyQn5omVZFeK3hJ7GfCCwRVDtOAMIct80EA+7Ortv/4NLn/J9En3HdqsY26ARlh7f5nbipqc4B999OH/2Cr4LJBatAjkqpbV4b705H" +
+  "7HZ62OWNcrvucHbRxyQ7Hv2qvuof6P6xdA1nf5dTMHzNvfZOn/M8HAyucJzV7KFQuatZfcw5GvdqT64NMKyc98jPU7/h0ip9hzkG9Zkm51Su1YsrKPg4DZ+F" +
+  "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";
+
+function demoAudio(mixed) {
+  const rate = 8000;
+  const duration = 2;
+  const audio = new Uint8Array(44 + rate * duration);
+  const view = new DataView(audio.buffer);
+  const phrase = (offset, value) => {
+    for (const [index, char] of [...value].entries()) audio[offset + index] = char.charCodeAt(0);
+  };
+  phrase(0, "RIFF");
+  view.setUint32(4, audio.length - 8, true);
+  phrase(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  phrase(36, "data");
+  view.setUint32(40, audio.length - 44, true);
+  for (let i = 44; i < audio.length; i++) {
+    const t = (i - 44) / rate;
+    const index = Math.floor(t / 0.5);
+    const position = t % 0.5;
+    const envelope = 4 * position * Math.max(0, 1 - 2 * position);
+    const tone = Math.sin(2 * Math.PI * t * [262, 330, 392, 523][index]);
+    const backing = mixed ? 18 * Math.sin(2 * Math.PI * 131 * t) * Math.sin(Math.PI * t / duration) : 0;
+    audio[i] = 128 + Math.round(54 * envelope * tone + backing);
+  }
+  return `data:audio/wav;base64,${btoa(String.fromCharCode(...audio))}`;
+}
+
+function demoCards() {
+  const specs = [
+    ["一束暖光", "Warm Light", "#1c3731", "#e8bd72", "M191 85L250 103L288 143H142Z"],
+    ["调整角度", "Set the Angle", "#375352", "#d5dec0", "M173 217L239 126L289 109M161 221H256"],
+    ["给桌面留白", "Clear the Desk", "#e1cba5", "#375352", "M82 235H358M245 229H317M272 225V135L244 118"],
+    ["从这里开始", "Take a Seat", "#263b31", "#f3d48b", "M128 226H318M204 205H277M243 199V116L213 104"],
+  ];
+  return specs.map(([zh, en, background, ink, graphic], index) => ({
+    id: `card-${index + 1}`, kind: "image", title: zh, titleEn: en, width: 440, height: 330,
+    url: svgDataUri(`<svg xmlns="http://www.w3.org/2000/svg" width="440" height="330" viewBox="0 0 440 330">
+      <rect width="440" height="330" fill="${background}"/>
+      <circle cx="220" cy="158" r="111" fill="none" stroke="${ink}" opacity=".34"/>
+      <path d="${graphic}" fill="none" stroke="${ink}" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="26" y="36" fill="${ink}" font-family="sans-serif" font-size="13">DESK NOTES / 0${index + 1}</text>
+      <text x="26" y="301" fill="${ink}" font-family="sans-serif" font-size="27" font-weight="bold">${en}</text>
+    </svg>`),
+  }));
+}
+
+export function createDemoWorkspaces() {
+  const code = createDemoBundle();
+  const project = {
+    name: "Content Studio", mode: "polyrepo", repos: [],
+    deliveryHooks: { "local-package": { label: "Package & Ship", labelZh: "打包并交付" } },
+  };
+  const tasks = [
+    {
+      id: "demo-desk-light", taskKind: "artifact", title: "桌面照明演示短片", titleEn: "Desk Lamp Demo",
+      plainSummary: "检查短片节奏，并试听干轨和配乐混音。", plainSummaryEn: "Check the pacing and compare the dry track with the mix.",
+      status: "needs_human", priority: "medium", deliveryHook: "local-package",
+    },
+    {
+      id: "demo-desk-cards", taskKind: "artifact", title: "桌面布置四张图卡", titleEn: "Desk Setup in Four Cards",
+      plainSummary: "核对四张图卡的顺序，再复制配套文案。", plainSummaryEn: "Review the four cards in order and copy the accompanying text.",
+      status: "needs_human", priority: "medium",
+    },
+  ].map((task) => ({ ...task, reviewRound: 0, maxReviewRounds: 2, updatedAt: new Date().toISOString() }));
+  const manifest = (task, items) => ({ manifest: { taskId: task.id, manifestSha256: task.id, items }, reviewPassed: true });
+  const deliverables = {
+    [tasks[0].id]: manifest(tasks[0], [
+      { id: "desk-lamp-demo", kind: "video", title: "灯光从暗到亮", titleEn: "From Dim to Lit", durationSec: 8,
+        url: DESK_LAMP_VIDEO },
+      { id: "dry-track", kind: "audio", role: "dry-track", title: "提示音", titleEn: "Cue", durationSec: 2, url: demoAudio(false) },
+      { id: "final-mix", kind: "audio", role: "final-mix", title: "提示音与低音衬底", titleEn: "Cue with Bass", durationSec: 2, url: demoAudio(true) },
+    ]),
+    [tasks[1].id]: manifest(tasks[1], [
+      ...demoCards(),
+      { id: "post-copy", kind: "copy", title: "把桌面留给手头的事", titleEn: "Make Room for the Work at Hand",
+        text: "把灯移到手边，调好角度，留出一块干净的桌面。\nMove the lamp closer, set the angle, and leave a clear patch of desk.",
+        tags: ["#桌面布置", "#DeskSetup"] },
+    ]),
+  };
+  const timelines = Object.fromEntries(tasks.map(({ id }) => [id, [
+    { id: "plan", phase: "plan", status: "passed", summaryZh: "已确认素材清单和验收要求。", summary: "Deliverables and review criteria confirmed." },
+    { id: "production", phase: "coding", status: "passed", titleZh: "制作", title: "Production",
+      summaryZh: "已登记全部素材。", summary: "All deliverables registered." },
+    { id: "review", phase: "review", status: "passed", verdict: "PASS", round: 1,
+      summaryZh: "已按清单逐项核对。", summary: "Checked each item in the manifest." },
+  ]]));
+  const content = { project, qaMatrix: { targets: [] }, tasks, archivedTasks: [], timelines, deliverables,
+    qaReports: {}, diffs: {}, liveJobs: [], nodes: code.nodes };
+  return {
+    activeId: "demo-code",
+    projects: [
+      { id: "demo-code", name: code.project.name, path: "samples/notebook" },
+      { id: "demo-content", name: project.name, path: "samples/content-studio" },
+    ],
+    bundles: new Map([["demo-content", content], ["demo-code", code]]),
+  };
+}

@@ -7,6 +7,7 @@
  * - Peer Mesh credentials (`~/.duoship/mesh.json`) & node tokens live strictly in user home (mode 0600).
  */
 
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -218,6 +219,168 @@ export function writeJson(filePath, data) {
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
 }
 
+export function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const temp = path.join(path.dirname(filePath), `.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temp, JSON.stringify(data, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, filePath);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function reclaimStaleDirectoryLock(lock) {
+  const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat?.isDirectory() || Date.now() - stat.mtimeMs < 30000) return;
+  try {
+    const entries = fs.readdirSync(lock);
+    if (entries.length) {
+      const owner = entries.length === 1 && /^owner-(\d+)-[a-f0-9-]+$/.exec(entries[0]);
+      if (!owner) return;
+      try {
+        process.kill(Number(owner[1]), 0);
+        return;
+      } catch (error) {
+        if (error.code !== "ESRCH") return;
+      }
+      fs.unlinkSync(path.join(lock, entries[0]));
+    }
+    // 新锁始终带独有的标记，另一进程抢到新锁时无法被这次 rmdir 删除。
+    fs.rmdirSync(lock);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
+// 多个进程共享文件时，锁覆盖完整的读取、修改和写入。
+export function withDirectoryLock(dir, name, operation) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lock = path.join(dir, `.${name}.lock`);
+  const nonce = randomUUID();
+  const candidate = path.join(dir, `.${name}-${nonce}.lock`);
+  fs.mkdirSync(candidate);
+  let acquired = false;
+  try {
+    fs.writeFileSync(path.join(candidate, `owner-${process.pid}-${nonce}`), "");
+    const deadline = Date.now() + 2000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      reclaimStaleDirectoryLock(lock);
+      if (!fs.existsSync(lock)) {
+        try {
+          fs.renameSync(candidate, lock);
+          acquired = true;
+          break;
+        } catch (error) {
+          if (!["EEXIST", "ENOTEMPTY"].includes(error.code) && !fs.existsSync(lock)) throw error;
+        }
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for the ${name} lock.`);
+      Atomics.wait(wait, 0, 0, 20);
+    }
+    return operation();
+  } finally {
+    if (acquired) fs.renameSync(lock, candidate);
+    fs.rmSync(candidate, { recursive: true, force: true });
+  }
+}
+
+function projectsFile() {
+  return path.join(getHomeStateDir(), "projects.json");
+}
+
+export function loadProjectRegistry() {
+  return readJsonIfExists(projectsFile(), { activeId: null, projects: [] });
+}
+
+function editRegistry(edit) {
+  return withDirectoryLock(getHomeStateDir(), "projects", () => {
+    const registry = loadProjectRegistry();
+    const result = edit(registry);
+    writeJsonAtomic(projectsFile(), registry);
+    return result;
+  });
+}
+
+function upsertProject(registry, dir, { name = "", autoInit = false, activate = false } = {}) {
+  if (typeof dir !== "string" || !dir.trim()) throw new Error("Enter an existing project folder.");
+  const root = fs.realpathSync(path.resolve(dir.trim().replace(/^~(?=$|[\\/])/, () => os.homedir())));
+  if (!fs.statSync(root).isDirectory()) throw new Error("Project path must be a directory.");
+  let config = loadProjectConfig(root);
+  if (!config._loadedFrom && autoInit) {
+    const { _loadedFrom, ...initial } = config;
+    const configDir = path.join(root, DUOSHIP_DIRNAME);
+    if (fs.lstatSync(configDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error("Project configuration directory cannot be a symbolic link.");
+    }
+    writeJsonAtomic(path.join(configDir, "project.json"), { ...initial, name: String(name).trim() || config.name });
+    config = loadProjectConfig(root);
+  }
+  const existing = registry.projects.find((project) => project.path === root);
+  const project = {
+    id: existing?.id || createHash("sha256").update(root).digest("hex").slice(0, 24),
+    name: String(name).trim() || existing?.name || config.name,
+    path: root,
+    mode: config.mode,
+    lastUsedAt: activate ? nowIso() : existing?.lastUsedAt || null,
+  };
+  if (existing) registry.projects[registry.projects.indexOf(existing)] = project;
+  else registry.projects.push(project);
+  if (activate) registry.activeId = project.id;
+  return project;
+}
+
+export function registerProject(dir, options) {
+  return editRegistry((registry) => upsertProject(registry, dir, options));
+}
+
+export function useProject(idOrPath) {
+  return editRegistry((registry) => {
+    const selector = String(idOrPath || "").trim();
+    let project = registry.projects.find(({ id }) => id === selector);
+    if (!project && selector) {
+      const absolute = fs.realpathSync(path.resolve(selector.replace(/^~(?=$|[\\/])/, () => os.homedir())));
+      project = registry.projects.find(({ path: root }) => root === absolute);
+    }
+    if (!project) throw new Error("Project is not registered.");
+    return upsertProject(registry, project.path, { activate: true });
+  });
+}
+
+export function removeProject(id, activeId) {
+  return editRegistry((registry) => {
+    if (!registry.projects.some((project) => project.id === id)) throw new Error("Project is not registered.");
+    const projects = registry.projects.filter((project) => project.id !== id);
+    if ((activeId || registry.activeId) === id) {
+      if (!projects.length) throw new Error("Keep at least one active project.");
+      const replacement = projects
+        .filter((project) => fs.statSync(project.path, { throwIfNoEntry: false })?.isDirectory())
+        .sort((a, b) => (b.lastUsedAt || "").localeCompare(a.lastUsedAt || ""))[0];
+      if (!replacement) throw new Error("No other project folder is available.");
+      registry.activeId = replacement.id;
+      replacement.lastUsedAt = nowIso();
+    } else if (registry.activeId === id) {
+      registry.activeId = activeId;
+    }
+    registry.projects = projects;
+    return registry;
+  });
+}
+
+function loadDeliveryHooks(value) {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid deliveryHooks.");
+  return Object.fromEntries(Object.entries(value).map(([id, hook]) => {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id) || typeof hook?.command !== "string" ||
+        !hook.command.trim() || hook.command.includes("\0") || !Array.isArray(hook.args) ||
+        !hook.args.every((arg) => typeof arg === "string" && !arg.includes("\0"))) {
+      throw new Error(`Invalid delivery hook "${id}". Declare an executable and an args array.`);
+    }
+    return [id, { label: String(hook.label || id), labelZh: String(hook.labelZh || ""), command: hook.command, args: hook.args }];
+  }));
+}
+
 export function loadProjectConfig(projectRoot) {
   const cfgPath = path.join(projectRoot, DUOSHIP_DIRNAME, "project.json");
   const raw = readJsonIfExists(cfgPath, null);
@@ -246,6 +409,7 @@ export function loadProjectConfig(projectRoot) {
       agentProfiles: defaultProfiles,
       modelCatalog: mergeModelCatalog(),
       adapters: {},
+      deliveryHooks: {},
       repos: fs.existsSync(path.join(projectRoot, ".git"))
         ? [{ id: fallbackName, path: ".", aliases: ["root", "app"] }]
         : [],
@@ -300,6 +464,7 @@ export function loadProjectConfig(projectRoot) {
     agentProfiles,
     modelCatalog: mergeModelCatalog(raw.modelCatalog),
     adapters: raw.adapters || {},
+    deliveryHooks: loadDeliveryHooks(raw.deliveryHooks),
     repos: Array.isArray(raw.repos) ? raw.repos : [],
     sharedLinks: Array.isArray(raw.sharedLinks) ? raw.sharedLinks : [],
     sensitivePatterns: Array.isArray(raw.sensitivePatterns)

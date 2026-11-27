@@ -276,6 +276,26 @@ export function createWorkbenchControls(options) {
     selectEl.onchange = fillList;
   }
 
+  function updateTaskKind() {
+    const artifact = $("new-task-form").elements.taskKind.value === "artifact";
+    $("modal-repos-field").hidden = artifact;
+    $("modal-artifact-options").hidden = !artifact;
+    const title = $("modal-task-title-label");
+    title.dataset.i18n = artifact ? "field.artifactTitle" : "field.title";
+    title.textContent = t(title.dataset.i18n);
+    const input = $("new-task-form").elements.title;
+    input.dataset.i18nPlaceholder = artifact ? "field.artifactTitlePlaceholder" : "field.titlePlaceholder";
+    input.placeholder = t(input.dataset.i18nPlaceholder);
+    const hook = $("modal-delivery-hook");
+    const previous = hook.value;
+    hook.replaceChildren(new Option(t("artifact.markShipped"), ""), ...Object.entries(state.project?.deliveryHooks || {})
+      .map(([id, action]) => new Option(isZh() ? action.labelZh || action.label : action.label, id)));
+    hook.value = [...hook.options].some((option) => option.value === previous) ? previous : "";
+  }
+  $("new-task-form").addEventListener("change", (event) => {
+    if (event.target.name === "taskKind") updateTaskKind();
+  });
+
   function openNewTaskModal() {
     const repos = state.project?.repos || [];
     $("modal-repos-checks").innerHTML = repos.length
@@ -308,6 +328,7 @@ export function createWorkbenchControls(options) {
     );
 
     $("modal-dev-options").open = isDevMode();
+    updateTaskKind();
     $("new-task-modal").showModal();
   }
 
@@ -315,5 +336,5 @@ export function createWorkbenchControls(options) {
     $("new-task-modal").close();
   }
 
-  return { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, openNewTaskModal, closeNewTaskModal };
+  return { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, openNewTaskModal, closeNewTaskModal, updateTaskKind };
 }

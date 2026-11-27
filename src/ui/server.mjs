@@ -30,6 +30,7 @@ import {
   loadProjectConfig,
   loadQaMatrixConfig,
   readJsonIfExists,
+  loadProjectRegistry, registerProject, removeProject, useProject,
   saveAgentSettings,
 } from "../core/config.mjs";
 import {
@@ -50,6 +51,10 @@ import {
   listTaskWorkspaces,
   validateTaskId,
 } from "../core/worktree.mjs";
+import {
+  deliverArtifact, findDeliverableFile, getArtifactReviewState, loadDeliverables,
+  registerTaskDeliverables, resolveArtifactDir, resolveContainedPath, verifyDeliverablesIntegrity,
+} from "../core/deliverables.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
 import { taskBlockers } from "./public/task-state.js";
 
@@ -69,6 +74,16 @@ const MIME_MAP = {
   ".webp": "image/webp",
   ".webm": "video/webm",
   ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".m4a": "audio/mp4",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".aac": "audio/aac",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".srt": "text/plain; charset=utf-8",
+  ".vtt": "text/vtt; charset=utf-8",
 };
 
 function sendJson(res, status, payload) {
@@ -165,6 +180,56 @@ function serveFile(res, filePath, extraHeaders = {}) {
   res.end(buf);
 }
 
+function parseRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header);
+  if (!match || !size || (!match[1] && !match[2])) return null;
+  const limit = BigInt(size - 1);
+  const start = match[1] ? BigInt(match[1]) : BigInt(size) - BigInt(match[2]);
+  const end = match[1] && match[2] ? BigInt(match[2]) : limit;
+  if (start > limit || start > end) return null;
+  return { start: Number(start < 0n ? 0n : start), end: Number(end > limit ? limit : end) };
+}
+
+function streamArtifact(req, res, file) {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile()) return sendJson(res, 404, { error: "Artifact not found" });
+  const size = stat.size;
+  const headers = {
+    "Content-Type": MIME_MAP[path.extname(file).toLowerCase()] || "application/octet-stream",
+    "Accept-Ranges": "bytes",
+    "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; img-src data:; media-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';",
+  };
+  // 未发布验证器，带 If-Range 的请求直接返回完整当前文件。
+  const wantsRange = req.headers.range !== undefined && req.headers["if-range"] === undefined;
+  const range = wantsRange ? parseRange(req.headers.range, size) : null;
+  if (wantsRange && !range) {
+    res.writeHead(416, { ...headers, "Content-Range": `bytes */${size}`, "Content-Length": 0 });
+    return res.end();
+  }
+  if (range) headers["Content-Range"] = `bytes ${range.start}-${range.end}/${size}`;
+  headers["Content-Length"] = range ? range.end - range.start + 1 : size;
+  if (req.method === "HEAD" || !size) {
+    res.writeHead(range ? 206 : 200, headers);
+    return res.end();
+  }
+  const stream = fs.createReadStream(file, {
+    start: range?.start ?? 0, end: range?.end ?? size - 1, flags: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0),
+  });
+  stream.once("open", () => {
+    if (res.destroyed) return stream.destroy();
+    res.writeHead(range ? 206 : 200, headers);
+    stream.pipe(res);
+  });
+  stream.once("error", () => {
+    if (res.headersSent) res.destroy();
+    else if (!res.destroyed) sendJson(res, 404, { error: "Artifact not found" });
+  });
+  res.once("close", () => stream.destroy());
+}
+
 export function createUiServer({
   projectRoot,
   host = "127.0.0.1",
@@ -186,9 +251,11 @@ export function createUiServer({
     );
   }
 
+  let activeProject = demo ? null : registerProject(projectRoot, { activate: true });
+  const legacyJobsRoot = activeProject?.path;
   let meshClient = null;
   function getMeshClient() {
-    if (!meshClient) meshClient = createMeshClient(projectRoot);
+    if (!meshClient) meshClient = createMeshClient(activeProject?.path || projectRoot);
     return meshClient;
   }
   const sseClients = new Set();
@@ -196,13 +263,14 @@ export function createUiServer({
   const pending = new Map();
 
   function broadcastUpdate(type, taskIds = null) {
-    const payload = `event: ${type}\ndata: ${JSON.stringify({ type, taskIds, ts: Date.now() })}\n\n`;
+    const payload = `event: ${type}\ndata: ${JSON.stringify({ type, taskIds, projectId: activeProject?.id, ts: Date.now() })}\n\n`;
     for (const res of sseClients) {
       if (!res.destroyed && !res.writableEnded) res.write(payload);
     }
   }
 
-  function scheduleBroadcast(type, taskId) {
+  function broadcastForProject(type, taskId, sourceProject = activeProject) {
+    if (sourceProject !== activeProject) return;
     const change = pending.get(type) || { ids: new Set(), all: false };
     clearTimeout(change.timer);
     if (taskId) change.ids.add(taskId);
@@ -272,44 +340,113 @@ export function createUiServer({
     }
     arm();
     scanChanges();
-    watchers.push(() => {
+    return () => {
       watcher?.close();
       clearTimeout(scanTimer);
       clearInterval(fallback);
-    });
+    };
   }
 
-  const configDir = path.resolve(projectRoot, ".duoship");
-  watchDirectory(path.resolve(jobsDir), { onChange(name) {
+  const closeJobs = demo ? () => {} : watchDirectory(path.resolve(jobsDir), { onChange(name) {
     if (name && !name.endsWith(".json")) return;
     let taskId;
     if (name) {
       try {
-        taskId = readJsonIfExists(path.join(jobsDir, assertSafeBasename(name)), null)?.taskId;
+        const job = readJsonIfExists(path.join(jobsDir, assertSafeBasename(name)), null);
+        if ((job?.projectRoot || legacyJobsRoot) !== activeProject?.path) return;
+        taskId = job?.taskId;
       } catch {
         // 旧执行器可能仍在写入，使用通用通知。
       }
     }
     scheduleBroadcast("job_delta", taskId);
   } });
-  watchDirectory(path.resolve(getDefaultArtifactsRoot(projectRoot)), { recursive: true, onChange(name, entry) {
-    const [taskId, child] = name.split(path.sep);
-    if (taskId === "_baselines" || (!child && !entry.directory)) return;
-    try {
-      if (validateTaskId(taskId) !== taskId) return;
-    } catch {
-      return;
-    }
-    scheduleBroadcast("timeline_delta", taskId);
-  } });
-  watchDirectory(path.join(configDir, "board"), { recursive: true, onChange(name) {
-    if (!name || /^(tasks|archive)(?:[\\/]|$)/.test(name)) scheduleBroadcast("board_changed");
-  } });
-  watchDirectory(configDir, { onChange(name) {
-    if (!name || ["project.json", "qa-matrix.json"].includes(name)) scheduleBroadcast("board_changed");
-  } });
 
+  const artifactWatchers = new Map();
+  function refreshArtifactWatchers() {
+    const root = activeProject.path;
+    const watchedRoot = path.resolve(getDefaultArtifactsRoot(root));
+    const next = new Map();
+    for (const task of [...listBoardTasks(root), ...listArchivedTasks(root)]) {
+      if (task.taskKind !== "artifact") continue;
+      try {
+        const dir = resolveArtifactDir(root, task);
+        if (!isPathInside(watchedRoot, dir)) next.set(task.id, dir);
+      } catch {
+        // 失效的目录会在打开该任务时显示错误。
+      }
+    }
+    for (const [id, watcher] of artifactWatchers) {
+      if (next.get(id) !== watcher.dir) {
+        watcher.close();
+        artifactWatchers.delete(id);
+      }
+    }
+    for (const [id, dir] of next) {
+      if (artifactWatchers.has(id)) continue;
+      const close = watchDirectory(dir, { recursive: true, onChange() { scheduleBroadcast("timeline_delta", id); } });
+      artifactWatchers.set(id, { dir, close });
+    }
+  }
+
+  function armProjectWatchers(projectRoot) {
+    const configDir = path.resolve(projectRoot, ".duoship");
+    watchers.push(watchDirectory(path.resolve(getDefaultArtifactsRoot(projectRoot)), { recursive: true, onChange(name, entry) {
+      const [taskId, child] = name.split(path.sep);
+      if (taskId === "_baselines" || (!child && !entry.directory)) return;
+      try {
+        if (validateTaskId(taskId) !== taskId) return;
+      } catch {
+        return;
+      }
+      scheduleBroadcast("timeline_delta", taskId);
+    } }));
+    watchers.push(watchDirectory(path.join(configDir, "board"), { recursive: true, onChange(name) {
+      if (!name || /^(tasks|archive)(?:[\\/]|$)/.test(name)) {
+        refreshArtifactWatchers();
+        scheduleBroadcast("board_changed");
+      }
+    } }));
+    watchers.push(watchDirectory(configDir, { onChange(name) {
+      if (!name || ["project.json", "qa-matrix.json"].includes(name)) scheduleBroadcast("board_changed");
+    } }));
+    refreshArtifactWatchers();
+  }
+
+  function closeProjectWatchers() {
+    for (const close of watchers.splice(0)) close();
+    for (const { close } of artifactWatchers.values()) close();
+    artifactWatchers.clear();
+    for (const change of pending.values()) clearTimeout(change.timer);
+    pending.clear();
+  }
+
+  function switchProject(project) {
+    if (project.id === activeProject?.id) return;
+    closeProjectWatchers();
+    activeProject = project;
+    meshClient = null;
+    armProjectWatchers(project.path);
+    broadcastUpdate("board_changed");
+  }
+
+  function projectList() {
+    return {
+      ...loadProjectRegistry(),
+      activeProjectRoot: activeProject.path,
+      activeId: activeProject.id,
+    };
+  }
+
+  if (activeProject) armProjectWatchers(activeProject.path);
+
+  function scheduleBroadcast(type, id) { broadcastForProject(type, id); }
+  const fallbackProjectRoot = projectRoot;
   const server = http.createServer(async (req, res) => {
+    const requestProject = activeProject;
+    const projectRoot = requestProject?.path || fallbackProjectRoot;
+    const scheduleBroadcast = (type, id) => broadcastForProject(type, id, requestProject);
+    const jobOptions = { projectRoot, includeLegacyJobs: projectRoot === legacyJobsRoot };
     const url = new URL(req.url || "/", "http://localhost");
     const pathname = url.pathname;
 
@@ -318,8 +455,8 @@ export function createUiServer({
       if (!requireAuth && !isAllowedLoopbackHeaderHost(req.headers.host, req)) {
         return sendJson(res, 403, { error: "Disallowed Host header for loopback workbench." });
       }
-      if (["POST", "PATCH", "PUT", "DELETE"].includes(req.method || "") && !isSameOrigin(req, !requireAuth)) {
-        return sendJson(res, 403, { error: "Cross-origin mutation rejected." });
+      if (!isSameOrigin(req, !requireAuth) || req.headers["sec-fetch-site"] === "cross-site") {
+        return sendJson(res, 403, { error: "Cross-origin request rejected." });
       }
       if (requireAuth) {
         const auth = req.headers.authorization || "";
@@ -331,6 +468,37 @@ export function createUiServer({
     }
 
     try {
+      if (demo && pathname.startsWith("/api/")) {
+        if (req.method === "GET" && pathname === "/api/state") return sendJson(res, 200, { demo: true });
+        return sendJson(res, 404, { error: "Demo workspace runs in the browser." });
+      }
+      const expectedProject = req.headers["x-duoship-project"] || url.searchParams.get("project");
+      if (expectedProject && expectedProject !== requestProject?.id && !pathname.startsWith("/api/projects")) {
+        return sendJson(res, 409, { error: "The active project changed. Refresh the workbench and retry." });
+      }
+      if (pathname === "/api/projects") {
+        if (req.method === "GET") return sendJson(res, 200, projectList());
+        if (req.method === "POST") {
+          const body = await readJsonBody(req);
+          const project = registerProject(body.path, {
+            name: body.name, autoInit: body.autoInit === true, activate: body.activate === true,
+          });
+          if (body.activate === true) switchProject(project);
+          return sendJson(res, 201, projectList());
+        }
+      }
+      if (req.method === "PUT" && pathname === "/api/projects/active") {
+        const body = await readJsonBody(req);
+        switchProject(useProject(body.id || body.path));
+        return sendJson(res, 200, projectList());
+      }
+      const removeProjectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+      if (req.method === "DELETE" && removeProjectMatch) {
+        const id = decodeURIComponent(removeProjectMatch[1]);
+        const registry = removeProject(id, activeProject.id);
+        if (id === activeProject.id) switchProject(registry.projects.find((project) => project.id === registry.activeId));
+        return sendJson(res, 200, projectList());
+      }
       if (req.method === "GET" && pathname === "/api/events") {
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
@@ -351,11 +519,14 @@ export function createUiServer({
         const worktrees = url.searchParams.get("summary") === "1" ? [] : listTaskWorkspaces(projectRoot);
         const qaCases = listQaCases(projectRoot);
         const mesh = loadMeshConfig();
-        const liveJobs = listPersistedJobs(jobsDir, { limit: 25 });
+        const liveJobs = listPersistedJobs(jobsDir, { ...jobOptions, limit: 25 });
         return sendJson(res, 200, {
           demo,
           projectRoot,
-          project,
+          projectId: requestProject.id,
+          projects: projectList(),
+          project: { ...project, deliveryHooks: Object.fromEntries(Object.entries(project.deliveryHooks)
+            .map(([id, { label, labelZh }]) => [id, { label, labelZh }])) },
           qaMatrix,
           qaCases,
           tasks,
@@ -370,9 +541,9 @@ export function createUiServer({
 
       if (req.method === "GET" && pathname === "/api/jobs") {
         if (url.searchParams.get("active") !== "1") {
-          return sendJson(res, 200, { jobs: listPersistedJobs(jobsDir, { limit: 30 }) });
+          return sendJson(res, 200, { jobs: listPersistedJobs(jobsDir, { ...jobOptions, limit: 30 }) });
         }
-        const all = listPersistedJobs(jobsDir, { limit: Infinity });
+        const all = listPersistedJobs(jobsDir, { ...jobOptions, limit: Infinity });
         const active = new Set(listBoardTasks(projectRoot).map((task) => task.id));
         return sendJson(res, 200, { jobs: all.filter((job, index) =>
           index < 30 || (active.has(job.taskId) && ["queued", "running", "canceling"].includes(job.status))) });
@@ -447,10 +618,63 @@ export function createUiServer({
         }
       }
 
+      const deliverablesMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/deliverables(?:\/file\/(.+))?$/);
+      if (deliverablesMatch) {
+        const taskId = decodeURIComponent(deliverablesMatch[1]);
+        const task = getBoardTask(projectRoot, taskId) || listArchivedTasks(projectRoot).find(({ id }) => id === taskId);
+        if (task?.taskKind !== "artifact") return sendJson(res, 404, { error: "Artifact task not found" });
+        const dir = resolveArtifactDir(projectRoot, task);
+        if (deliverablesMatch[2] && ["GET", "HEAD"].includes(req.method)) {
+          const file = findDeliverableFile(dir, loadDeliverables(dir, task.id), decodeURIComponent(deliverablesMatch[2]));
+          return file ? streamArtifact(req, res, file) : sendJson(res, 404, { error: "Artifact not found" });
+        }
+        if (!deliverablesMatch[2] && req.method === "GET") {
+          const manifest = loadDeliverables(dir, task.id);
+          const state = getArtifactReviewState(dir, task, manifest);
+          let verified = null;
+          if (manifest && url.searchParams.get("verify") === "1") {
+            try {
+              verifyDeliverablesIntegrity(dir, task.id, manifest);
+              verified = true;
+            } catch {
+              verified = false;
+            }
+          }
+          return sendJson(res, 200, { manifest, ...state, verified });
+        }
+        if (!deliverablesMatch[2] && req.method === "POST") {
+          const body = await readJsonBody(req);
+          const manifest = registerTaskDeliverables(projectRoot, task.id, body.items);
+          scheduleBroadcast("timeline_delta", task.id);
+          return sendJson(res, 201, manifest);
+        }
+      }
+
+      const deliveryMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/deliver$/);
+      if (req.method === "POST" && deliveryMatch) {
+        const taskId = decodeURIComponent(deliveryMatch[1]);
+        const body = await readJsonBody(req);
+        if (body.requireReady) {
+          const task = getBoardTask(projectRoot, taskId);
+          if (task?.status !== "shipped") {
+            const blocked = task && task.status === "needs_human" && taskBlockers(task,
+              buildTaskTimeline(projectRoot, taskId, { jobsDir, includeLegacyJobs: jobOptions.includeLegacyJobs }));
+            if (!blocked || blocked.failedQa) {
+              return sendJson(res, 409, { error: String(body.lang).startsWith("zh")
+                ? "任务状态或验收结果已变化。请检查最新进展后重试。"
+                : "Task status or QA results changed. Review the latest progress before retrying." });
+            }
+          }
+        }
+        const result = deliverArtifact(projectRoot, taskId, body);
+        scheduleBroadcast("board_changed");
+        return sendJson(res, 200, result);
+      }
+
       const timelineMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/timeline$/);
       if (timelineMatch && ["GET", "POST"].includes(req.method)) {
         const taskId = validateTaskId(assertSafeBasename(decodeURIComponent(timelineMatch[1]), "task ID"));
-        if (req.method === "GET") return sendJson(res, 200, buildTaskTimeline(projectRoot, taskId, { jobsDir }));
+        if (req.method === "GET") return sendJson(res, 200, buildTaskTimeline(projectRoot, taskId, { jobsDir, includeLegacyJobs: jobOptions.includeLegacyJobs }));
         const stage = mutateTaskTimeline(projectRoot, taskId, await readJsonBody(req));
         scheduleBroadcast("timeline_delta", taskId);
         return sendJson(res, 200, stage);
@@ -510,8 +734,9 @@ export function createUiServer({
         const body = await readJsonBody(req);
         const isZh = String(body.lang || "").startsWith("zh");
         const task = getBoardTask(projectRoot, taskId);
+        if (task?.taskKind === "artifact") throw new Error("Use /deliver for artifact tasks.");
         if (body.requireReady) {
-          const blockers = task && taskBlockers(task, buildTaskTimeline(projectRoot, taskId, { jobsDir }));
+          const blockers = task && taskBlockers(task, buildTaskTimeline(projectRoot, taskId, { jobsDir, includeLegacyJobs: jobOptions.includeLegacyJobs }));
           if (!task || task.status !== "needs_human" || Object.values(blockers).some(Boolean)) {
             return sendJson(res, 409, {
               error: isZh ? "任务状态或验收结果已变化。请检查最新进展后重试。"
@@ -580,7 +805,7 @@ export function createUiServer({
         const isZh = String(body.lang || "").startsWith("zh");
         const existing = getBoardTask(projectRoot, taskId);
         if (!existing) return sendJson(res, 404, { error: "Task not found" });
-        if (existing.reviewRound >= existing.maxReviewRounds && !body.forceOverride) {
+        if (existing.reviewRound >= existing.maxReviewRounds && body.forceOverride !== true) {
           return sendJson(res, 409, {
             error: isZh
               ? `已触发 2 轮熔断上限：任务 "${taskId}" 已达最大返工轮次 (${existing.maxReviewRounds})。如需强制继续请显式确认。`
@@ -588,7 +813,18 @@ export function createUiServer({
             code: "MAX_REVIEW_ROUNDS_REACHED",
           });
         }
-        const note = String(body.note || (isZh ? "工作台打回修改" : "Rework requested from DuoShip UI")).trim();
+        if (existing.taskKind === "artifact" && existing.status === "shipped") throw new Error("This artifact task has already shipped.");
+        const timecode = body.timecode !== undefined ? String(body.timecode).trim() : "";
+        if (timecode && !/^(?:\d+:[0-5]\d:[0-5]\d|\d+:[0-5]\d)$/.test(timecode)) {
+          throw new Error(isZh ? "时间点格式为 0:06 或 1:02:03。" : "Enter a timecode like 0:06 or 1:02:03.");
+        }
+        const itemId = body.itemId !== undefined ? assertSafeBasename(body.itemId, "deliverable ID") : "";
+        if (itemId && (existing.taskKind !== "artifact" ||
+            !loadDeliverables(resolveArtifactDir(projectRoot, existing), existing.id)?.items.some(({ id }) => id === itemId))) {
+          throw new Error(isZh ? "该产物已不存在，请刷新后重试。" : "This deliverable is no longer available. Refresh and try again.");
+        }
+        const comment = String(body.note || (isZh ? "工作台打回修改" : "Rework requested from DuoShip UI")).trim();
+        const note = [timecode && `[${timecode}]`, itemId && `[${itemId}]`, comment].filter(Boolean).join(" ");
         const round = existing.reviewRound + 1;
         const phase = existing.challengeActive
           ? ({ coding: "coding", review: "review", testing: "qa" })[existing.status] || "review"
@@ -599,13 +835,13 @@ export function createUiServer({
             status: "info", title: "Revision requested", titleZh: "已提出修改意见",
             round, summary: note,
           },
-          event: { id: "request", text: note },
+          event: { id: "request", text: note, timecode, itemId },
         });
         const updated = updateBoardTask(projectRoot, taskId, {
           status: "coding",
           challengeActive: false,
           reviewRound: round,
-          forceOverride: Boolean(body.forceOverride),
+          forceOverride: body.forceOverride === true,
           lang: body.lang || "",
           appendLog: isZh ? `退回修改：${note}` : `Rework requested: ${note}`,
         });
@@ -628,26 +864,24 @@ export function createUiServer({
         });
       }
 
-      // Serve cached QA screenshots, GIFs, WebMs, and exported report.html with cross-platform containment + CSP sandbox.
-      if (req.method === "GET" && pathname.startsWith("/api/artifacts/")) {
-        const rel = decodeURIComponent(pathname.slice("/api/artifacts/".length)).replace(/\\/g, "/");
+      if (["GET", "HEAD"].includes(req.method) && pathname.startsWith("/api/artifacts/")) {
+        const relative = decodeURIComponent(pathname.slice("/api/artifacts/".length));
         const root = path.resolve(getDefaultArtifactsRoot(projectRoot));
-        const full = path.resolve(root, rel);
-        if (!isPathInside(root, full) || !fs.existsSync(full) || !fs.statSync(full).isFile() ||
-          !isPathInside(fs.realpathSync(root), fs.realpathSync(full))) {
+        if (!fs.existsSync(root)) return sendJson(res, 404, { error: "Artifact not found" });
+        let file;
+        try {
+          if (fs.lstatSync(root).isSymbolicLink()) throw new Error("Unsafe artifact root.");
+          if (isPathInside(projectRoot, root)) {
+            resolveContainedPath(projectRoot, path.relative(projectRoot, root).split(path.sep).join("/"));
+          }
+          file = resolveContainedPath(root, relative);
+        } catch {
           return sendJson(res, 404, { error: "Artifact not found" });
         }
-        const ext = path.extname(full).toLowerCase();
-        const extraHeaders =
-          ext === ".html" || ext === ".svg"
-            ? {
-                // Opaque sandbox origin ensures peer-generated reports cannot touch workbench APIs or storage.
-                "Content-Security-Policy":
-                  "sandbox allow-scripts; default-src 'none'; img-src data:; media-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';",
-              }
-            : {};
-        return serveFile(res, full, extraHeaders);
+        return streamArtifact(req, res, file);
       }
+
+      if (pathname.startsWith("/api/")) return sendJson(res, 404, { error: "Not found" });
 
       // Serve static UI SPA assets
       const safeRel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
@@ -664,9 +898,8 @@ export function createUiServer({
   return {
     server,
     async stop() {
-      for (const close of watchers) close();
-      for (const change of pending.values()) clearTimeout(change.timer);
-      pending.clear();
+      closeJobs();
+      closeProjectWatchers();
       for (const res of sseClients) res.end();
       if (server.listening) await new Promise((resolve) => server.close(resolve));
     },

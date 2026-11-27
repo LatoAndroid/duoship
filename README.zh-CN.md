@@ -76,6 +76,14 @@ DuoShip 的主力技术栈围绕 **Antigravity + OpenAI Codex CLI** 设计。选
 
 ---
 
+### 切换项目、审阅产物与交付
+
+顶栏显示当前项目。点项目名即可在线切换，也可用「添加项目文件夹」登记新目录。每个目录保留自己的看板。命令行支持 `duoship project list`、`duoship project add <dir> [--name <名称>]` 和 `duoship project use <ID 或路径>`。
+
+新建任务时选「内容产物」，就能在详情中播放视频、分别试听音轨、按顺序查看图卡并复制文案。返工意见可带上当前播放时间。独立盲审绑定已登记的文件和文案，审过后可以标记交付，或运行项目配置的交付动作。演示里的 **Content Studio** 有两项产物可供体验。
+
+[项目设置与产物交付流程](./docs/configuration.zh-CN.md#4-项目文件夹与内容产物)
+
 ## 架构总览
 
 ```mermaid

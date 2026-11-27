@@ -24,6 +24,8 @@ import {
   localBranchExists,
   runGit,
 } from "./git.mjs";
+import { getBoardTask } from "./board.mjs";
+import { recordArtifactReview } from "./deliverables.mjs";
 import { appendTimelineStage, reviewTimelineStage } from "./timeline.mjs";
 
 const TASK_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
@@ -192,6 +194,7 @@ function findSensitiveFiles(repoDir, patterns, baseCommit = "", targetRef = "HEA
 export function createTaskWorkspace(projectRoot, options) {
   const projectConfig = loadProjectConfig(projectRoot);
   const taskId = validateTaskId(options.taskId);
+  if (getBoardTask(projectRoot, taskId)?.taskKind === "artifact") throw new Error("Artifact tasks use an artifact folder.");
   const workspacesRoot = options.workspacesRoot
     ? path.resolve(options.workspacesRoot)
     : getDefaultWorkspacesRoot(projectConfig.name);
@@ -303,16 +306,23 @@ export function createTaskWorkspace(projectRoot, options) {
   }
 }
 
+function matchesWorkspaceProject(manifest, projectRoot) {
+  if (!manifest.projectRoot) return true;
+  if (path.resolve(manifest.projectRoot) === path.resolve(projectRoot)) return true;
+  return fs.existsSync(manifest.projectRoot) && fs.realpathSync(manifest.projectRoot) === fs.realpathSync(projectRoot);
+}
+
 export function loadTaskWorkspaceManifest(projectRoot, taskId, workspacesRootOverride) {
-  const projectConfig = loadProjectConfig(projectRoot);
   const id = validateTaskId(taskId);
+  if (getBoardTask(projectRoot, id)?.taskKind === "artifact") throw new Error("Artifact tasks use an artifact folder.");
+  const projectConfig = loadProjectConfig(projectRoot);
   const workspacesRoot = workspacesRootOverride
     ? path.resolve(workspacesRootOverride)
     : getDefaultWorkspacesRoot(projectConfig.name);
   const taskDir = path.join(workspacesRoot, id);
   const manifestPath = path.join(taskDir, ".task-meta", "manifest.json");
   const manifest = readJsonIfExists(manifestPath, null);
-  if (!manifest) {
+  if (!manifest || !matchesWorkspaceProject(manifest, projectRoot)) {
     throw new Error(`Task workspace not found: ${manifestPath}`);
   }
   return { manifest, manifestPath, projectConfig };
@@ -329,7 +339,7 @@ export function listTaskWorkspaces(projectRoot, workspacesRootOverride) {
   for (const entry of fs.readdirSync(workspacesRoot).sort()) {
     const manifestPath = path.join(workspacesRoot, entry, ".task-meta", "manifest.json");
     const manifest = readJsonIfExists(manifestPath, null);
-    if (!manifest) continue;
+    if (!manifest || !matchesWorkspaceProject(manifest, projectRoot)) continue;
     const repos = {};
     for (const [repoId, info] of Object.entries(manifest.repos || {})) {
       if (!fs.existsSync(info.worktreePath)) {
@@ -422,9 +432,13 @@ export function getTaskWorkspaceDiff(projectRoot, taskId, { full = false, worksp
 export function recordReviewVerdict(
   projectRoot,
   taskId,
-  { verdict = "PASS", reviewer = "independent-reviewer", summary = "", workspacesRoot } = {}
+  { verdict = "PASS", reviewer = "independent-reviewer", summary = "", workspacesRoot, manifestSha256 } = {}
 ) {
   const normalizedVerdict = String(verdict || "").toUpperCase();
+  const task = getBoardTask(projectRoot, taskId);
+  if (task?.taskKind === "artifact" && ["PASS", "FAIL", "REWORK", "ESCALATE"].includes(normalizedVerdict)) {
+    return recordArtifactReview(projectRoot, task, { verdict: normalizedVerdict, reviewer, summary, manifestSha256 });
+  }
   if (!["PASS", "REWORK", "ESCALATE"].includes(normalizedVerdict)) {
     throw new Error(`Invalid review verdict "${verdict}". Expected PASS, REWORK, or ESCALATE.`);
   }

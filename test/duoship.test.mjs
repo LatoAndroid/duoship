@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import { Duplex } from "node:stream";
@@ -7,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -32,9 +33,18 @@ import {
   assertSafeBasename,
   isPathInside,
   loadProjectConfig,
+  loadProjectRegistry,
+  registerProject,
+  useProject,
   saveAgentSettings,
   writeJson,
 } from "../src/core/config.mjs";
+import { detectPeerAddress } from "../src/core/detect.mjs";
+import {
+  computeManifestDigest, deliverArtifact, loadDeliverables, registerDeliverables,
+  resolveArtifactDir, verifyDeliverablesIntegrity,
+} from "../src/core/deliverables.mjs";
+import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { findGitBin, isProtectedBranch } from "../src/core/git.mjs";
 import {
   exportStaticHtmlReport,
@@ -62,6 +72,9 @@ import { createTimelineView } from "../src/ui/public/timeline-view.js";
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BIN = path.join(PKG_ROOT, "bin", "duoship.mjs");
 const GIT_BIN = findGitBin();
+const testRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "duoship-suite-")));
+process.env.DUOSHIP_HOME = path.join(testRoot, "home");
+after(() => fs.rmSync(testRoot, { recursive: true, force: true }));
 
 // Minimal valid 1x1 PNG & GIF bytes for media ingest + HTML export tests.
 const TINY_PNG = Buffer.from(
@@ -128,7 +141,7 @@ function setupWorkbenchDom(t) {
   class Node extends EventTarget {
     children = [];
     dataset = {};
-    classList = { add() {}, toggle() {} };
+    classList = { add() {}, remove() {}, toggle() {} };
     style = { setProperty() {} };
     scrollTop = 0;
     clientHeight = 0;
@@ -930,6 +943,33 @@ console.log(JSON.stringify({ type: "turn.completed", message: msg }));
     assert.ok(names.has("duoship_agent_start"));
     assert.ok(names.has("duoship_qa_export"));
     assert.ok(names.has("duoship_timeline_append"));
+    for (const name of ["duoship_projects_list", "duoship_deliverables_register", "duoship_artifact_deliver", "duoship_capture_pull"]) {
+      assert.ok(names.has(name), name);
+    }
+    const call = async (id, name, args = {}) => {
+      const message = await rpc(id, "tools/call", { name, arguments: args });
+      assert.equal(message.result?.isError, false, JSON.stringify(message));
+      assert.ok(message.result?.content[0].text, JSON.stringify(message));
+      return JSON.parse(message.result.content[0].text);
+    };
+    const artifactProject = path.join(tmp, "content-studio");
+    fs.mkdirSync(artifactProject);
+    writeJson(path.join(fakeHome, "projects.json"), {
+      activeId: "content", projects: [{ id: "content", path: artifactProject, name: "Content Studio" }],
+    });
+    assert.equal((await call(30, "duoship_projects_list")).activeId, "content");
+    const artifactTask = { project_root: artifactProject, task_id: "rpc-copy" };
+    assert.equal((await call(31, "duoship_board_create", {
+      project_root: artifactProject, id: artifactTask.task_id, title: "Copy", taskKind: "artifact",
+    })).taskKind, "artifact");
+    const registered = await call(32, "duoship_deliverables_register", {
+      ...artifactTask, items: [{ id: "copy", kind: "copy", text: "Ready" }],
+    });
+    const reviewed = await call(33, "duoship_review_record", {
+      ...artifactTask, verdict: "PASS", manifestSha256: registered.manifestSha256,
+    });
+    assert.equal(reviewed.manifestSha256, registered.manifestSha256);
+    assert.equal((await call(34, "duoship_artifact_deliver", { ...artifactTask, mode: "mark_shipped" })).task.status, "shipped");
     const append = await rpc(26, "tools/call", {
       name: "duoship_timeline_append",
       arguments: { task_id: "rpc-timeline", phase: "review", status: "passed", title: "Reviewed", event: "Checked the patch." },
@@ -1317,7 +1357,7 @@ test("空事件的旧阶段可读，陈旧时间线锁回收后并发写入完�
 });
 
 test("时间线路由监听忽略 FSEvents 延迟送达的根目录通知，只发布实际改变的任务", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "duoship-watch-events-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "duoship-watch-events-")));
   const task = createBoardTask(root, { id: "sse-task", title: "SSE" });
   const configDir = path.join(root, ".duoship");
   const artifacts = path.join(configDir, "artifacts");
@@ -1453,4 +1493,394 @@ test("时间线 GET/POST、返工记录及按目录拆分的 SSE", async (t) => 
   const checkpoint = sseEvents(text()).length;
   writeJson(path.join(root, ".duoship", "qa-matrix.json"), { version: 1, targets: [] });
   await until(() => eventsSince(checkpoint).some(({ type }) => type === "board_changed"));
+});
+
+function artifactFixture(t) {
+  const root = fs.mkdtempSync(path.join(testRoot, "artifact-"));
+  const previous = process.env.DUOSHIP_HOME;
+  process.env.DUOSHIP_HOME = path.join(root, "home");
+  t.after(() => { process.env.DUOSHIP_HOME = previous; });
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  return { root, project, home: process.env.DUOSHIP_HOME };
+}
+
+function jsonRequest(server, pathname, method, data, headers = {}) {
+  return memoryHttp(server, pathname, {
+    method, headers: { "Content-Type": "application/json", ...headers },
+    body: data === undefined ? "" : JSON.stringify(data),
+  });
+}
+
+test("项目注册表、CLI 与工作台热切换共用状态，SSE 保留连接并重建监听", async (t) => {
+  const { root, project, home } = artifactFixture(t);
+  const second = path.join(root, "second");
+  fs.mkdirSync(second);
+  const first = registerProject(project, { name: "First", activate: true });
+  assert.equal(registerProject(path.join(project, "."), { name: "First" }).id, first.id);
+  assert.equal(loadProjectRegistry().projects.length, 1);
+  const cli = (...args) => {
+    const result = spawnSync(process.execPath, [CLI_BIN, "project", ...args], { encoding: "utf8", cwd: project });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const other = cli("add", second, "--name", "Second");
+  assert.equal(cli("use", second).id, other.id);
+  assert.equal(cli("list").activeId, other.id);
+  assert.equal(useProject(first.id).path, project);
+  assert.equal(fs.readdirSync(home).includes("projects.json"), true);
+  assert.equal(fs.readdirSync(home).some((name) => name.endsWith(".tmp")), false);
+  createBoardTask(project, { id: "same-id", title: "First workspace" });
+  createBoardTask(second, { id: "same-id", title: "Second workspace" });
+  const callbacks = new Map();
+  t.mock.method(fs, "watch", (dir, _options, change) => {
+    const watcher = new EventEmitter();
+    callbacks.set(dir, change);
+    watcher.close = () => callbacks.delete(dir);
+    return watcher;
+  });
+  for (const [i, dir] of [project, second].entries()) {
+    writeJson(path.join(home, "controller-jobs", `job-${i}.json`), {
+      jobId: `job-${i}`, taskId: "same-id", projectRoot: dir, status: "running", lastMessage: `job ${i}`,
+    });
+  }
+  const ui = createUiServer({ projectRoot: project });
+  const sse = openHttpStream(ui.server, "/api/events", { keepOpen: true });
+  t.after(async () => {
+    sse.socket.destroy();
+    await ui.stop();
+  });
+  await until(() => sse.text().includes('"type":"connected"'));
+  assert.equal((await (await memoryHttp(ui.server, "/api/state?summary=1")).json()).tasks[0].title, "First workspace");
+  const switched = await jsonRequest(ui.server, "/api/projects/active", "PUT", { id: other.id });
+  assert.equal(switched.status, 200);
+  assert.equal((await switched.json()).activeProjectRoot, second);
+  assert.deepEqual(sseEvents(sse.text()).map(({ type, projectId }) => [type, projectId]), [["board_changed", other.id]]);
+  assert.equal(callbacks.has(path.join(project, ".duoship", "board")), false);
+  assert.equal(callbacks.has(path.join(second, ".duoship", "board")), true);
+  const secondState = await (await memoryHttp(ui.server, "/api/state?summary=1")).json();
+  assert.equal(secondState.tasks[0].title, "Second workspace");
+  assert.deepEqual(secondState.liveJobs.map(({ jobId }) => jobId), ["job-1"]);
+  const secondTimeline = await (await memoryHttp(ui.server, "/api/tasks/same-id/timeline")).json();
+  assert.deepEqual(secondTimeline.stages.filter(({ jobId }) => jobId).map(({ jobId }) => jobId), ["job-1"]);
+  const stale = await jsonRequest(ui.server, "/api/tasks/same-id", "PATCH", { title: "Stale request" }, { "X-DuoShip-Project": first.id });
+  assert.equal(stale.status, 409);
+  const cross = await jsonRequest(ui.server, "/api/projects", "POST", { path: project }, { Origin: "https://example.invalid" });
+  assert.equal(cross.status, 403);
+  const third = path.join(root, "third");
+  fs.mkdirSync(third);
+  const added = await jsonRequest(ui.server, "/api/projects", "POST", { path: third, autoInit: true, activate: true, name: "Third" });
+  assert.equal(added.status, 201);
+  assert.equal(loadProjectConfig(third).name, "Third");
+  const thirdId = (await added.json()).activeId;
+  assert.equal((await jsonRequest(ui.server, `/api/projects/${thirdId}`, "DELETE")).status, 200);
+  assert.ok(fs.existsSync(path.join(third, ".duoship", "project.json")));
+  assert.equal((await jsonRequest(ui.server, `/api/projects/${first.id}`, "DELETE")).status, 200);
+  assert.equal((await jsonRequest(ui.server, `/api/projects/${other.id}`, "DELETE")).status, 400);
+});
+
+test("演示工作台打开时不注册文件夹，两个示例项目各有独立任务", async (t) => {
+  const { project, home } = artifactFixture(t);
+  const ui = createUiServer({ projectRoot: project, demo: true });
+  t.after(() => ui.stop());
+  assert.deepEqual(await (await memoryHttp(ui.server, "/api/state")).json(), { demo: true });
+  assert.equal((await jsonRequest(ui.server, "/api/projects", "POST", { path: project, autoInit: true })).status, 404);
+  assert.equal(fs.existsSync(home), false);
+  assert.equal(fs.existsSync(path.join(project, ".duoship")), false);
+  const { createDemoWorkspaces } = await import("../src/ui/public/demo-data.js");
+  const { projects, bundles } = createDemoWorkspaces();
+  assert.equal(projects.length, 2);
+  const content = bundles.get("demo-content");
+  assert.equal(content.tasks.filter((task) => task.taskKind === "artifact").length, 2);
+  const { items } = content.deliverables["demo-desk-light"].manifest;
+  assert.equal(Buffer.from(items[0].url.split(",")[1], "base64").toString("ascii", 4, 8), "ftyp");
+  assert.equal(Buffer.from(items[1].url.split(",")[1], "base64").toString("ascii", 0, 4), "RIFF");
+  assert.notEqual(items[1].url, items[2].url);
+  assert.equal(content.deliverables["demo-desk-cards"].manifest.items.filter(({ kind }) => kind === "image").length, 4);
+});
+
+test("内容产物看板在无 Git 目录中创建、编辑、归档和恢复", (t) => {
+  const { root, project } = artifactFixture(t);
+  const task = createBoardTask(project, {
+    id: "artifact-board", taskKind: "artifact", title: "Sample", repos: ["repo"], worktreeDir: "ignored", maxReviewRounds: 50,
+  });
+  assert.equal(task.taskKind, "artifact");
+  assert.equal(task.artifactDir, ".duoship/artifacts/artifact-board/deliverables");
+  assert.deepEqual(task.repos, []);
+  assert.equal(task.worktreeDir, "");
+  assert.equal(task.maxReviewRounds, 2);
+  assert.throws(() => createTaskWorkspace(project, { taskId: task.id }), /artifact folder/);
+  assert.throws(() => updateBoardTask(project, task.id, { status: "shipped" }), /delivery operation/);
+  assert.throws(() => updateBoardTask(project, task.id, { taskKind: "code" }), /cannot be changed/);
+  assert.throws(() => updateBoardTask(project, task.id, { artifactDir: root }), /project subfolder/);
+  const link = path.join(project, "link");
+  fs.symlinkSync(root, link, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => updateBoardTask(project, task.id, { artifactDir: "link/files" }), /symbolic link/);
+  assert.throws(() => updateBoardTask(project, task.id, { deliveryHook: "no-such-hook" }), /not declared/);
+  updateBoardTask(project, task.id, { artifactDir: "output/media" });
+  assert.equal(listBoardTasks(project)[0].artifactDir, "output/media");
+  archiveBoardTask(project, task.id);
+  assert.equal(listArchivedTasks(project)[0].taskKind, "artifact");
+  assert.equal(restoreBoardTask(project, task.id).artifactDir, "output/media");
+  assert.equal(createBoardTask(project, { id: "old-code", title: "Code" }).taskKind, "code");
+});
+
+test("产物清单真实计算 SHA-256，顺序、文案或文件变更阻断旧盲审", async (t) => {
+  const { root, project } = artifactFixture(t);
+  const task = createBoardTask(project, { id: "hash-review", taskKind: "artifact" });
+  const dir = resolveArtifactDir(project, task);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "clip.mp4"), "sample-media");
+  const items = [{ id: "clip", kind: "video", path: "clip.mp4", durationSec: 8 },
+    { id: "copy", kind: "copy", title: "Sample", text: "Original copy", tags: ["topic"] }];
+  const manifest = registerDeliverables(dir, task.id, items);
+  assert.equal(manifest.items[0].sha256, createHash("sha256").update("sample-media").digest("hex"));
+  assert.equal(manifest.items[0].bytes, 12);
+  assert.equal(computeManifestDigest({ ...manifest, updatedAt: "elsewhere" }), manifest.manifestSha256);
+  assert.notEqual(computeManifestDigest({ ...manifest, items: manifest.items.toReversed() }), manifest.manifestSha256);
+  assert.deepEqual(verifyDeliverablesIntegrity(dir, task.id), loadDeliverables(dir, task.id));
+  assert.throws(() => deliverArtifact(project, task.id), /Review-First/);
+  assert.throws(() => recordReviewVerdict(project, task.id, { manifestSha256: "0".repeat(64) }), /changed during review/);
+  assert.equal(recordReviewVerdict(project, task.id, { manifestSha256: manifest.manifestSha256 }).manifestSha256, manifest.manifestSha256);
+  const symlink = path.join(dir, "link.mp4");
+  fs.writeFileSync(path.join(root, "outside.mp4"), "outside");
+  fs.symlinkSync(path.join(root, "outside.mp4"), symlink);
+  assert.throws(() => registerDeliverables(dir, task.id, [{ id: "link", kind: "video", path: "link.mp4" }]), /symbolic link/);
+  assert.throws(() => registerDeliverables(dir, task.id, [{ id: "bad", kind: "video", path: "../outside.mp4" }]), /unsafe/i);
+  fs.writeFileSync(path.join(dir, "clip.mp4"), "tampered-med");
+  assert.throws(() => deliverArtifact(project, task.id, { skipReviewGate: true }), /SHA-256 mismatch/);
+  fs.writeFileSync(path.join(dir, "clip.mp4"), "sample-media");
+  const altered = structuredClone(manifest);
+  altered.items[1].text = "Modified without registration";
+  writeJson(path.join(dir, "deliverables.json"), altered);
+  assert.throws(() => loadDeliverables(dir, task.id), /manifest SHA-256 mismatch/);
+  const newManifest = registerDeliverables(dir, task.id, [items[0], { ...items[1], text: "Registered revision" }]);
+  assert.notEqual(manifest.manifestSha256, newManifest.manifestSha256);
+  assert.throws(() => deliverArtifact(project, task.id), /Review-First/);
+  recordReviewVerdict(project, task.id);
+  assert.equal(deliverArtifact(project, task.id).task.status, "shipped");
+  assert.equal(buildTaskTimeline(project, task.id).stages.at(-1).titleZh, "交付完成");
+});
+
+test("两条媒体路由流式响应 Range、HEAD、416 并拒绝越界和未登记文件", async (t) => {
+  const { project } = artifactFixture(t);
+  const task = createBoardTask(project, { id: "stream-media", taskKind: "artifact", artifactDir: "output/files" });
+  const dir = resolveArtifactDir(project, task);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "clip.mp4"), "0123456789");
+  fs.writeFileSync(path.join(dir, "notes.txt"), "private notes");
+  const legacyDir = path.join(project, ".duoship", "artifacts", task.id);
+  fs.writeFileSync(path.join(legacyDir, "clip.m4a"), "0123456789");
+  fs.writeFileSync(path.join(project, "outside.txt"), "outside");
+  fs.symlinkSync(path.join(project, "outside.txt"), path.join(legacyDir, "link.txt"));
+  const ui = createUiServer({ projectRoot: project });
+  t.after(() => ui.stop());
+  const base = `/api/tasks/${task.id}/deliverables`;
+  assert.equal((await jsonRequest(ui.server, base, "POST", { items: [{ id: "clip", kind: "video", path: "clip.mp4" }] })).status, 201);
+  assert.equal((await (await memoryHttp(ui.server, `${base}?verify=1`)).json()).verified, true);
+  for (const [url, mime] of [[`${base}/file/clip.mp4`, "video/mp4"], [`/api/artifacts/${task.id}/clip.m4a`, "audio/mp4"]]) {
+    for (const [range, contentRange, body] of [
+      ["bytes=2-4", "2-4", "234"], ["bytes=6-", "6-9", "6789"], ["bytes=-2", "8-9", "89"],
+      ["bytes=8-999", "8-9", "89"], ["bytes=-999", "0-9", "0123456789"],
+    ]) {
+      const partial = await memoryHttp(ui.server, url, { headers: { Range: range } });
+      assert.equal(partial.status, 206);
+      assert.match(partial.raw, new RegExp(`Content-Range: bytes ${contentRange}/10`));
+      assert.match(partial.raw, /Accept-Ranges: bytes/);
+      assert.equal(partial.raw.split("\r\n\r\n")[1], body);
+    }
+    for (const range of ["bytes=90-", "bytes=-0", "bytes=9-2", "bytes=0-1,3-4", "invalid"]) {
+      const response = await memoryHttp(ui.server, url, { headers: { Range: range } });
+      assert.equal(response.status, 416);
+      assert.match(response.raw, /Content-Range: bytes \*\/10/);
+    }
+    const head = await memoryHttp(ui.server, url, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.ok(head.raw.includes(`Content-Type: ${mime}`));
+    assert.match(head.raw, /Content-Length: 10/);
+    assert.equal(head.raw.split("\r\n\r\n")[1], "");
+    const rangeHead = await memoryHttp(ui.server, url, { method: "HEAD", headers: { Range: "bytes=2-4" } });
+    assert.equal(rangeHead.status, 206);
+    assert.match(rangeHead.raw, /Content-Length: 3/);
+    assert.equal(rangeHead.raw.split("\r\n\r\n")[1], "");
+  }
+  assert.equal((await memoryHttp(ui.server, `${base}/file/notes.txt`)).status, 404);
+  assert.equal((await memoryHttp(ui.server, `/api/artifacts/${task.id}/link.txt`)).status, 404);
+  assert.equal((await memoryHttp(ui.server, "/api/artifacts/%2e%2e%2fproject.json")).status, 404);
+});
+
+test("声明式交付钩子保留字面参数并拒绝任意命令，失败可重试", async (t) => {
+  const { project } = artifactFixture(t);
+  const literal = "literal ; touch unwanted-file";
+  writeJson(path.join(project, ".duoship", "project.json"), { deliveryHooks: {
+    proof: {
+      label: "Ship", labelZh: "交付", command: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync('hook-output.json', JSON.stringify(process.argv.slice(1)))",
+        "{artifactDir}", "{manifestPath}", "{taskId}", literal],
+    },
+    unavailable: { command: "duoship-test-nonexistent-executable", args: [] },
+  } });
+  const task = createBoardTask(project, { id: "hook-task", taskKind: "artifact", deliveryHook: "proof" });
+  const dir = resolveArtifactDir(project, task);
+  registerDeliverables(dir, task.id, [{ id: "copy", kind: "copy", text: "Ready" }]);
+  recordReviewVerdict(project, task.id);
+  const ui = createUiServer({ projectRoot: project });
+  t.after(() => ui.stop());
+  const url = `/api/tasks/${task.id}/deliver`;
+  assert.equal((await jsonRequest(ui.server, url, "POST", { hookId: "proof; touch unwanted-file" })).status, 400);
+  assert.equal((await jsonRequest(ui.server, url, "POST", { hookId: "unavailable" })).status, 400);
+  assert.equal(getBoardTask(project, task.id).status, "needs_human");
+  const shipped = await jsonRequest(ui.server, url, "POST", { command: "ignored", args: ["ignored"], lang: "zh-CN" });
+  assert.equal(shipped.status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(project, "hook-output.json"), "utf8")),
+    [dir, path.join(dir, "deliverables.json"), task.id, literal]);
+  assert.equal(fs.existsSync(path.join(project, "unwanted-file")), false);
+  assert.equal((await (await jsonRequest(ui.server, url, "POST", { mode: "hook" })).json()).alreadyShipped, true);
+  const direct = createBoardTask(project, { id: "mark-task", taskKind: "artifact", deliveryHook: "unavailable" });
+  registerDeliverables(resolveArtifactDir(project, direct), direct.id, [{ id: "text", kind: "markdown", text: "Ready" }]);
+  recordReviewVerdict(project, direct.id);
+  assert.equal((await jsonRequest(ui.server, `/api/tasks/${direct.id}/deliver`, "POST", { mode: "mark_shipped" })).status, 200);
+});
+
+test("时间点和产物 ID 进入返工事件与提示，第二轮失败进入人工处理", async (t) => {
+  const { project } = artifactFixture(t);
+  const task = createBoardTask(project, { id: "timecode-rework", taskKind: "artifact" });
+  const dir = resolveArtifactDir(project, task);
+  registerDeliverables(dir, task.id, [{ id: "notes", kind: "copy", text: "Script" }]);
+  recordReviewVerdict(project, task.id);
+  const ui = createUiServer({ projectRoot: project });
+  t.after(() => ui.stop());
+  const url = `/api/tasks/${task.id}/rework`;
+  const note = { note: "停顿太长", timecode: "0:06", itemId: "notes", lang: "zh-CN" };
+  assert.equal((await jsonRequest(ui.server, url, "POST", { ...note, timecode: "0:78" })).status, 400);
+  assert.equal((await jsonRequest(ui.server, url, "POST", { ...note, itemId: "missing" })).status, 400);
+  const requested = await jsonRequest(ui.server, url, "POST", note);
+  assert.equal(requested.status, 200);
+  assert.match((await requested.json()).reworkPrompt, /\[0:06\] \[notes\] 停顿太长/);
+  const event = buildTaskTimeline(project, task.id).stages.find(({ id }) => id === "revision-1").events[0];
+  assert.deepEqual([event.timecode, event.itemId], ["0:06", "notes"]);
+  assert.throws(() => deliverArtifact(project, task.id), /Review-First/);
+  assert.equal(recordReviewVerdict(project, task.id, { verdict: "FAIL" }).verdict, "FAIL");
+  assert.equal((await jsonRequest(ui.server, url, "POST", note)).status, 200);
+  assert.equal(recordReviewVerdict(project, task.id, { verdict: "FAIL" }).verdict, "ESCALATE");
+  assert.equal(getBoardTask(project, task.id).status, "needs_human");
+  assert.equal((await jsonRequest(ui.server, url, "POST", note)).status, 409);
+});
+
+test("Peer Mesh 通过认证拉取无 Git 远端采集，只安装整批哈希校验通过的文件", async (t) => {
+  const { root, project, home } = artifactFixture(t);
+  const remote = path.join(root, "remote");
+  fs.mkdirSync(remote);
+  const id = "remote-capture";
+  const local = createBoardTask(project, { id, taskKind: "artifact" });
+  const peerTask = createBoardTask(remote, { id, taskKind: "artifact" });
+  const source = resolveArtifactDir(remote, peerTask);
+  const dest = resolveArtifactDir(project, local);
+  fs.mkdirSync(source, { recursive: true });
+  fs.writeFileSync(path.join(source, "take.wav"), "test-audio");
+  fs.writeFileSync(path.join(source, "unlisted.wav"), "off limits");
+  const sourceManifest = registerDeliverables(source, id, [{ id: "audio", kind: "audio", path: "take.wav" }]);
+  const token = createHash("sha256").update(id).digest("hex");
+  const peer = createPeerNodeServer({ projectRoot: remote, token, stateDir: path.join(root, "peer-state") });
+  const fromPeer = (file, headers) => memoryHttp(peer.server, `/captures/${id}/${file}`, { headers });
+  assert.equal((await fromPeer("deliverables.json", {})).status, 401);
+  assert.equal((await fromPeer("unlisted.wav", { Authorization: `Bearer ${token}` })).status, 404);
+  assert.equal((await fromPeer("%2e%2e%2ftake.wav", { Authorization: `Bearer ${token}` })).status, 400);
+  writeJson(path.join(home, "mesh.json"), { peers: { capture: { url: "http://capture.example.invalid", token } } });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const response = await memoryHttp(peer.server, new URL(url).pathname, { headers: options.headers });
+    return new Response(response.raw.split("\r\n\r\n")[1], { status: response.status });
+  });
+  const client = createMeshClient(project);
+  await assert.rejects(() => client.pullRemoteCapture("capture", id, root), /task artifact folder/);
+  const registered = await client.pullRemoteCapture("capture", id, dest);
+  assert.equal(registered.items[0].sha256, sourceManifest.items[0].sha256);
+  assert.equal(fs.readFileSync(path.join(dest, registered.items[0].path), "utf8"), "test-audio");
+  assert.equal(verifyDeliverablesIntegrity(dest, id).manifestSha256, registered.manifestSha256);
+  fs.writeFileSync(path.join(source, "take.wav"), "bad--audio");
+  await assert.rejects(() => client.pullRemoteCapture("capture", id), /SHA-256 mismatch/);
+  assert.equal(loadDeliverables(dest, id).manifestSha256, registered.manifestSha256);
+  assert.equal(fs.readdirSync(dest).some((name) => name.startsWith(".capture-")), false);
+});
+
+test("node init 优先探测覆盖网络和局域网地址，在监听所有网卡时打印可访问地址", (t) => {
+  const { root, project, home } = artifactFixture(t);
+  const lan = [192, 168, 1, 2].join(".");
+  const vpn = [100, 64, 0, 2].join(".");
+  assert.equal(detectPeerAddress({ lan: [{ family: 4, address: lan }], vpn: [{ family: "IPv4", address: vpn }] }), vpn);
+  assert.equal(detectPeerAddress({ lan: [{ family: 4, address: lan }] }), lan);
+  assert.equal(detectPeerAddress({ loop: [{ family: 4, address: "127.0.0.1", internal: true }] }), "127.0.0.1");
+  // 测试子进程自己的 LaunchAgent 路径，避免接触实际用户的启动项。
+  const setup = `import os from 'node:os'; os.homedir = () => ${JSON.stringify(root)};`;
+  const preload = `data:text/javascript;base64,${Buffer.from(setup).toString("base64")}`;
+  const result = spawnSync(process.execPath, ["--import", preload, CLI_BIN, "node", "init", "--project-root", project,
+    "--name", "fixture-node", "--bind-host", "0.0.0.0"], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const config = JSON.parse(fs.readFileSync(path.join(home, "mesh.json"), "utf8"));
+  const advertised = config.peers["fixture-node"].url;
+  assert.equal(new URL(advertised).hostname, detectPeerAddress());
+  assert.ok(result.stdout.includes(advertised));
+  assert.doesNotMatch(result.stdout, /http:\/\/0\.0\.0\.0:/);
+});
+
+test("产物详情复用播放器，插入播放时间并按审查结果显示交付动作", async (t) => {
+  const dom = setupWorkbenchDom(t);
+  const root = dom.node();
+  const labels = (key) => DICT["zh-CN"][key] || key;
+  const task = { id: "ui-artifact", taskKind: "artifact", status: "needs_human", deliveryHook: "package" };
+  const actions = [];
+  const galleries = [];
+  const sheet = createTaskSheet(root, {
+    t: labels, lang: () => "zh-CN", isDev: () => true,
+    formatDate: () => "", taskTitle: () => "产物任务",
+    artifactMediaUrl: (_, item) => item.path,
+    lightbox: { open: (items, current) => galleries.push([items, current]) },
+    hooks: () => ({ package: { labelZh: "打包并交付" } }),
+    stepper: dom.node(), title: dom.node(), meta: dom.node(),
+    async onAction(action, _, value) { actions.push([action, value]); },
+  });
+  const manifest = { manifestSha256: "test-digest", items: [
+    { id: "clip", kind: "video", path: "clip.mp4", durationSec: 8 },
+    { id: "dry", kind: "audio", path: "dry.wav" },
+    { id: "mix", kind: "audio", path: "mix.wav" },
+    { id: "first", title: "第一页", kind: "image", path: "first.png" },
+    { id: "second", title: "第二页", kind: "image", path: "second.png" },
+    { id: "copy", kind: "copy", title: "标题", text: "正文", tags: ["#标签"] },
+  ] };
+  sheet.patchTask(task, []);
+  sheet.patchTimeline({ stages: [] });
+  const toolbar = dom.find(dom.find(root, "task-actions"), "action-bar");
+  const action = (label) => toolbar.children.find(({ textContent }) => textContent === label);
+  assert.equal(action("打包并交付"), undefined);
+  sheet.patchDeliverables({ manifest, reviewPassed: true, verified: true });
+  assert.ok(action("打包并交付"));
+  assert.ok(action(labels("artifact.markShipped")));
+  assert.equal(action(labels("action.land")), undefined);
+  const player = dom.find(root, "artifact-player");
+  assert.equal(player.controls, true);
+  assert.equal(player.playsInline, true);
+  assert.equal(player.preload, "metadata");
+  player.currentTime = 6.73;
+  player.dispatchEvent(new Event("seeking"));
+  sheet.patchDeliverables({ manifest: structuredClone(manifest), reviewPassed: true });
+  assert.equal(dom.find(root, "artifact-player"), player);
+  action(labels("workbench.revise")).dispatchEvent(new Event("click"));
+  const form = dom.find(root, "revision-form");
+  const timing = dom.find(form, "revision-timing");
+  timing.children[1].dispatchEvent(new Event("click"));
+  assert.equal(dom.find(timing, "input").value, "0:06");
+  dom.find(form, "textarea").value = "缩短停顿";
+  form.dispatchEvent(new Event("submit"));
+  await Promise.resolve();
+  assert.deepEqual(actions, [["revision", { note: "缩短停顿", timecode: "0:06", itemId: "clip" }]]);
+  dom.find(root, "artifact-deck").children[1].dispatchEvent(new Event("click"));
+  assert.deepEqual(galleries[0][0].map(({ label }) => label), ["第一页", "第二页"]);
+  assert.equal(galleries[0][1].label, "第二页");
+  const copy = dom.find(dom.find(root, "artifact-copy"), "action-bar");
+  copy.children.at(-1).dispatchEvent(new Event("click"));
+  await Promise.resolve();
+  assert.deepEqual(actions.at(-1), ["copy", "标题\n\n正文\n\n#标签"]);
+  sheet.patchDeliverables({ manifest, reviewPassed: true, verified: false });
+  assert.equal(action("打包并交付"), undefined);
+  assert.equal(action(labels("artifact.markShipped")), undefined);
 });
