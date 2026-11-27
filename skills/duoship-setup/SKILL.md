@@ -14,6 +14,12 @@ description: >-
 
 Use this skill so **both developers and non-technical users** can set up DuoShip on one computer, connect additional machines (Mac Mini, Windows PC, Linux VM), and get **one unified private management URL** without manually editing JSON files.
 
+## Plain-Language Rule (Critical for Ordinary Users)
+
+- **Never overwhelm the user with networking or config jargon.** Do NOT dump subnet masks, routing tables, `utun` interfaces, HTTP 401 codes, `mesh.json` paths, or Bearer token internals in user-facing explanations unless the user explicitly asks to debug them.
+- **Do all detection and config writes silently yourself.** If the two computers are on different networks and Tailscale is not installed/signed in yet, simply say: *"Install Tailscale on both computers and sign in with the same account—tell me once you're signed in and I'll handle the rest."*
+- **On macOS/Windows/Linux, offer to install Tailscale for the user** (`brew install --cask tailscale` on macOS, `winget install Tailscale.Tailscale` on Windows) so they only have to click **Sign in**.
+
 ## Safety Guardrails (Mandatory)
 
 - **Backup before editing global configs**: never overwrite `~/.gemini/config/mcp_config.json` or `~/.codex/` without a timestamped backup.

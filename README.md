@@ -109,43 +109,45 @@ flowchart TB
 
 ---
 
-## Zero-Code Quick Start (No Terminal Editing Required)
+## Quick Start (No Coding or Config Editing Needed)
 
-**Prerequisites**: `Git`, `Node.js 20+` (`22+` recommended), **Codex CLI**, and **Antigravity** (or any standard MCP host). Zero npm runtime dependencies, no database, no Docker.
+**What you need**: `Git`, `Node.js 20+`, **Codex CLI**, and **Antigravity**.
 
-You don't need to remember CLI flags or hand-edit JSON files—just paste one sentence to your Agent at each step:
+You don't have to memorize commands or hand-edit config files—just send these plain-language messages to your AI assistant:
 
-### Step 1 — Set Up Your Main Computer (30 Seconds)
+### 1. Set Up Your Main Computer (30 Seconds)
 
 Open your project in **Antigravity** and send:
 
 ```text
-Clone https://github.com/LatoAndroid/duoship.git into ~/duoship, read its duoship-setup skill, inspect my current project, install the Skills & MCP config, initialize DuoShip, and launch the local workbench UI for me.
+Install https://github.com/LatoAndroid/duoship.git on my computer, follow its duoship-setup guide for this project, and open the local workbench link for me.
 ```
 
-### Step 2 — Connect a 2nd / 3rd Computer (Mac Mini, Windows PC, Linux VM)
+Click the local link it gives you (`http://127.0.0.1:4600`) and you're ready to go. **If you only use one computer, you're already done.**
 
-Tell your main computer's Agent:
+### 2. Connect a Second Computer (Mac Mini, Windows PC, or Linux Machine)
+
+When two computers are in different places (not on the same Wi-Fi), they cannot see each other by default. Connecting them works just like signing into the same cloud drive:
+
+1. **Install free Tailscale on both computers** (`https://tailscale.com/download` or your OS App Store) and sign in with the **same account** (Apple, Google, or GitHub).
+2. **Ask your main computer's Antigravity to pair**:
+   ```text
+   Help me connect my second computer to DuoShip and give me a short message I can paste to the AI on that computer.
+   ```
+3. **Pass one message back and forth**: paste that message to the AI on your second computer, then paste its reply back to your main computer's AI. No IP math, no editing JSON—open the **Devices** tab and your second computer shows up **Online**.
+
+### 3. Get One Unified Link for Your Phone & All Computers
+
+Want one fixed bookmark to check progress, drag comparison sliders, and click **Approve & Ship** from your phone or any computer? Tell your main computer's Antigravity:
 
 ```text
-Start my DuoShip peer node and generate a one-paste setup message so I can connect my second computer (e.g. Mac Mini / Windows PC) on the same LAN or Tailscale network.
+Create a single private link for my DuoShip workbench that only my own devices can open from my phone or other computers.
 ```
 
-1. Copy the generated message and paste it to the Agent on your second computer.
-2. Paste its reply right back to your main computer's Agent—it registers the peer in `~/.duoship/mesh.json` automatically and lights up **Online** under the **Devices** tab.
-
-### Step 3 — Get One Unified Link for All Your Devices & Phone
-
-Tell your main computer's Agent:
-
-```text
-Use Tailscale Serve to give me one private HTTPS link for my DuoShip workbench (never public funnel) so I can open the same URL on my laptop, other computers, and phone to monitor tasks and approve releases.
-```
-
-You get one permanent private bookmark (`https://<your-device>.<your-tailnet>.ts.net`) accessible only to your own signed-in devices—managing every task, stage timeline, visual QA screenshot, and paired computer from a single link.
+It sets up a private encrypted link (accessible only to devices signed into your Tailscale account) so you can manage every task and paired machine from one URL.
 
 <details>
-<summary><strong>Developer CLI Quick Start (Manual Commands & Demo Preview)</strong></summary>
+<summary><strong>Developer Reference: Manual CLI & Zero-Config Demo</strong></summary>
 
 #### Preview the Interactive Demo Immediately
 
@@ -155,40 +157,37 @@ cd duoship
 node bin/duoship.mjs ui --demo
 ```
 
-Open `http://127.0.0.1:4600` to explore the 4-column board, multi-round timeline, Before/After slider, and EN / 中文 toggle right away.
+Open `http://127.0.0.1:4600` to explore the 4-column board, multi-round timeline, 16:10 Before/After slider, and EN / 中文 toggle right away.
 
 #### Manual Project Setup
 
 ```bash
-# 1. Install DuoShip's 3 built-in Skills and register the MCP server in Antigravity
 node /path/to/duoship/bin/duoship.mjs install-skills --target all --with-mcp --project-root /path/to/your-project
-
-# 2. Initialize project config
 cd /path/to/your-project
 node /path/to/duoship/bin/duoship.mjs doctor
 node /path/to/duoship/bin/duoship.mjs init --executor codex
-
-# 3. Launch the bilingual local workbench
 node /path/to/duoship/bin/duoship.mjs ui --port 4600
 ```
 
-#### Manual Peer Node Commands
+#### Manual Peer Node & Private HTTPS Serve
 
 ```bash
-# On the peer machine (run inside a logged-in desktop session if testing GUI apps)
+# On the second machine (run inside a logged-in desktop session for GUI testing)
 node /path/to/duoship/bin/duoship.mjs node init --name qa-peer --bind-host 0.0.0.0 --port 4590 --tags macos,qa
 node /path/to/duoship/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root /path/to/your-project
+
+# On the main machine: private HTTPS link visible only to your Tailscale account (never use public funnel)
+tailscale serve --bg http://127.0.0.1:4600
 ```
 
 </details>
 
 ---
 
-## How Multi-Device Sync Works
+## How Multi-Device Sync Works Behind the Scenes
 
-- **Code & task cards sync via Git**: isolated worktrees push short-lived `task/<id>` branches, and task cards are plain `.duoship/board/tasks/<id>.md` files (1 file per task, zero merge conflicts).
-- **Remote dispatch & live status run over Peer HTTP**: Bearer-token authenticated with a single-machine FIFO queue lock so GUI/Playwright runs never collide.
-- **Screenshots & recordings auto-cache on the controller**: once a peer finishes QA, its `run-result.json`, PNGs, and WebM/GIF recordings are pulled back locally—so you can inspect evidence even after the peer sleeps or shuts down.
+- **Code & task cards stay clean via Git**: every feature runs in an isolated branch/worktree and every task is a single Markdown file—zero main-branch clutter.
+- **Background execution without window collisions**: remote computers queue tasks one at a time and automatically send screenshots and recordings back to your main computer—so reports remain viewable even after the other computer sleeps or shuts down.
 
 ---
 

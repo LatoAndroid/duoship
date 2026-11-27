@@ -109,45 +109,47 @@ flowchart TB
 
 ---
 
-## 零代码快速上手（不懂代码，复制三句话让 Agent 自动配通）
+## 普通人也能用的快速上手（全程不用敲命令、不改配置文件）
 
-**前置条件**：`Git`、`Node.js 20+`（推荐 `22+`）、**Codex CLI** 以及 **Antigravity**（或任意标准 MCP 宿主）。零运行时依赖，无需数据库或 Docker。
+**只需准备好**：`Git`、`Node.js 20+`、**Codex CLI** 和 **Antigravity**。
 
-你不需要背命令，也不需要手动改 JSON——直接把下面对应的自然语言复制发给你的 Agent 即可：
+你不需要懂代码，也不用碰任何配置文件——只要把下面这几句大白话发给你的 AI 助手就行：
 
-### 第 1 步：30 秒在主力电脑装好并打开工作台
+### 1. 先在主力电脑装好（30 秒）
 
-在你的项目目录打开 **Antigravity**，直接发送：
-
-```text
-帮我把 https://github.com/LatoAndroid/duoship.git 拉到 ~/duoship，阅读里面的 duoship-setup Skill，自动探测我当前项目环境、安装 Skill 并注册 MCP、初始化 DuoShip 配置，然后启动本地工作台把访问链接发给我。
-```
-
-### 第 2 步：一贴一复，打通第 2 台 / 多台设备（Mac Mini、Windows 台式机、Linux 虚拟机）
-
-想让另一台电脑一起帮忙跑构建或真机验收？对主力电脑的 Agent 说：
+在你的项目里打开 **Antigravity**，直接发这句话：
 
 ```text
-请帮我启动本机的 DuoShip 对等节点，并生成一段可以直接发给另一台电脑（如 Mac Mini 或 Windows 电脑）的接入话术，方便我们在局域网或 Tailscale 下免手改配置直接联调。
+帮我把 https://github.com/LatoAndroid/duoship.git 装到电脑里，按里面的 duoship-setup 指南帮我配好当前项目并打开工作台网页。
 ```
 
-1. 把主力电脑生成的那段话，直接复制发给第二台电脑上的 Agent（Antigravity / Codex）；
-2. 等第二台电脑自动装好并回复一段连接信息后，**原样粘回给主力电脑的 Agent**——它会自动写入 `~/.duoship/mesh.json` 并测试连通，你在工作台「测试设备」里看到绿灯在线就能直接派单！
+等它回复你一个本地网页地址（例如 `http://127.0.0.1:4600`），点开就能直接用了。**如果只有一台电脑，到这里就全部完成了。**
 
-### 第 3 步：生成一个「统一管理链接」（电脑 / 平板 / 手机全端通用）
+### 2. 想连接第 2 台电脑（比如家里的 Mac Mini 或 Windows 台式机）
 
-不想记各个电脑的局域网 IP？对主力电脑的 Agent 说：
+两台电脑在不同地方（不在同一个 Wi-Fi）时，它们默认互相找不到对方。只需要像登录同一个云盘一样做一次“设备登录”：
+
+1. **两台电脑都装免费版 Tailscale**（官网 `https://tailscale.com/download` 或应用商店直接搜 `Tailscale`），用**同一个账号**（Apple / Google / GitHub 任选）点一下登录。
+2. **让主力电脑生成接入话术**：对主力电脑的 Antigravity 说：
+   ```text
+   帮我连接我的另一台电脑到 DuoShip，请给我一段可以直接复制发给那台电脑 AI 的话。
+   ```
+3. **传个话就配好了**：把主力电脑给你的那段话发给另一台电脑的 AI；等它跑完把回复粘回给主力电脑的 AI。不需要看 IP、不需要改文件，回到工作台的「**测试设备**」页看到新电脑亮绿灯就通了！
+
+### 3. 生成一个“统一入口链接”（手机、平板、所有电脑点同一个地址）
+
+想在手机上或另一台电脑上随时看进度、拖对比图、点「确认上线」？对主力电脑的 Antigravity 说：
 
 ```text
-请帮我用 Tailscale Serve 给本地 DuoShip 工作台生成一个仅限我自己设备访问的统一私有 HTTPS 管理链接（不要开公网 funnel），方便我在任何电脑和手机浏览器里打开同一个地址管理所有任务和设备。
+帮我给 DuoShip 工作台生成一个只有我自己的设备能打开的统一链接，方便我在手机和其他电脑上随时打开。
 ```
 
-完成后你会得到一个固定的专属私有链接（`https://<你的设备名>.<你的网络>.ts.net`）——**只有登录了你本人 Tailscale 账号的设备打得开**，在主力电脑、Mac Mini、Windows 或手机上收藏这一个地址，就能随时看实时流、拖对比滑块和点「确认上线」。
+它会自动帮你配好一个专属加密网址，在手机（装好 Tailscale 登同一个号）和其他电脑的浏览器里收藏这一个链接，就能随时管理所有设备上的任务。
 
 <details>
-<summary><strong>开发者命令行方式（手动配置与免配置 Demo 预览）</strong></summary>
+<summary><strong>开发者参考：命令行手动安装与免配置 Demo 预览</strong></summary>
 
-#### 立即免配置预览交互演示
+#### 30 秒本地体验内置演示（无需配置项目）
 
 ```bash
 git clone https://github.com/LatoAndroid/duoship.git
@@ -155,40 +157,37 @@ cd duoship
 node bin/duoship.mjs ui --demo
 ```
 
-浏览器打开 `http://127.0.0.1:4600`，即可体验四栏看板、多轮时间线、16:10 前后对比滑块和中英双语切换。
+打开 `http://127.0.0.1:4600`，即可体验四栏看板、多轮时间线、16:10 前后对比滑块和中英双语切换。
 
-#### 手动接入现有项目
+#### 手动初始化项目与 MCP
 
 ```bash
-# 1. 安装 DuoShip 内置 3 个流程 Skill 并自动注册 Antigravity MCP
 node /path/to/duoship/bin/duoship.mjs install-skills --target all --with-mcp --project-root /path/to/your-project
-
-# 2. 初始化项目配置
 cd /path/to/your-project
 node /path/to/duoship/bin/duoship.mjs doctor
 node /path/to/duoship/bin/duoship.mjs init --executor codex
-
-# 3. 启动本地双语工作台
 node /path/to/duoship/bin/duoship.mjs ui --port 4600
 ```
 
-#### 手动启动第二台设备节点
+#### 手动启动远端节点与统一私有 HTTPS 链接
 
 ```bash
-# 在另一台电脑执行（测桌面 GUI 应用时请在已登录桌面终端运行）
+# 在第二台电脑运行（测桌面应用时请在已登录桌面会话运行）
 node /path/to/duoship/bin/duoship.mjs node init --name qa-peer --bind-host 0.0.0.0 --port 4590 --tags macos,qa
 node /path/to/duoship/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root /path/to/your-project
+
+# 在主力电脑通过 Tailscale Serve 暴露仅本人设备可见的私有 HTTPS 入口（切勿使用 funnel）
+tailscale serve --bg http://127.0.0.1:4600
 ```
 
 </details>
 
 ---
 
-## 多设备是如何自动同步的？
+## 多设备背后是怎么同步的？
 
-- **代码与任务卡走 Git**：隔离 Worktree 自动推送短期 `task/<id>` 分支，任务看板是 `.duoship/board/tasks/<id>.md`（一任务一文件，无合并冲突）。
-- **远程派单与实时状态走点对点 HTTP**：带 64 位随机 Bearer Token 鉴权 + 单机 FIFO 串行排队锁，防止多任务抢占桌面焦点。
-- **截图与录屏自动拉回主控缓存**：远端测完后，`run-result.json`、PNG 和 WebM/GIF 会自动拉回主控本地缓存——对端之后休眠或关机，你依然可以随时在统一链接里看报告和拖滑块。
+- **代码和任务卡片自动同步**：每次改动都在独立副本分支上完成，任务本身是轻量 Markdown 文件，跟着 Git 走，不会把主分支改乱。
+- **远程派活不抢窗口**：另一台电脑后台静默接单并按队列依次执行，测完自动把截图和录屏传回主力电脑保存——哪怕另一台电脑随后休眠或关机，你在统一链接里依然随时能看验收画面。
 
 ---
 
