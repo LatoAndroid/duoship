@@ -84,6 +84,8 @@ Choose **Artifact** when creating a task for a video, audio tracks, image cards,
 
 [Project setup and artifact workflow](./docs/configuration.md#4-project-folders-and-artifact-tasks)
 
+![DuoShip Artifact Deliverables & Multi-Project Switcher](./docs/images/artifact-deliverables-en.png)
+
 ## Architecture
 
 ```mermaid

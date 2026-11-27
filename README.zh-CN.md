@@ -84,6 +84,8 @@ DuoShip 的主力技术栈围绕 **Antigravity + OpenAI Codex CLI** 设计。选
 
 [项目设置与产物交付流程](./docs/configuration.zh-CN.md#4-项目文件夹与内容产物)
 
+![DuoShip 内容产物验收与多项目工作台](./docs/images/artifact-deliverables-zh.png)
+
 ## 架构总览
 
 ```mermaid
