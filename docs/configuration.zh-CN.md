@@ -13,13 +13,14 @@
   - **宿主托管诚实标识**：`orchestrator`（Antigravity）和 `antigravity-subagent` 审校由宿主客户端直接选模型，DuoShip 不提供无效的假下拉框；若需要将审校改由命令行模型执行，可在界面或 CLI 将 `reviewer` 切换为 `codex` 或 `custom`。
   - **自定义扩展接口**：在 `adapters` 字段中可声明任意自定义 CLI 模板（支持 `{cwd}` / `{model}` / `{reasoning_effort}` / `{session_id}` / `{output_file}`），详见 [适配器支持策略与扩展指南](./adapters.md)。
 
-### 命令行管理模型
+### 命令行管理模型与时间线
 
 ```bash
 duoship models list
-duoship models set executor --adapter codex --effort high
-duoship models set executor --adapter codex --model gpt-5.4 --effort high
-duoship models set qaRunner --adapter codex --effort medium
+duoship models set executor --adapter codex --effort xhigh
+duoship models set executor --adapter codex --model gpt-6.2-sol --effort xhigh
+duoship models set qaRunner --adapter codex --effort high
+duoship timeline append --task <id> --phase review --status passed --title "独立盲审" --summary "0 P0/P1"
 ```
 
 ## 2. 风险路由与测试矩阵（`.duoship/qa-matrix.json`）

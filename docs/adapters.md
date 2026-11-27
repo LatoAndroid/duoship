@@ -1,19 +1,19 @@
-# Adapter Support Policy & Extension Guide
+# Primary Agent Stack & Custom CLI Adapter Guide
 
-DuoShip follows an **honest verification policy**: we only ship built-in adapters that have been dogfooded end-to-end against real CLI binaries.
+DuoShip is designed primarily around **Antigravity + OpenAI Codex CLI**, while keeping an open adapter layer so teams can wire in any other coding CLI without modifying core code.
 
-## Current Verified Support Matrix
+## Built-in Stack & Extension Points
 
-| Layer | Status | Details |
-| --- | --- | --- |
-| **Antigravity** (Orchestrator & Independent Subagent Reviewer) | **Tier-1 Verified** | Connects via standard MCP stdio (`duoship mcp`) + built-in Skills (`duoship-setup`, `duoship-orchestrator`). Host controls its own model selection cleanly. |
-| **Codex CLI** (`codex` Executor & QA Runner) | **Tier-1 Verified** | Dogfooded on real `codex-cli` (`codex exec` / `codex exec resume`, `--skip-git-repo-check`, `--model`, `-c model_reasoning_effort`, JSON event stream & `--output-last-message`). |
-| **Custom CLI Template** (`custom`) | **Tier-1 Interface** | Declare any command template in `.duoship/project.json -> adapters` with `{cwd}`, `{sandbox}`, `{model}`, `{reasoning_effort}`, `{session_id}`, `{prompt_file}`, `{output_file}`. |
-| **Claude Code / Gemini CLI / OpenCode** | **Community / PRs Welcome** | Not bundled as unverified defaults yet. Use `custom` today or contribute a verified adapter via PR using the checklist below. |
+| Layer | Role in DuoShip | Details |
+| :--- | :--- | :--- |
+| **Antigravity** | Orchestrator & Independent Subagent Reviewer | Connects via standard MCP stdio (`duoship mcp`) + built-in Skills (`duoship-setup`, `duoship-orchestrator`). Handles product scoping, invariants, worktree routing, and clean-context Fresh-Eyes diff review. |
+| **Codex CLI** (`codex`) | Coding Executor & Visual QA Runner | Runs autonomously in isolated Git worktrees (`codex exec` / `codex exec resume`, `--model`, `-c model_reasoning_effort`, JSON event streaming & `--output-last-message`), plus Playwright/native QA via `duoship-qa-runner`. |
+| **Custom CLI Template** (`custom`) | Any External CLI | Declare any command template in `.duoship/project.json -> adapters` with `{cwd}`, `{sandbox}`, `{model}`, `{reasoning_effort}`, `{session_id}`, `{prompt_file}`, `{output_file}`. |
+| **Programmatic Hook** (`registerAdapter`) | Community Adapters | Register custom built-in adapters cleanly in `src/core/adapters.mjs` (PRs welcome for additional CLIs such as Claude Code, Gemini CLI, or OpenCode). |
 
 ---
 
-## Option 1: Plug In Any CLI Immediately via `.duoship/project.json`
+## Option 1: Plug In Any CLI via `.duoship/project.json`
 
 ```json
 {
@@ -36,7 +36,7 @@ duoship models set executor --adapter my-agent --model my-latest-model
 
 ## Option 2: Programmatic Registration (`registerAdapter`)
 
-For contributors adding a new built-in adapter to `src/core/adapters.mjs`:
+For contributors adding a new adapter to `src/core/adapters.mjs`:
 
 ```js
 import { registerAdapter } from "../src/core/adapters.mjs";
@@ -44,18 +44,17 @@ import { registerAdapter } from "../src/core/adapters.mjs";
 registerAdapter("my-cli", ({ cwd, sandbox, model, reasoningEffort, sessionId, resume, outputFile }) => ({
   adapter: "my-cli",
   bin: "my-cli",
-  args: [/* verified CLI flags */],
+  args: [/* CLI flags */],
   useStdin: true,
   readsOutputFile: false,
   env: {},
 }));
 ```
 
-## PR Verification Checklist for New Built-in Adapters
+## Checklist for Contributing a New Built-in Adapter PR
 
-Before promoting any CLI (e.g., Claude Code, Gemini CLI, OpenCode) to Tier-1 built-in:
-1. Real binary fresh execution test in a polyrepo worktree root (non-Git parent folder).
-2. Real multi-turn session capture (`extractSessionIdFromEvent`) + `resume` test (`[CHALLENGE]` -> `duoship_agent_reply`).
-3. Real `--model` override test against the live CLI binary.
-4. Graceful cancellation test (process tree cleanup on macOS/Linux & Windows).
+1. Real binary execution in both single-repo and polyrepo worktree roots (non-Git parent folder).
+2. Multi-turn session capture (`extractSessionIdFromEvent`) and `resume` handling (`[CHALLENGE]` → `duoship_agent_reply`).
+3. Explicit `--model` and reasoning effort override support.
+4. Clean process-tree cancellation on macOS/Linux and Windows.
 5. Unit test coverage added to `test/duoship.test.mjs`.

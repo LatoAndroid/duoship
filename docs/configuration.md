@@ -47,15 +47,19 @@ DuoShip is intentionally file-driven so both humans and AI agents can inspect or
 
 ### Managing Models per Role & per Task
 
-- **Latest Default by Default**: leaving `model: ""` tells Codex CLI to automatically use your latest configured CLI default (`~/.codex/config.toml`), so DuoShip never locks you onto an outdated model. Default reasoning effort uses `high` for complex coding (`executor`) and `medium` for routine verification (`qaRunner`).
+- **Latest Default by Default**: leaving `model: ""` tells Codex CLI to automatically use your latest configured CLI default (`~/.codex/config.toml`), so DuoShip never locks you onto an outdated model. Default reasoning effort uses `xhigh` for complex coding (`executor`) and `high` for visual QA (`qaRunner`), adjustable anytime from the auto-saving topbar model pill.
 - **Explicit Override via CLI or Web UI**:
   ```bash
   duoship models list
-  duoship models set executor --adapter codex --model gpt-5.4 --effort high
-  duoship models set qaRunner --adapter codex --model gpt-5.3-codex --effort medium
+  duoship models set executor --adapter codex --model gpt-6.2-sol --effort xhigh
+  duoship models set qaRunner --adapter codex --effort high
   ```
 - **Host-Managed Roles**: `orchestrator` (`antigravity`) and `reviewer` (`antigravity-subagent`) inherit the flagship model selected directly in Antigravity. If you want a CLI reviewer instead, set `reviewer` to `codex` or a `custom` adapter.
-- **Want to plug in another CLI?** See [Adapter Support Policy & Extension Guide](./adapters.md).
+- **Timeline Updates via CLI**:
+  ```bash
+  duoship timeline append --task <id> --phase review --status passed --title "Independent Review" --summary "0 P0/P1 findings"
+  ```
+- **Want to plug in another CLI?** See [Primary Stack & Custom CLI Adapter Guide](./adapters.md).
 
 ## 2. QA Matrix & Risk Routing (`.duoship/qa-matrix.json`)
 

@@ -1,7 +1,12 @@
 {
   "name": "duoship",
   "version": "0.1.0",
-  "description": "Local-first, provider-agnostic dual-agent coding, adversarial review, peer-mesh QA matrix, and visual GIF test workbench.",
+  "description": "Local-first dual-agent coding, adversarial code review, and visual QA workbench built around Antigravity + Codex CLI.",
+  "homepage": "https://github.com/LatoAndroid/duoship",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LatoAndroid/duoship.git"
+  },
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -29,14 +34,12 @@
     "ai-agent",
     "dual-agent",
     "adversarial-review",
-    "codex",
-    "claude-code",
-    "gemini",
     "antigravity",
+    "codex",
     "mcp",
+    "playwright",
     "git-worktree",
-    "kanban",
-    "qa-matrix",
-    "visual-testing"
+    "visual-qa",
+    "multi-device"
   ]
 }

@@ -1,62 +1,77 @@
 ---
 name: duoship-setup
 description: >-
-  Zero-manual-config Agent-First setup for DuoShip. Automatically inspects the
-  current project (single-repo or polyrepo), detects installed AI CLIs (Codex,
-  Claude Code, Gemini, OpenCode) and local VM runtimes (UTM, VMware Fusion,
-  Parallels, Docker), asks only the essential user preferences, generates
-  .duoship/ configs and tailored QA case cards, safely wires MCP, and generates
-  peer-node bootstrap instructions for additional machines. Use when the user
-  asks to "set up DuoShip", "configure DuoShip", or "add a test machine/VM to
-  DuoShip".
+  Zero-code Agent-First setup for DuoShip. Automatically inspects the current
+  project (single-repo or polyrepo), detects Node, Git, Codex CLI and local VM
+  runtimes (UTM, VMware Fusion, Parallels, Docker), configures .duoship/ and
+  MCP, guides one-paste multi-device pairing between Antigravity/Codex agents,
+  and sets up a single private unified HTTPS workbench link via Tailscale Serve.
+  Use when the user asks to "set up DuoShip", "configure DuoShip", "connect
+  another computer/Mac Mini/Windows PC", or "create a unified DuoShip link".
 ---
 
-# DuoShip Agent-First Setup Skill
+# DuoShip Zero-Code Agent-First Setup Skill
 
-Use this skill to configure **DuoShip** cleanly for any codebase—from a single laptop with one repo to a multi-machine, multi-VM polyrepo setup.
+Use this skill so **both developers and non-technical users** can set up DuoShip on one computer, connect additional machines (Mac Mini, Windows PC, Linux VM), and get **one unified private management URL** without manually editing JSON files.
 
 ## Safety Guardrails (Mandatory)
 
-- **Backup before editing global configs**: never overwrite `~/.gemini/config/mcp_config.json`, `~/.claude/`, or `~/.codex/` without a timestamped backup.
-- **Keep secrets out of Git**: Bearer tokens and `~/.duoship/mesh.json` live ONLY in the user's home directory (`chmod 600` on Unix). Never write tokens, private IPs, or credentials into `.duoship/` or Markdown files.
-- **Ask before side effects**: before installing missing CLIs, registering OS startup services, or modifying/cloning user VMs, show a crisp checklist and get confirmation.
+- **Backup before editing global configs**: never overwrite `~/.gemini/config/mcp_config.json` or `~/.codex/` without a timestamped backup.
+- **Keep secrets out of Git**: Bearer tokens and `~/.duoship/mesh.json` live ONLY in the user's home directory (`chmod 600` on Unix). Never write tokens, private IPs, or credentials into `.duoship/`, code, or Markdown files.
+- **Private links only**: when setting up a unified remote URL via Tailscale, ALWAYS use private tailnet **`tailscale serve`**—NEVER expose the workbench to the public internet with `tailscale funnel`.
+- **Ask before system-wide side effects**: confirm before installing missing runtimes, registering OS startup services, or modifying user VMs.
 
-## 5-Step Onboarding Procedure
+---
 
-### Step 1: Probe the Current Machine & Workspace
-Run the detector (via MCP `duoship_env_detect` or CLI):
-```bash
-duoship doctor --json
-```
-Inspect:
-- Whether the workspace is **single-repo** or **polyrepo** (list detected child Git repos and their tech stacks).
-- Which **AI CLIs** are installed (`codex`, `claude`, `gemini`, `agy`, `opencode`).
-- Which **VM runtimes** exist (`utm`, `vmware`, `parallels`, `docker`) and what VMs are registered.
-- Existing build/test scripts in `package.json`, `pom.xml`, `pyproject.toml`, `Makefile`, etc.
+## Mode A: Single-Machine Quick Setup (Default)
 
-### Step 2: Confirm Essential Choices (Keep It Short)
-Present the discovered summary to the user and confirm only what cannot be guessed:
-1. **Agent Pairing**: recommend a **cross-family adversarial pair** (e.g., Gemini/Antigravity orchestrating & reviewing ↔ Codex or Claude Code executing), while letting the user pick ANY installed adapter (`codex` / `claude` / `gemini` / `opencode` / `custom`).
-2. **Optional VMs & Extra Machines**: if VMs were detected, ask which ones belong in `.duoship/qa-matrix.json` as optional targets (never force-enable all VMs by default). If the user has only 1 laptop, skip all multi-machine steps cleanly!
+When the user asks to set up DuoShip on their current machine:
 
-### Step 3: Generate `.duoship/` Project Config Pack
-Run `duoship init --executor <chosen-adapter>` (or write clean declarative JSON directly):
-1. `.duoship/project.json`:
-   - Repos, aliases, per-repo verification commands, protected branches (`main`, `master`, plus any active trunk/version branches), `maxReviewRounds: 2`, and adapter defaults.
-2. `.duoship/qa-matrix.json`:
-   - Local target + selected optional VMs / remote peers.
-   - Smart **risk-based routing rules** (`L0` docs/backend-only → no GUI QA; `L1` standard UI → local smoke; `L2` OS-sensitive modules → targeted cross-OS suites; `L3` release → full matrix).
-3. `.duoship/qa-cases/*.md`:
-   - Draft 2–6 concise, high-value QA case cards tailored to the actual project (each stating: Goal, Steps, Pass Evidence, Required Screenshots/GIFs).
+1. **Detect environment**:
+   - Locate Node `>= 20` (prefer `22+`/`24+` via nvm/fnm if default `PATH` is older), Git, Codex CLI, and any local VMs (`duoship doctor --json`).
+   - Detect whether the target workspace is **single-repo** or **polyrepo**, plus its existing build/test scripts.
+2. **Generate project config**:
+   - Run `node <duoship>/bin/duoship.mjs init --executor codex` (or create `.duoship/project.json`, `.duoship/qa-matrix.json`, and 2–4 concise `.duoship/qa-cases/*.md` cards tailored to the repo).
+   - Protect `main`, `master`, and any active release/trunk branch in `protectedBranches`; keep `maxReviewRounds: 2` and Codex defaults (`xhigh` coding / `high` QA, blank `model` tracking latest CLI default).
+3. **Wire Skills & MCP automatically**:
+   - Run `node <duoship>/bin/duoship.mjs install-skills --target all --with-mcp --project-root <projectRoot>`.
+4. **Start the Workbench & verify**:
+   - Start `node <duoship>/bin/duoship.mjs ui --port 4600 --project-root <projectRoot>` and give the user the clickable local link `http://127.0.0.1:4600`.
+   - Ask in one short line whether they also want to **connect a second computer** or **create a unified cross-device HTTPS link**.
 
-### Step 4: Wire MCP & Skills on This Machine
-```bash
-duoship install-skills --target all --with-mcp
-```
-Verify that `duoship ui` launches cleanly and displays the project's board and QA matrix.
+---
 
-### Step 5: Optional Peer Machines (Symmetric Mesh)
-Only if the user wants additional computers (Windows / macOS / Linux) to join as peer nodes (each able to act as QA worker OR switch to Controller anytime):
-1. Run `duoship node init --name <node-id> --bind-host <lan-or-tailscale-ip>` on each machine (or hand the user a 1-sentence prompt for that machine's Agent to run `duoship-setup` in worker/peer mode).
-2. Merge the printed peer entries into `~/.duoship/mesh.json` on each machine, setting `"self"` to that machine's own node ID.
-3. Verify connectivity via `duoship_agent_nodes` (network-agnostic: works over LAN IP, Tailscale, EasyTier, ZeroTier, or SSH tunnel).
+## Mode B: Zero-Code Multi-Device Pairing (Agent-to-Agent Handoff)
+
+When a user wants to connect another computer (e.g. Mac Mini, Windows desktop, Linux VM) without manually editing `~/.duoship/mesh.json`:
+
+### On the Primary Machine (Controller)
+1. Detect the best reachable private address: prefer `tailscale ip -4` if Tailscale is active, otherwise local LAN IP (`ipconfig getifaddr en0` on macOS, `ipconfig` on Windows, `hostname -I` on Linux).
+2. Ensure this machine's Peer Node is initialized and listening on `0.0.0.0:4590`:
+   - `node <duoship>/bin/duoship.mjs node init --name <self-name> --bind-host 0.0.0.0 --port 4590`
+   - `node <duoship>/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root <projectRoot>`
+3. Give the user **ONE copy-paste paragraph** to send to the second machine's Agent (Antigravity / Codex). That prompt MUST instruct the peer Agent to:
+   - Clone/pull `https://github.com/LatoAndroid/duoship.git` into `~/duoship`
+   - Verify Node `>= 20`, Git, Codex CLI, and run `install-skills --target all --with-mcp`
+   - Run `node init --name <peer-name> --bind-host 0.0.0.0 --port 4590` and start `node start --host 0.0.0.0 --port 4590 --project-root <repo>` in the background
+   - Probe `curl -s -o /dev/null -w "%{http_code}" http://<primary-ip>:4590/health` (expecting `401` to confirm network & firewall reachability)
+   - Reply with its verified Tailscale/LAN IP + ready-to-paste peer JSON snippet (`url`, `token`, `defaultAdapter`, `tags`).
+4. When the user pastes the peer Agent's reply back:
+   - Automatically merge that peer entry into `~/.duoship/mesh.json` (`chmod 600`), never committing it to Git.
+   - Verify connectivity via `duoship_agent_nodes` (or `/api/nodes`) and confirm the new device shows **Online** in the Workbench's **Devices** tab.
+
+---
+
+## Mode C: One Unified Private Management Link (Phone, Tablet & All Computers)
+
+When a user wants **one single fixed URL** to view all tasks, timelines, screenshots, and connected devices from their laptop, Mac Mini, Windows PC, or phone:
+
+1. Ensure the local DuoShip Workbench is running on loopback (`127.0.0.1:4600` — never bind the unauthenticated workbench directly to `0.0.0.0` on an untrusted network).
+2. Check if Tailscale is installed and signed in (`tailscale status`):
+   - If not installed/logged in, give the user a 2-step plain-language link (`https://tailscale.com/download`, sign in with the same account on your devices) and wait for confirmation.
+   - If active, run:
+     ```bash
+     tailscale serve --bg http://127.0.0.1:4600
+     ```
+3. Read the generated private HTTPS URL (`https://<hostname>.<tailnet>.ts.net`) from `tailscale serve status`, verify it returns HTTP 200, and hand the user that **single bookmarkable unified URL**.
+   - Remind them in plain language: only devices signed into their own Tailscale account can open it, and it manages all paired DuoShip devices in one place.

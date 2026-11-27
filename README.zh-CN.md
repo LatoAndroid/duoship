@@ -1,6 +1,6 @@
 # DuoShip（双核交付台）
 
-**本地优先的双 Agent 协作开发、对抗式代码评审与可视化跨端 QA 测试矩阵工作台 —— 在 Antigravity + Codex CLI 上完整实测验证，并保留开放适配器接口。**
+**以 Antigravity + Codex CLI 为核心的本地优先双 Agent 协作开发、对抗式代码评审与可视化跨端验收工作台。**
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
@@ -8,26 +8,71 @@
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20-brightgreen.svg)](./package.json)
 [![零运行时依赖](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6%E4%BE%9D%E8%B5%96-0-16a34a.svg)](./package.json)
 
+<p align="center">
+  <img src="./docs/images/board-zh.png" alt="DuoShip 工作台 v2 — 四栏聚焦任务看板" width="100%" />
+</p>
+
 ---
 
 ## 为什么做 DuoShip？
 
-当你用 AI 真正开发和维护复杂软件时，单聊窗口很快会撞上 4 堵墙：
+在单一聊天窗口里让一个 AI 从头干到尾，一旦进入真实项目迭代很快会遇到 4 个痛点：
 
-1. **同一模型自审盲区**：让写代码的同一个会话给自己做 Code Review，极易流于形式、漏掉边界 Bug。
-2. **多任务纯聊天失控**：一旦并行 5～15 个需求/Bug，线性聊天记录根本看不清谁在编码、谁在审校、谁卡住等你拍板、谁测过了哪些系统。
-3. **临场硬怼测试质量差**：每次临时让 Agent “去测一下”，产出的是散落各处的日志、无命名截图，甚至“进程启动不报错就宣称通过”的假通过。
-4. **单仓/单系统局限**：市面上大多数 Worktree 面板按单 Git 仓假设设计，面对多仓 Polyrepo、Windows COM/GUI 宿主或 Linux 虚拟机立刻抓瞎。
+1. **同上下文自审盲区**：让写代码的同一个模型会话给自己做 Review，很容易被自己之前的思路说服，放过边界缺陷。
+2. **多任务聊天失控**：同时推进多个需求或 Bug 时，线性对话框里根本看不清哪项在写代码、哪项盲审被打回、哪项已经验收完等你拍板。
+3. **测试缺少真凭实据**：临时让 AI「帮我测一下」，常常只跑个接口返回 200 就宣布通过，缺少真实界面操作、截图和前后对比。
+4. **单仓与单机局限**：不少 Worktree 工具默认单仓库、单台 Mac，遇到多仓联调（Polyrepo）、Windows 桌面端或 Linux 虚拟机就难以为继。
 
-**DuoShip 用最轻的本地文件架构一次解决这 4 个问题：**
+**DuoShip 用零运行时依赖、纯本地文件的轻架构把这 4 件事串成一条清爽的交付流水线**——默认「简洁视图」让普通用户看画面就能拍板上线，切到「开发者模式」随时看多仓 Diff、隔离 Worktree 和执行命令。
 
-- **实测验证的 Antigravity + Codex 双核对抗（保留开放扩展接口）**：官方端到端实测 **Antigravity（标准 MCP 主控 + 独立干净子代理对抗审校） + Codex CLI（编码执行 + Playwright 真机 QA）**，不虚假承诺未真测过的第三方 CLI。Codex 默认自动追踪本机最新默认模型（复杂编码 `xhigh`、实机验收 `high`），可在顶栏精简模型设置弹窗（即时自动保存）或 `duoship models set` 精确指定模型 ID 与推理强度；同时保留 `custom` 自定义 CLI 模板与 `registerAdapter` 扩展点（见 [适配器扩展指南](./docs/adapters.md)）。执行端拥有 **Freedom Zone（自主优化权）** 与 **`[CHALLENGE]` 质疑权**，独立审校看真实 `git diff` 并硬限最多 2 轮防死循环。
-- **一体化冷静工作台（简洁视图 + 开发者模式）**：清爽的 4 栏聚焦首页（支持看板/列表与归档切换）；点开任意任务在**同一面板内**即可完整查看 **零闪烁分阶段手风琴实时流**（`立项 → 编码 R1/R2 → 独立盲审 → 实机验收 → 确认上线`，支持 Sticky Auto-Scroll 上滑暂停与「↓ 回到最新」）、状态机驱动的单一主按钮、内联多行返工意见框，以及 **16:10 前后对比滑块、录屏与同页键盘灯箱**，全程不跳页。切换「开发者模式」随时展开多仓 Git Diff 与编排指令。
-- **30 秒 Skill 全自动配置（也支持完整手动配置）**：把内置 `duoship-setup` Skill 交给你的 Agent 说一句“帮我给当前项目配好 DuoShip”，它会自动扫描单仓/多仓、构建测试脚本、本机 AI CLI 与虚拟机（UTM / VMware / Parallels / Docker 通用），生成全部配置与首批测试用例卡。
-- **同页可视化实机验收（支持交互 WebM/GIF + 16:10 基线滑块对比）**：单机或多设备结果直接在任务详情内切换查看，拖动前后对比滑块、播放 3～8 秒真实交互录屏、同页灯箱翻页缩放，一键内联退回修改或导出**单文件 `report.html`**。
-- **全对等节点网格（单机零配置，多机随时切换主控）**：只有 1 台电脑时 3 分钟开箱即用；有多台测试机时每台装同一套 `duoship`，坐哪台开工作台哪台就是主控，其余在线机器自动当带 FIFO 排队锁的测试节点——网络层零绑定（局域网 IP / Tailscale / EasyTier / ZeroTier / SSH 隧道均可）。
+---
 
-> **多仓 Worktree 隔离边界说明**：在 Polyrepo 模式下，本次涉及修改的目标仓库会创建独立 `git worktree` 与短期 `task/<id>` 分支；未涉及的兄弟仓库以符号链接透传，保证跨仓依赖与联调构建立即可用而无需重复拷贝数 GB 代码。DuoShip 会在创建工作区时记录所有兄弟仓库的基线 `HEAD` 提交，若执行端意外修改了非目标仓库或切换了其提交，`duoship worktree diff` 会自动高亮告警。
+## 为什么选 Antigravity + Codex 组合？
+
+DuoShip 的主力技术栈围绕 **Antigravity + OpenAI Codex CLI** 设计。选择这对组合，核心原因是两者的能力边界高度互补，单独用哪一方都有明显短板：
+
+| 协作角色 | 负责工具与默认配置 | 核心优势 | 单独使用时的局限 |
+| :--- | :--- | :--- | :--- |
+| **主控编排 & 独立盲审** | **Antigravity**（MCP 宿主 + 干净独立子代理） | 擅长产品拆解、交互状态机设计、跨仓库全局信息综合与硬边界制定；通过干净子代理只看真实 `git diff` 盲审，能敏锐抓出逻辑回归与体验漏洞。 | 如果让主控亲自扎进冗长的本地编译、反复改文件、跑测试循环里，很快会占满上下文，拖慢整体决策与把关质量。 |
+| **编码执行 & 实机验收** | **Codex CLI**（编码默认 `xhigh`，实机 QA 默认 `high`，自动跟随本机最新模型） | 在独立 Git Worktree 内持续自主改多文件、补单测、系统排错的执行力极强；配合 Playwright 与本机桌面自动化能力，在 macOS、Windows 和 Linux 虚拟机上跑真实端到端验收非常扎实。 | 缺少外部硬边界约束和跨模型独立盲审时，再强的编码模型也难免自审偏误，容易过度相信自己写的单测或忽略产品层面的交互割裂。 |
+
+**为什么「1 + 1 > 2」：**
+- **权责清晰不越位**：Antigravity 只定硬边界、审真实 Diff、做终审把关，不直接下场乱改业务代码；Codex 在隔离工作区里拥有充分的自主优化空间，发现需求与现有代码冲突时可直接发起 **`[CHALLENGE]`** 质疑。
+- **独立实机 QA 不假通过**：写完代码并通过独立盲审后，另起一轮干净的 Codex QA 会话用 Playwright / 真机按用例实测，强制产出结构化断言、PNG 截图和 3～8 秒交互录屏（WebM/GIF）。
+- **最多 2 轮熔断防死循环**：对抗返工硬限 `maxReviewRounds = 2`，两轮仍未收敛会自动挂起转入 **等你拍板**，不白烧 Token。
+
+如果你平时还习惯用其他命令行 Agent，DuoShip 也内置了声明式 `custom` 模板和 `registerAdapter()` 扩展口，详见 [适配器扩展指南](./docs/adapters.md)。
+
+---
+
+## 工作台实机界面
+
+### 1. 一体化任务详情：多阶段手风琴实时流 + 同屏拍板（绝不跳页）
+
+点击任意任务卡，在一个宽幅双栏面板里走完整个验收闭环：**左栏**按时间顺序完整保留 `立项 → 编码 R1 → 独立盲审 R1 → 编码 R2 → 独立盲审 R2 → 实机验收` 全部阶段，支持零闪烁增量推送与 Sticky Auto-Scroll（上滑看历史自动暂停，点「↓ 回到最新」恢复）；**右栏**只展示当前阶段合法的主操作按钮、内联多行修改意见框以及实机对比证据。
+
+<p align="center">
+  <img src="./docs/images/unified-approval-zh.png" alt="DuoShip 一体化任务审批面板 — 多轮时间线、唯一主按钮与 16:10 前后对比滑块" width="100%" />
+</p>
+
+### 2. 合并前一眼揪出跨端画面回归
+
+在详情页内直接切换各设备验收结果，拖动 **16:10 前后对比滑块**、播放真实操作录屏，或点开当前页灯箱（支持左右方向键翻页、点击缩放、`Esc` 关闭并归还焦点）；发现问题直接内联退回修复，或一键导出单文件离线 `report.html`。
+
+<p align="center">
+  <img src="./docs/images/qa-issue-compare-zh.png" alt="DuoShip 同页实机验收对比 — 直观暴露 Windows 11 深色模式 PDF 页眉对比度问题" width="100%" />
+</p>
+
+---
+
+## 核心特性
+
+- **清爽的四栏聚焦看板 + 列表与归档视图**：`待开始` · `AI 处理中`（卡片展示子阶段徽章、3 点微进度与实时步进）· `等你拍板` · `已上线`，支持时间/优先级筛选与一键归档。
+- **持久化多阶段时间线（`timeline.json` + 分类 SSE）**：完整保留多轮编码作业、盲审结论、过程截图与历史复测媒体；SSE 按 `job_delta`、`timeline_delta`、`board_changed` 分流做局部 DOM 增量更新，绝不闪白清空抽屉，也绝不丢失你在返工框里敲到一半的草稿。
+- **简洁视图与开发者模式随时切换**：默认隐藏繁琐 Git 术语；右上角点「开发者」即可展开真实多仓 Diff、提交哈希、工作区状态和编排指令。
+- **即改即存的精简模型配置**：Codex 默认自动追踪 `~/.codex/config.toml` 最新模型（编码 `xhigh` / 验收 `high`），点击顶栏模型胶囊修改立刻自动保存；Antigravity 角色直接沿用宿主当前模型。
+- **单仓 / 多仓 Git Worktree 隔离引擎**：目标仓库自动切短期 `task/<id>` 分支，未涉及的兄弟仓通过软链透传并监控基线 `HEAD` 漂移；强制「先过盲审再合入」且对主干/版本分支做脚本级硬保护。
+- **可选多机全对等网格**：单台电脑开箱即用；接入第二台 Mac、Windows 台式机或 Linux 虚拟机时，每台跑同一份代码，随时互为主控或带单机排队锁（FIFO）的真机验收节点。
 
 ---
 
@@ -35,100 +80,135 @@
 
 ```mermaid
 flowchart TB
-    Dev["开发者（任意对等电脑 / 手机经私有内网查看）"]
-    UI["DuoShip 本地 Web 工作台（看板 · GIF 测试矩阵 · 多机状态）"]
-    Board["文件即数据库（.duoship/board/tasks/*.md + project.json）<br/>一任务一文件走 Git 同步，多机并行零冲突"]
+    User["用户（任意对等电脑或私有内网浏览器）"]
+    UI["DuoShip 本地 Web 工作台（四栏看板 · 分阶段实时流 · 同页可视化验收 · 测试设备）"]
+    Store["文件即数据库（.duoship/board/tasks/*.md + artifacts/timeline.json）<br/>一任务一文件走 Git 同步，免装数据库"]
 
-    subgraph PeerA["当前主控节点（任意电脑随时切换）"]
-        Orch["主控与独立对抗审校<br/>（Antigravity / Claude Code / Cursor）"]
-        MCP["DuoShip MCP 服务"]
+    subgraph PeerA["当前主控节点（如主力 Mac）"]
+        Orch["Antigravity 主控与独立盲审子代理"]
+        MCP["DuoShip MCP 服务（stdio）"]
         WT["单仓 / 多仓 Worktree 隔离引擎"]
-        ExecA["本机执行适配器<br/>（Codex / Claude / Gemini / OpenCode / Custom）"]
+        ExecA["Codex CLI（编码执行与本机 Playwright 实机验收）"]
     end
 
-    subgraph PeerB["可选远端对等节点（局域网 / Tailscale / EasyTier / SSH）"]
+    subgraph PeerB["可选远端对等节点（局域网 / Tailscale / SSH）"]
         NodeB["DuoShip 节点守护进程（Bearer Token + 单机 FIFO 队列锁）"]
-        ExecB["远端执行 Agent + 真机 / 虚拟机<br/>（Windows GUI/COM · UTM · VMware · Parallels · Docker）"]
+        ExecB["Codex CLI + 真机 / 虚拟机（macOS · Windows · Linux）"]
     end
 
-    Dev --> Orch
-    Dev --> UI
-    UI <--> Board
+    User --> Orch
+    User --> UI
+    UI <--> Store
     Orch --> MCP
-    MCP --> Board
+    MCP --> Store
     MCP --> WT
     MCP --> ExecA
-    MCP -.Git 任务分支 + HTTP 拉回截图与 GIF.-> NodeB
+    MCP -.Git 任务分支 + HTTP 拉回截图与录屏.-> NodeB
     NodeB --> ExecB
 ```
 
 ---
 
-## ⚡ 30 秒快速上手（单机零门槛）
+## 零代码快速上手（不懂代码，复制三句话让 Agent 自动配通）
 
-**前置条件**：只需 `Git` + `Node.js 20+`（推荐 `22+`）+ **Codex CLI**（配合 **Antigravity** 或任意支持标准 MCP 的宿主；也可通过 `docs/adapters.md` 接入自定义 CLI）。无需数据库、无需 Docker、无需 Python。
+**前置条件**：`Git`、`Node.js 20+`（推荐 `22+`）、**Codex CLI** 以及 **Antigravity**（或任意标准 MCP 宿主）。零运行时依赖，无需数据库或 Docker。
 
-### 方式 A：Agent 全自动配置（推荐）
+你不需要背命令，也不需要手动改 JSON——直接把下面对应的自然语言复制发给你的 Agent 即可：
 
-```bash
-# 1. 一键安装内置 3 个 Skill 并注册 MCP
-node /path/to/duoship/bin/duoship.mjs install-skills --target all --with-mcp
+### 第 1 步：30 秒在主力电脑装好并打开工作台
 
-# 2. 在你的项目里打开 Antigravity / Claude Code / Cursor，说一句：
-#    “用 duoship-setup 帮我给当前项目配置 DuoShip（顺便探测我的测试命令和虚拟机）”
+在你的项目目录打开 **Antigravity**，直接发送：
 
-# 3. 启动中英双语本地工作台
-node /path/to/duoship/bin/duoship.mjs ui
+```text
+帮我把 https://github.com/LatoAndroid/duoship.git 拉到 ~/duoship，阅读里面的 duoship-setup Skill，自动探测我当前项目环境、安装 Skill 并注册 MCP、初始化 DuoShip 配置，然后启动本地工作台把访问链接发给我。
 ```
 
-### 方式 B：手动 CLI 配置
+### 第 2 步：一贴一复，打通第 2 台 / 多台设备（Mac Mini、Windows 台式机、Linux 虚拟机）
+
+想让另一台电脑一起帮忙跑构建或真机验收？对主力电脑的 Agent 说：
+
+```text
+请帮我启动本机的 DuoShip 对等节点，并生成一段可以直接发给另一台电脑（如 Mac Mini 或 Windows 电脑）的接入话术，方便我们在局域网或 Tailscale 下免手改配置直接联调。
+```
+
+1. 把主力电脑生成的那段话，直接复制发给第二台电脑上的 Agent（Antigravity / Codex）；
+2. 等第二台电脑自动装好并回复一段连接信息后，**原样粘回给主力电脑的 Agent**——它会自动写入 `~/.duoship/mesh.json` 并测试连通，你在工作台「测试设备」里看到绿灯在线就能直接派单！
+
+### 第 3 步：生成一个「统一管理链接」（电脑 / 平板 / 手机全端通用）
+
+不想记各个电脑的局域网 IP？对主力电脑的 Agent 说：
+
+```text
+请帮我用 Tailscale Serve 给本地 DuoShip 工作台生成一个仅限我自己设备访问的统一私有 HTTPS 管理链接（不要开公网 funnel），方便我在任何电脑和手机浏览器里打开同一个地址管理所有任务和设备。
+```
+
+完成后你会得到一个固定的专属私有链接（`https://<你的设备名>.<你的网络>.ts.net`）——**只有登录了你本人 Tailscale 账号的设备打得开**，在主力电脑、Mac Mini、Windows 或手机上收藏这一个地址，就能随时看实时流、拖对比滑块和点「确认上线」。
+
+<details>
+<summary><strong>开发者命令行方式（手动配置与免配置 Demo 预览）</strong></summary>
+
+#### 立即免配置预览交互演示
 
 ```bash
+git clone https://github.com/LatoAndroid/duoship.git
+cd duoship
+node bin/duoship.mjs ui --demo
+```
+
+浏览器打开 `http://127.0.0.1:4600`，即可体验四栏看板、多轮时间线、16:10 前后对比滑块和中英双语切换。
+
+#### 手动接入现有项目
+
+```bash
+# 1. 安装 DuoShip 内置 3 个流程 Skill 并自动注册 Antigravity MCP
+node /path/to/duoship/bin/duoship.mjs install-skills --target all --with-mcp --project-root /path/to/your-project
+
+# 2. 初始化项目配置
 cd /path/to/your-project
-duoship doctor                        # 探测 Git、Node、AI CLI 与本机虚拟机
-duoship init --executor codex         # 生成 .duoship/project.json、qa-matrix.json 与用例卡
-duoship ui --port 4600                # 打开 http://127.0.0.1:4600（右上角支持 中/EN 切换）
+node /path/to/duoship/bin/duoship.mjs doctor
+node /path/to/duoship/bin/duoship.mjs init --executor codex
+
+# 3. 启动本地双语工作台
+node /path/to/duoship/bin/duoship.mjs ui --port 4600
 ```
 
-想先免配置体验界面？直接启动内置演示模式：
+#### 手动启动第二台设备节点
+
 ```bash
-duoship ui --demo
+# 在另一台电脑执行（测桌面 GUI 应用时请在已登录桌面终端运行）
+node /path/to/duoship/bin/duoship.mjs node init --name qa-peer --bind-host 0.0.0.0 --port 4590 --tags macos,qa
+node /path/to/duoship/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root /path/to/your-project
 ```
-*(将 `src/ui/public/` 直接托管到 **GitHub Pages** 即可零后端运行交互式公开 Live Demo！)*
+
+</details>
 
 ---
 
-## 3 个内置通用 Skill
+## 多设备是如何自动同步的？
 
-| Skill | 适用端 | 核心能力 |
-| --- | --- | --- |
-| [`duoship-setup`](./skills/duoship-setup/SKILL.md) | 主控 Agent | 自动扫描单仓/多仓、验证命令、AI CLI 与本机虚拟机（UTM / VMware / Parallels / Docker 通用），安全备份并接入 MCP，生成项目配置与测试机一键接入指令。 |
-| [`duoship-orchestrator`](./skills/duoship-orchestrator/SKILL.md) | 主控 Agent | 全自动双 Agent 闭环：建看板卡 → 定硬合同 → 开独立 Worktree → 派执行端自主开发与 `[CHALLENGE]` 仲裁 → 独立干净子代理看真实 `git diff` 对抗评审（最多 2 轮熔断）→ 按改动风险智能路由真机测试 → 等你拍板一键合入。 |
-| [`duoship-qa-runner`](./skills/duoship-qa-runner/SKILL.md) | 执行/测试 Agent | 规范拉取 Git `task/<id>` 分支、按需调用宿主或虚拟机跑指定专项用例、录制 3～8 秒交互 GIF/WebM + 高清截图 + 真实断言，并输出标准 [`run-result.json` v1](./docs/schemas/run-result.schema.json)。 |
+- **代码与任务卡走 Git**：隔离 Worktree 自动推送短期 `task/<id>` 分支，任务看板是 `.duoship/board/tasks/<id>.md`（一任务一文件，无合并冲突）。
+- **远程派单与实时状态走点对点 HTTP**：带 64 位随机 Bearer Token 鉴权 + 单机 FIFO 串行排队锁，防止多任务抢占桌面焦点。
+- **截图与录屏自动拉回主控缓存**：远端测完后，`run-result.json`、PNG 和 WebM/GIF 会自动拉回主控本地缓存——对端之后休眠或关机，你依然可以随时在统一链接里看报告和拖滑块。
 
 ---
 
-## 进阶：多电脑全对等网格（每台随时可切主控）
+## 3 个内置核心 Skill
 
-想在公司和家里跨设备同步看报告、或者睡前发一个任务让 Windows 真机/Linux 虚拟机自动过夜测完？
+DuoShip 保持极简与克制，只内置双 Agent 流程运转必需的 3 个协议 Skill，不替用户预塞第三方开发/设计方法论 Skill（你在 Antigravity 或 Codex 里自己装的 Skill 会继续原生生效）：
 
-1. **在各台电脑的已登录真实桌面会话里初始化节点**（天然避开 Windows OpenSSH Session 0 桌面权限限制）：
-   ```bash
-   duoship node init --name win-pc --bind-host <局域网或Tailscale内网IP> --adapter codex
-   duoship node start --host <局域网或Tailscale内网IP> --port 4590
-   ```
-2. **在每台电脑家目录配置 `~/.duoship/mesh.json`**（`600` 权限，**绝不入 Git**），把 `self` 填成当前电脑名。
-3. **随时切换主控**：坐到哪台电脑前 `git pull` + `duoship ui`，那台就是主控，其他在线机器自动作为带单机排队锁的远端节点响应派测。
-
-> **安全边界提醒**：私有商业产品的真机截图与 GIF 切勿挂到公开 GitHub Pages。跨设备（含公司 ↔ 家里 ↔ 手机）实时看工作台与点合入，推荐使用 **Tailscale Serve**（纯个人账号私有加密网，切勿用 `funnel`），或 EasyTier / ZeroTier / SSH 隧道。需要离线存档或分享给团队时，在工作台点击 **导出单文件 `report.html`** 即可。
+| Skill | 适用角色 | 职责说明 |
+| :--- | :--- | :--- |
+| [`duoship-setup`](./skills/duoship-setup/SKILL.md) | 主控 Agent | 扫描单仓/多仓结构、测试脚本、Codex CLI 与本机虚拟机（UTM / VMware / Parallels / Docker），自动生成 `.duoship/` 配置。 |
+| [`duoship-orchestrator`](./skills/duoship-orchestrator/SKILL.md) | 主控 Agent | 驱动完整闭环：建看板卡 → 写硬边界合同 → 开独立 Worktree → 派 Codex 编码与 `[CHALLENGE]` 仲裁 → 独立干净子代理审真实 `git diff`（限 2 轮）→ 派实机 QA → 绑定提交安全合入。 |
+| [`duoship-qa-runner`](./skills/duoship-qa-runner/SKILL.md) | QA 执行器 | 切到 `task/<id>` 分支，在 Playwright 或真机/虚拟机上按用例实测，杜绝假通过，采集 PNG 截图与 3～8 秒 WebM/GIF 录屏并输出 [`run-result.json` v1](./docs/schemas/run-result.schema.json)。 |
 
 ---
 
 ## 详细文档与开源实战 Demo
 
-- [开源可运行实战 Demo：NoteCraft Studio](./examples/notecraft-demo/README.md) — 自带真实深色模式 PDF 对比度 Bug 与单元测试，可直接用来跑通 DuoShip 全流程
-- [完整手动配置与模型管理指南（中文）](./docs/configuration.zh-CN.md) | [Manual Configuration (EN)](./docs/configuration.md)
-- [适配器支持策略与社区扩展指南](./docs/adapters.md)
+- [可运行实战 Demo：NoteCraft Studio](./examples/notecraft-demo/README.md) — 自带可复现深色模式 PDF 对比度 Bug 与单元测试，可直接拿来跑通 DuoShip 全流程
+- [手动配置与模型管理指南（中文）](./docs/configuration.zh-CN.md) | [Configuration Reference (EN)](./docs/configuration.md)
+- [主力组合与自定义 CLI 适配器扩展指南](./docs/adapters.md)
 - [QA 报告 `run-result.json` v1 Schema](./docs/schemas/run-result.schema.json)
 
 ## 开源协议
