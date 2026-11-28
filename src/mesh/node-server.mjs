@@ -140,7 +140,7 @@ export function createPeerNodeServer({
   stateDir = path.join(getHomeStateDir(), "node-jobs"),
 } = {}) {
   if (mode === "relay" && !isLoopback(host)) throw new Error("A relay peer node must listen on loopback.");
-  if (host === "[::1]") host = "::1";
+  host = host.replace(/^\[(.+)\]$/, "$1");
   const resolvedToken =
     (token && token.trim()) ||
     (process.env.DUOSHIP_NODE_TOKEN && process.env.DUOSHIP_NODE_TOKEN.trim()) ||

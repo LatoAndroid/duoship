@@ -1920,6 +1920,53 @@ test("mode show 和 set 保留其余模式设置，并支持环境覆盖", (t) =
   assert.equal(cli(["show"]).stdout.trim(), "relay");
 });
 
+test("设备健康检查忽略非数组字段并过滤无效标签和虚拟机名称", async (t) => {
+  const { project, home } = artifactFixture(t);
+  writeJson(path.join(home, "mesh.json"), { modes: { lan: { peers: {
+    peer: { url: "http://peer.invalid", tags: ["configured"] },
+  } } } });
+  let health = { tags: "bad-tags", vms: { name: "bad-vm" } };
+  t.mock.method(globalThis, "fetch", async () => Response.json(health));
+  const mesh = createMeshClient(project, { mode: "lan" });
+  const lists = async () => {
+    const { tags, vms, online } = (await mesh.listNodes()).nodes[1];
+    assert.equal(online, true);
+    return { tags, vms };
+  };
+  assert.deepEqual(await lists(), { tags: ["configured"], vms: [] });
+  health = { tags: ["qa", true, { name: "bad-tag" }], vms: [null, "Windows", 42] };
+  assert.deepEqual(await lists(), { tags: ["qa"], vms: ["Windows"] });
+});
+
+test("中继的作业与文件操作拒绝空 peer ID，不发送发现请求", async (t) => {
+  const { project } = artifactFixture(t);
+  createBoardTask(project, { id: "sample-capture", title: "Capture", taskKind: "artifact" });
+  t.mock.method(http, "request", () => assert.fail("Invalid peer IDs must not reach the relay"));
+  const relayConfig = { relay: "http://127.0.0.1:1", bridgeToken: "fixture-bridge-token-at-least-24" };
+  const mesh = createMeshClient(project, { mode: "relay", relayConfig });
+  const calls = [
+    () => mesh.pullRemoteCapture(null, "sample-capture"),
+    () => mesh.pullRemoteArtifacts(null, "sample-task", "target"),
+    () => mesh.startJob({ target: null }),
+  ];
+  const results = await Promise.allSettled(calls.map((call) => call()));
+  for (const result of results) {
+    assert.equal(result.status, "rejected");
+    assert.match(result.reason.message, /Invalid relay peer ID/);
+  }
+  assert.equal(http.request.mock.callCount(), 0);
+});
+
+test("peer 节点监听未带方括号的 IPv6 地址", async (t) => {
+  const { project } = artifactFixture(t);
+  const node = createPeerNodeServer({ host: "[fd00::10]", token: "fixture-node-token-at-least-24", projectRoot: project });
+  t.mock.method(node.server, "listen", (_port, host, ready) => {
+    assert.equal(host, "fd00::10");
+    ready();
+  });
+  assert.deepEqual(await node.start(), { host: "fd00::10", port: 4590 });
+});
+
 test("node init 仅探测所选网段，中继初始化和启动只使用回环", (t) => {
   const { root, project, home } = artifactFixture(t);
   const lan = { family: 4, address: "172.31.0.10" };

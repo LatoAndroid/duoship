@@ -56,6 +56,10 @@ function publicHealth(health) {
     result.vmRuntimes = result.vmRuntimes.filter((entry) => entry && typeof entry === "object")
       .map(({ type, bin, available, vms }) => ({ type, bin, available, vms }));
   }
+  for (const key of ["tags", "vms"]) {
+    if (Array.isArray(result[key])) result[key] = result[key].filter((entry) => typeof entry === "string");
+    else delete result[key];
+  }
   return result;
 }
 
@@ -163,15 +167,15 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
   }
 
   async function peerFetch(peerName, endpoint, {
-    method = "GET", body, timeoutMs = 15000, download, connection = getConnection(), routeMode,
+    method = "GET", body, timeoutMs = 15000, download, connection = getConnection(), routeMode, discovery = false,
   } = {}) {
     requireRemote(connection, routeMode);
     const { mode, peers } = connection;
-    const cfg = Object.hasOwn(peers, peerName) ? peers[peerName] : null;
+    const cfg = mode !== "relay" && Object.hasOwn(peers, peerName) ? peers[peerName] : null;
     if (mode !== "relay" && !cfg?.url) {
       throw new Error(`Peer "${peerName}" is not configured for the active connection mode.`);
     }
-    if (mode === "relay" && peerName !== null && !isPeerId(peerName)) throw new Error("Invalid relay peer ID.");
+    if (mode === "relay" && !discovery && !isPeerId(peerName)) throw new Error("Invalid relay peer ID.");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -182,7 +186,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
       let response;
       if (mode === "relay") {
         connection.relay ??= getRelayTransport();
-        response = await relayRequest(connection.relay, peerName === null ? "" : `/${peerName}${endpoint}`, {
+        response = await relayRequest(connection.relay, discovery ? "" : `/${peerName}${endpoint}`, {
           method, headers, payload, signal: controller.signal,
         });
       } else {
@@ -197,7 +201,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
       }
       const { status, length, stream } = response;
       const ok = status >= 200 && status < 300;
-      const source = peerName === null ? "Relay" : `Peer ${peerName}`;
+      const source = discovery ? "Relay" : `Peer ${peerName}`;
       if (download) {
         if (!ok || !stream) {
           stream?.destroy();
@@ -294,7 +298,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
           return { ...result, transport: { code: "relay_config", error: "Configure relay-client.json to connect to the relay." } };
         }
         try {
-          const discovery = await peerFetch(null, "", { connection, timeoutMs: 3500 });
+          const discovery = await peerFetch(undefined, "", { connection, timeoutMs: 3500, discovery: true });
           if (!Array.isArray(discovery.peers)) throw new Error("Invalid relay peer list.");
           entries = discovery.peers.filter((peer) => isPeerId(peer?.id));
         } catch {
@@ -334,8 +338,8 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
     }) {
       const liveCfg = loadProjectConfig(projectRoot);
       const connection = getConnection();
-      const local = !target || target === "local" || target === "self" ||
-        (connection.mode !== "relay" && target === connection.self);
+      const local = target === "" || target === "local" || target === "self" ||
+        (connection.mode !== "relay" && (!target || target === connection.self));
       if (!local) requireRemote(connection);
       const effectiveRole = role || (local ? "executor" : "qaRunner");
       const roleProfile = getRoleAgentProfile(liveCfg, effectiveRole);

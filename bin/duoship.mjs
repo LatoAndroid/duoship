@@ -441,8 +441,11 @@ function writeNodeLauncher(homeDir, args) {
 
 async function cmdNode(projectRoot, subArgs, flags) {
   const action = subArgs[0];
+  const attach = action === "start" && ["relay", "relay-config", "peer-token", "peer-token-stdin"]
+    .some((flag) => flags[flag] !== undefined);
+  if (attach && flags.mode !== undefined && flags.mode !== "relay") throw new Error("Relay flags require --mode relay.");
   const mesh = loadMeshConfig();
-  const mode = connectionMode(mesh, flags.mode);
+  const mode = connectionMode(mesh, attach ? "relay" : flags.mode);
   const loopbackOnly = mode === "relay" || mode === "local";
   const adapter = String(flags.adapter || "codex");
   const port = Number(flags.port ?? (mode === "relay" ? 0 : 4590));
@@ -502,7 +505,8 @@ async function cmdNode(projectRoot, subArgs, flags) {
   if (action === "start") {
     const fromMode = meshPeers(mesh, mode);
     const saved = Object.hasOwn(fromMode, mesh.self) && fromMode[mesh.self]?.url;
-    const host = String(flags.host ?? (mode !== "legacy" && saved ? new URL(saved).hostname : "127.0.0.1"));
+    const host = String(flags.host ?? (mode !== "legacy" && saved
+      ? new URL(saved).hostname.replace(/^\[(.+)\]$/, "$1") : "127.0.0.1"));
     const boundPort = flags.port === undefined && mode !== "legacy" && saved ? Number(new URL(saved).port || 80) : port;
     const sandbox = String(flags.sandbox || "workspace-write");
     if (loopbackOnly && !isLoopback(host)) throw new Error("This connection mode requires a loopback node address.");
@@ -510,7 +514,9 @@ async function cmdNode(projectRoot, subArgs, flags) {
       console.warn("[duoship-node] The node listens on a network interface. Use it on a trusted network and keep its token private.");
     }
     const tokenFile = typeof flags["token-file"] === "string" ? flags["token-file"] : getNodeTokenPath();
-    const relayPeer = mode === "relay" ? relayPeerOptions() : null;
+    const relayPeer = mode === "relay" ? relayPeerOptions(flags, {
+      token: await readSecretOption(flags, "peer-token", 4096),
+    }) : null;
     const nodeToken = relayPeer ? process.env.DUOSHIP_NODE_TOKEN?.trim() || ensureNodeToken(tokenFile) : undefined;
     const srv = createPeerNodeServer({
       mode, host, port: boundPort, token: nodeToken, tokenFile, projectRoot, defaultAdapter: adapter, defaultSandbox: sandbox,
@@ -687,7 +693,10 @@ async function main() {
     const demo = Boolean(flags.demo);
     const token = typeof flags.token === "string" ? flags.token : "";
     const attach = flags.relay !== undefined || flags["relay-config"] !== undefined || flags["bridge-token"] !== undefined;
-    const mode = attach ? "relay" : connectionMode(loadMeshConfig(), flags.mode);
+    if (demo && (attach || flags.mode === "relay")) throw new Error("--demo cannot be combined with relay options.");
+    if (attach && flags.mode !== undefined && flags.mode !== "relay") throw new Error("Relay flags require --mode relay.");
+    if (demo && flags.mode !== undefined) validateConnectionMode(flags.mode);
+    const mode = demo ? "local" : attach ? "relay" : connectionMode(loadMeshConfig(), flags.mode);
     let relayConfig;
     if (mode === "relay") {
       if (!isLoopback(host)) throw new Error("A Workbench in relay mode must listen on loopback.");
@@ -695,7 +704,8 @@ async function main() {
         relayConfig = bridgeOptions(flags, true);
       } catch (error) {
         if (attach) throw error;
-        console.warn("[duoship-ui] Configure relay-client.json and restart to connect to the relay.");
+        const details = error.code === "ENOENT" ? "" : ` ${error.message}`;
+        console.warn("[duoship-ui] Configure relay-client.json and restart to connect to the relay." + details);
       }
     }
     const srv = await startUiServer({ projectRoot, host, port, demo, token, mode, relayConfig });

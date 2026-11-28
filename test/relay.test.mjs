@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto, { randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -13,13 +13,13 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
 import { createBoardTask, getBoardTask } from "../src/core/board.mjs";
-import { writeJson } from "../src/core/config.mjs";
+import { writeJson, writeJsonAtomic } from "../src/core/config.mjs";
 import { computeManifestDigest, loadDeliverables, MAX_CAPTURE_FILE_BYTES, registerDeliverables, resolveArtifactDir, verifyDeliverablesIntegrity } from "../src/core/deliverables.mjs";
 import { MAX_REMOTE_ARTIFACT_BYTES } from "../src/mesh/file-transfer.mjs";
 import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { createPeerNodeServer, startPeerNodeServer } from "../src/mesh/node-server.mjs";
 import { startBridge, startPeerBridge } from "../src/relay/bridge-client.mjs";
-import { relayOptions } from "../src/relay/config.mjs";
+import { relayOptions, relayPeerOptions } from "../src/relay/config.mjs";
 import { normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
 import { createRelayServer, startRelayServer } from "../src/relay/relay-server.mjs";
 import { createUiServer, startUiServer } from "../src/ui/server.mjs";
@@ -233,6 +233,212 @@ function relayConfigFixture(t) {
 function assertSecretFree(result, ...secrets) {
   for (const secret of secrets) assert.ok(!(result.stdout + result.stderr).includes(secret));
 }
+
+function connectionCli(t) {
+  const dir = tempDir(t);
+  const home = path.join(dir, "home");
+  const env = { ...cleanEnv, DUOSHIP_HOME: home };
+  const args = (argv, setup = "") => [
+    ...(setup ? ["--import", `data:text/javascript;base64,${Buffer.from(setup).toString("base64")}`] : []),
+    "bin/duoship.mjs", ...argv, "--project-root", dir,
+  ];
+  return {
+    dir, home, env, args,
+    run(argv, setup) {
+      return spawnSync(process.execPath, args(argv, setup), { encoding: "utf8", env, timeout: 5000 });
+    },
+  };
+}
+
+// 模拟监听地址，保留真实的 CLI 启动流程。子进程可以用内存 socket 完成中继握手。
+function mockCliListen(host, port, { stopAfterListen = false } = {}) {
+  return `
+    import assert from "node:assert/strict";
+    import net from "node:net";
+    net.Server.prototype.listen = function (port, host, ready) {
+      assert.deepEqual([host, port], ${JSON.stringify([host, port])});
+      this.address = () => ({ port: port || 61099 });
+      process.nextTick(ready);
+      ${stopAfterListen ? 'setImmediate(() => process.emit("SIGTERM"));' : ""}
+      return this;
+    };
+  `;
+}
+
+test("ui --demo 在保存的中继模式下保留正在运行的工作台桥接", async (t) => {
+  const { home, run } = connectionCli(t);
+  const net = testNetwork(t);
+  const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken });
+  let connections = 0;
+  relay.server.prependListener("request", (req) => {
+    if (req.url === "/_bridge/connect") connections += 1;
+  });
+  const states = [];
+  const bridge = startBridge({ relay: relay.url, bridgeToken, onStatus: (status) => states.push(status) });
+  t.after(async () => {
+    await bridge.stop();
+    net.close();
+    await relay.stop();
+  });
+  await until(() => states.includes("connected"));
+  writeJson(path.join(home, "mesh.json"), { mode: "relay" });
+  writeJsonAtomic(path.join(home, "relay-client.json"), { relay: relay.url, bridgeToken });
+
+  const result = run(["ui", "--demo", "--port", "0"], mockCliListen("127.0.0.1", 0) + `
+    import http from "node:http";
+    http.request = () => { console.error("Unexpected relay request from demo"); process.exit(2); };
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /DEMO mode/);
+  assert.equal(result.stderr, "");
+  assert.equal(connections, 1);
+  assert.deepEqual(states, ["connected"]);
+  assert.equal((await net.request(relay.url + "/healthz")).json().bridgeConnected, true);
+});
+
+test("ui 拒绝中继选项冲突并显示无效私密配置的原因", (t) => {
+  const { home, run } = connectionCli(t);
+  writeJson(path.join(home, "mesh.json"), { mode: "relay" });
+  const options = [["--relay", "https://relay.example.invalid"], ["--relay-config"], ["--bridge-token", bridgeToken]];
+  for (const flags of [...options, ["--mode", "relay"]]) {
+    const result = run(["ui", "--demo", ...flags]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /--demo.*relay/i);
+    assertSecretFree(result, bridgeToken);
+  }
+  for (const flags of options) {
+    const result = run(["ui", "--mode", "lan", ...flags]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /Relay flags require --mode relay/);
+  }
+
+  const file = path.join(home, "relay-client.json");
+  const start = () => run(["ui", "--port", "0"], mockCliListen("127.0.0.1", 0, { stopAfterListen: true }));
+  const missing = start();
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.match(missing.stderr, /Configure relay-client\.json and restart to connect to the relay\.\s*$/);
+  const warns = (message) => {
+    const result = start();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, message);
+    assertSecretFree(result, bridgeToken);
+  };
+  fs.writeFileSync(file, "{", { mode: 0o600 });
+  warns(/Relay config must contain a JSON object/);
+  writeJsonAtomic(file, { relay: "http://relay.example.invalid", bridgeToken });
+  warns(/A remote relay URL must use HTTPS/);
+  if (process.platform !== "win32") {
+    fs.chmodSync(file, 0o644);
+    warns(/regular private file \(chmod 600\)/);
+  }
+});
+
+test("relay peer 设置按命令行、环境、私密配置文件的顺序解析", (t) => {
+  const { dir, home } = connectionCli(t);
+  const keys = ["DUOSHIP_HOME", "DUOSHIP_RELAY_URL", "DUOSHIP_PEER_ID", "DUOSHIP_PEER_TOKEN"];
+  const previous = keys.map((key) => process.env[key]);
+  const setEnv = (values) => keys.forEach((key, index) => {
+    if (values[index] === undefined) delete process.env[key];
+    else process.env[key] = values[index];
+  });
+  t.after(() => setEnv(previous));
+  const defaults = { relay: "https://file.example.invalid", peerId: "file", peerToken: randomUUID() };
+  const env = { relay: "https://env.example.invalid", peerId: "env", peerToken: randomUUID() };
+  const cli = { relay: "https://cli.example.invalid", peerId: "cli", peerToken: randomUUID() };
+  const file = path.join(dir, "custom.json");
+  setEnv([home]);
+  writeJsonAtomic(file, defaults);
+  writeJsonAtomic(path.join(home, "relay-peer.json"), { ...defaults, peerId: "default" });
+  assert.deepEqual(relayPeerOptions({ "relay-config": file }), defaults);
+  assert.deepEqual(relayPeerOptions({ "relay-config": true }), { ...defaults, peerId: "default" });
+  setEnv([home, env.relay, env.peerId, env.peerToken]);
+  assert.deepEqual(relayPeerOptions({ "relay-config": file }), env);
+  assert.deepEqual(relayPeerOptions({ "relay-config": file, relay: cli.relay, "peer-id": cli.peerId }, { token: cli.peerToken }), cli);
+  fs.rmSync(path.join(home, "relay-peer.json"));
+  assert.deepEqual(relayPeerOptions(), env);
+  assert.throws(() => relayPeerOptions({ "relay-config": true }), { code: "ENOENT" });
+  assert.throws(() => relayPeerOptions({ "relay-config": [file, file] }), /single path/);
+  if (process.platform !== "win32") {
+    fs.chmodSync(file, 0o644);
+    assert.throws(() => relayPeerOptions({ "relay-config": file }), /regular private file/);
+  }
+});
+
+test("node start 拒绝非中继模式与中继选项混用，并解析保存的 IPv6 地址", (t) => {
+  const { home, run } = connectionCli(t);
+  for (const flags of [["--relay", "https://relay.example.invalid"], ["--relay-config"],
+    ["--peer-token", randomUUID()], ["--peer-token-stdin"]]) {
+    const conflict = run(["node", "start", "--mode", "tailscale", ...flags]);
+    assert.equal(conflict.status, 1, conflict.stderr);
+    assert.match(conflict.stderr, /Relay flags require --mode relay/);
+    const implicit = run(["node", "start", "--host", "0.0.0.0", ...flags]);
+    assert.equal(implicit.status, 1, implicit.stderr);
+    assert.match(implicit.stderr, /requires a loopback node address/);
+  }
+  writeJson(path.join(home, "mesh.json"), {
+    mode: "lan", self: "peer", modes: { lan: { peers: { peer: { url: "http://[fd00::10]:4598" } } } },
+  });
+  fs.writeFileSync(path.join(home, "node.token"), randomUUID(), { mode: 0o600 });
+  const ipv6 = run(["node", "start", "--token-file", path.join(home, "node.token")], mockCliListen("fd00::10", 4598));
+  assert.equal(ipv6.status, 0, ipv6.stderr);
+  assert.match(ipv6.stdout, /Listening on http:\/\/\[fd00::10\]:4598/);
+});
+
+test("node start --mode relay 读取命令行凭据、连接中继并在 SIGTERM 后退出", { timeout: 12_000 }, async (t) => {
+  const { dir, env, args } = connectionCli(t);
+  const peerId = "cli-peer";
+  const peerToken = randomUUID();
+  const config = { ...account, bridgeToken, peers: { [peerId]: { peerToken } }, basePath: prefix };
+  const net = testNetwork(t);
+  const relay = await net.listen(startRelayServer, createRelayServer, config);
+  t.after(async () => {
+    net.close();
+    await relay.stop();
+  });
+  const file = path.join(dir, "custom.json");
+  writeJsonAtomic(file, { relay: relay.url + prefix, peerId: "file-peer", peerToken: randomUUID() });
+  const tcp = relay.server.listening;
+  const windows = process.platform === "win32";
+  let setup = tcp ? "" : mockCliListen("127.0.0.1", 0) + `
+    import http from "node:http";
+    import { Duplex } from "node:stream";
+    import { createRelayServer } from ${JSON.stringify(new URL("../src/relay/relay-server.mjs", import.meta.url).href)};
+    const { server } = createRelayServer(${JSON.stringify(config)});
+    ${socketPair.toString()}
+    http.Agent.prototype.createConnection = (options) => {
+      assert.equal(Number(options.port), ${relay.port});
+      return socketPair(server);
+    };
+  `;
+  // Windows 发送 SIGTERM 会直接结束进程，用 IPC 触发同一个退出处理器。
+  if (windows) setup += `process.once("message", () => { process.disconnect(); process.emit("SIGTERM"); });`;
+  const child = spawn(process.execPath, args(["node", "start", "--mode", "relay", "--relay-config", file, "--peer-token-stdin"], setup), {
+    env: { ...env, DUOSHIP_PEER_ID: peerId, DUOSHIP_PEER_TOKEN: randomUUID() },
+    stdio: windows ? ["pipe", "pipe", "pipe", "ipc"] : "pipe",
+  });
+  const exit = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exit;
+  });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  child.stdin.end(peerToken + "\n");
+  await until(() => stdout.includes("[duoship-peer] Connected to relay.") || child.exitCode !== null || child.signalCode !== null);
+  assert.match(stdout, /\[duoship-peer\] Connected to relay\./, stderr);
+  assert.match(stdout, /Listening on http:\/\/127\.0\.0\.1:\d+/);
+  const online = async () => (await net.request(relay.url + prefix + "/_bridge/peers", { headers: bridgeAuth })).json().peers[0].online;
+  if (tcp) assert.equal(await online(), true);
+  if (windows) child.send("SIGTERM");
+  else assert.equal(child.kill("SIGTERM"), true);
+  assert.deepEqual(await exit, { code: 0, signal: null });
+  if (tcp) await until(async () => !(await online()));
+  assertSecretFree({ stdout, stderr }, peerToken);
+});
 
 test("relay peer CLI 私密注册、更新及轮换凭据，删除最后一项后保留原配置形状", (t) => {
   const { cli, read, write, assertPrivate } = relayConfigFixture(t);

@@ -258,16 +258,22 @@ export function relayOptions(flags) {
   };
 }
 
-export function bridgeOptions(flags, localUi = false) {
-  const configFlag = flags["relay-config"];
+function clientConfigPath(configFlag, defaultFile) {
   if (configFlag !== undefined && configFlag !== true && typeof configFlag !== "string") {
     throw new Error("Pass a single path to --relay-config.");
   }
-  const file = typeof configFlag === "string" && configFlag ? path.resolve(configFlag)
-    : path.join(getHomeStateDir(), "relay-client.json");
-  const config = loadPrivateConfig(file, configFlag !== undefined);
-  const relay = option(flags.relay, "DUOSHIP_RELAY_URL", config.relay ?? config.relayUrl);
-  const bridgeToken = option(flags["bridge-token"], "DUOSHIP_BRIDGE_TOKEN", config.bridgeToken);
+  return typeof configFlag === "string" && configFlag ? path.resolve(configFlag) : defaultFile;
+}
+
+export function bridgeOptions(flags, localUi = false) {
+  const configFlag = flags["relay-config"];
+  const file = clientConfigPath(configFlag, path.join(getHomeStateDir(), "relay-client.json"));
+  const relayOverride = option(flags.relay, "DUOSHIP_RELAY_URL");
+  const tokenOverride = option(flags["bridge-token"], "DUOSHIP_BRIDGE_TOKEN");
+  const config = loadPrivateConfig(file, configFlag !== undefined ||
+    (localUi && relayOverride === undefined && tokenOverride === undefined));
+  const relay = relayOverride ?? config.relay ?? config.relayUrl;
+  const bridgeToken = tokenOverride ?? config.bridgeToken;
   const target = localUi ? undefined : flags.target ?? config.target;
   const name = localUi ? config.name : flags.name ?? config.name;
   checkBridgeToken(bridgeToken);
@@ -279,15 +285,16 @@ export function bridgeOptions(flags, localUi = false) {
 }
 
 export function relayPeerOptions(flags = {}, { token, initialize = false } = {}) {
-  const file = path.join(getHomeStateDir(), "relay-peer.json");
-  const config = loadPrivateConfig(file, !initialize);
-  const relay = flags.relay ?? config.relay;
-  const peerId = flags["peer-id"] ?? flags.name ?? config.peerId;
-  const peerToken = token ?? config.peerToken;
+  const configFlag = flags["relay-config"];
+  const defaultFile = path.join(getHomeStateDir(), "relay-peer.json");
+  const config = loadPrivateConfig(clientConfigPath(configFlag, defaultFile), configFlag !== undefined);
+  const relay = option(flags.relay, "DUOSHIP_RELAY_URL", config.relay);
+  const peerId = option(flags["peer-id"] ?? flags.name, "DUOSHIP_PEER_ID", config.peerId);
+  const peerToken = option(token, "DUOSHIP_PEER_TOKEN", config.peerToken);
   relayEndpoint(relay);
   checkPeerId(peerId);
   checkPeerToken(peerToken);
   const options = { relay, peerId, peerToken };
-  if (initialize) saveRelayConfig(file, options, true);
+  if (initialize) saveRelayConfig(defaultFile, options, true);
   return options;
 }
