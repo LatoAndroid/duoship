@@ -45,6 +45,9 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
   const deletion = $("flow-delete-modal");
   const deleteError = $("flow-delete-error");
   let draft, mode, editingId, deleting, peerIds = [];
+  let draftJson;
+  let failureTargets;
+  const suspendedLoops = new WeakMap();
   let saving = false;
   let rendered;
 
@@ -90,7 +93,43 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
   }
 
   function writeJson() {
-    json.value = JSON.stringify(draft, null, 2);
+    draftJson = json.value = JSON.stringify(draft, null, 2);
+  }
+
+  function setDraft(value) {
+    draft = value;
+    failureTargets = new WeakMap();
+    const earlierById = new Map();
+    for (const step of draft.steps) {
+      const target = earlierById.get(step.onFail);
+      if (target) failureTargets.set(step, target);
+      if (typeof step.id === "string" && step.id && !earlierById.has(step.id)) earlierById.set(step.id, step);
+    }
+  }
+
+  function syncFailureLinks() {
+    const earlier = new Set();
+    for (const step of draft.steps) {
+      const target = failureTargets.get(step);
+      if (target && !earlier.has(target)) {
+        failureTargets.delete(step);
+        suspendedLoops.delete(step);
+        delete step.onFail;
+        delete step.maxLoops;
+      } else if (target && !target.id) {
+        // 清空 ID 时暂存回跳次数，重填后恢复同一条链接。
+        delete step.onFail;
+        if (Object.hasOwn(step, "maxLoops")) suspendedLoops.set(step, step.maxLoops);
+        delete step.maxLoops;
+      } else if (target) {
+        step.onFail = target.id;
+        if (suspendedLoops.has(step)) {
+          step.maxLoops = suspendedLoops.get(step);
+          suspendedLoops.delete(step);
+        }
+      }
+      earlier.add(step);
+    }
   }
 
   function primitive(value) {
@@ -113,12 +152,12 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
     if (settings.readOnly) input.readOnly = true;
     if (settings.list) input.setAttribute("list", settings.list);
     input.value = primitive(object[key] ?? settings.fallback);
+    if (settings.selectedIndex !== undefined) input.selectedIndex = settings.selectedIndex;
     input.addEventListener("input", () => {
-      const old = object[key];
       const value = settings.type === "number" ? input.valueAsNumber : input.value;
       if ((input.value === "" && !settings.required) || Number.isNaN(value)) delete object[key];
       else object[key] = value;
-      if (settings.changed) settings.changed(old, object[key]);
+      settings.changed?.(object[key], input);
       if (!error.hidden) showError(error);
       writeJson();
     });
@@ -175,13 +214,8 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
             [draft.steps[index], draft.steps[other]] = [draft.steps[other], draft.steps[index]];
           } else {
             draft.steps.splice(index, 1);
-            for (const later of draft.steps) {
-              if (later.onFail === step.id) {
-                delete later.onFail;
-                delete later.maxLoops;
-              }
-            }
           }
+          syncFailureLinks();
           writeJson();
           renderVisual({ step, action: key });
         });
@@ -189,11 +223,10 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
       }
       header.append(title, actions);
       const values = element("div", "flow-fields");
+      const targets = draft.steps.slice(0, index).filter((earlier) => typeof earlier.id === "string" && earlier.id);
+      const targetIndex = targets.indexOf(failureTargets.get(step));
       values.append(
-        field(step, "id", "flows.stepId", { required: true, limit: 32, refresh: true, step, changed(old, id) {
-          if (!old) return;
-          for (const later of draft.steps.slice(index + 1)) if (later.onFail === old) later.onFail = id;
-        } }),
+        field(step, "id", "flows.stepId", { required: true, limit: 32, refresh: true, step, changed: syncFailureLinks }),
         field(step, "kind", "flows.kind", { options: Object.keys(FLOW_PHASE_BY_KIND)
           .map((kind) => [kind, t(`flows.kind.${kind}`)]), refresh: true, step, changed() {
           if (step.kind !== "human_gate") delete step.action;
@@ -203,10 +236,20 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
         field(step, "titleZh", "flows.stepTitleZh", { limit: 80 }),
         field(step, "actor", "flows.actor", { list: actors.id, limit: 48 }),
         field(step, "target", "flows.target", { list: targets.id, hint: "flows.target.hint" }),
-        field(step, "onFail", "flows.onFail", { options: [["", t("flows.none")], ...draft.steps.slice(0, index)
-          .filter((earlier) => typeof earlier.id === "string" && earlier.id)
-          .map((earlier) => [earlier.id, primitive(flowLabel(earlier, "title", isZh())) || earlier.id])],
-          refresh: true, step, changed() { if (!step.onFail) delete step.maxLoops; } }),
+        field(step, "onFail", "flows.onFail", { options: [["", t("flows.none")],
+          ...targets.map((earlier) => [earlier.id, primitive(flowLabel(earlier, "title", isZh())) || earlier.id])],
+          selectedIndex: targetIndex < 0 ? undefined : targetIndex + 1,
+          refresh: true, step, changed(value, input) {
+            const target = targets[input.selectedIndex - 1];
+            if (target) {
+              failureTargets.set(step, target);
+              syncFailureLinks();
+            } else {
+              failureTargets.delete(step);
+              suspendedLoops.delete(step);
+              if (!value) delete step.maxLoops;
+            }
+          } }),
       );
       if (step.onFail) values.append(field(step, "maxLoops", "flows.maxLoops", { type: "number", fallback: 2 }));
       if (step.kind === "human_gate") values.append(field(step, "action", "flows.action", {
@@ -225,7 +268,7 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
         field(step, "instructions", "flows.instructions", { multiline: true, limit: 2000 }),
         field(step, "instructionsZh", "flows.instructionsZh", { multiline: true, limit: 2000 }),
         field(step, "allowChallenge", "flows.challenge", { options: optional([["true", t("flows.yes")], ["false", t("flows.no")]]),
-          changed(_, value) { if (value !== undefined) step.allowChallenge = value === "true"; } }),
+          changed(value) { if (value !== undefined) step.allowChallenge = value === "true"; } }),
       );
       details.append(element("summary", "", t("flows.advanced")), settings);
       row.append(header, values, details);
@@ -253,8 +296,10 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
   }
 
   function readJson() {
+    if (json.value === draftJson) return true;
     try {
-      draft = readFlowDraft(json.value);
+      setDraft(readFlowDraft(json.value));
+      draftJson = json.value;
       return true;
     } catch (problem) {
       showError(error, t(problem.message));
@@ -282,7 +327,7 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
   }
 
   function open(raw, title, id = "") {
-    draft = raw;
+    setDraft(raw);
     editingId = id;
     mode = undefined;
     setText($("flow-editor-title"), t(title));

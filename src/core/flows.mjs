@@ -4,7 +4,7 @@ import { resolveContainedPath, getArtifactReviewState, loadDeliverables, resolve
 import { getBoardTask, updateBoardTask, withBoardTaskLock } from "./board.mjs";
 import { mutateTaskTimeline } from "./timeline.mjs";
 import { MAX_CUSTOM_FLOWS, validateFlowDefinition, validateFlowId } from "../ui/public/flow-schema.js";
-import { BUILTIN_FLOWS, resolveTaskFlow, stepStatus } from "../ui/public/flow-state.js";
+import { BUILTIN_FLOWS, needsShipGate, resolveTaskFlow, stepStatus } from "../ui/public/flow-state.js";
 
 export { BUILTIN_FLOWS, MAX_CUSTOM_FLOWS, resolveTaskFlow, validateFlowDefinition, validateFlowId };
 
@@ -96,7 +96,7 @@ export function deleteFlow(projectRoot, id) {
 
 function terminalStatus(task, flow) {
   if (task.taskKind === "artifact") throw requestError(409, "Use the artifact delivery operation to ship this task.");
-  if (task.worktreeDir || task.worktreeNode || flow.steps.some(({ action }) => action === "git_land" || action === "artifact_deliver")) {
+  if (needsShipGate(task, flow)) {
     throw requestError(409, "Use the land operation to ship this task.");
   }
   return "shipped";
@@ -119,6 +119,9 @@ export function advanceTaskFlow(projectRoot, taskId, input) {
     if (action !== "goto" && stepId !== undefined && stepId !== step.id) {
       throw requestError(409, "The active step has changed. Refresh the task before trying again.");
     }
+    if (task.challengeActive && (action === "start" || action === "pass")) {
+      throw requestError(409, `Resolve the task challenge before ${action === "start" ? "starting" : "passing"} a step.`);
+    }
     if (action === "goto") {
       recorded = flow.steps.find(({ id }) => id === stepId);
       if (!recorded) throw requestError(400, "Choose a step in this task’s flow.");
@@ -126,7 +129,6 @@ export function advanceTaskFlow(projectRoot, taskId, input) {
       next.currentStepId = recorded.id;
       next.status = stepStatus(recorded);
     } else if (action === "pass") {
-      if (task.challengeActive) throw requestError(409, "Resolve the task challenge before passing a step.");
       const following = flow.steps[index + 1];
       if (step.action === "git_land" || step.action === "artifact_deliver") terminalStatus(task, flow);
       if (step.kind === "review_gate" && task.taskKind === "artifact") {

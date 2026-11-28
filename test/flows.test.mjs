@@ -9,7 +9,7 @@ import { createBoardTask, getBoardTask, updateBoardTask } from "../src/core/boar
 import { getDefaultArtifactsRoot } from "../src/core/config.mjs";
 import { deliverArtifact, recordArtifactReview, registerTaskDeliverables, resolveArtifactDir } from "../src/core/deliverables.mjs";
 import {
-  advanceTaskFlow, BUILTIN_FLOWS, deleteFlow, getFlow, listFlows, resolveTaskFlow, saveFlow, validateFlowDefinition,
+  advanceTaskFlow, BUILTIN_FLOWS, deleteFlow, getFlow, listFlows, resolveTaskFlow, saveFlow, validateFlowDefinition, validateFlowId,
 } from "../src/core/flows.mjs";
 import { buildTaskTimeline, mutateTaskTimeline } from "../src/core/timeline.mjs";
 
@@ -104,6 +104,14 @@ test("流程文件安全写入，目录与文件符号链接被拒绝，容量�
   assert.equal(getFlow(project, custom.id), null);
 });
 
+test("流程 ID 拒绝保留名称和 Object.prototype 属性", () => {
+  for (const id of ["constructor", "prototype", "toString", "__proto__"]) {
+    assert.throws(() => validateFlowId(id), /lowercase flow ID/);
+    assert.throws(() => validateFlowDefinition(draft(id)), /lowercase flow ID/);
+  }
+  assert.equal(validateFlowId("constructor-check"), "constructor-check");
+});
+
 test("任务流程保存步骤、失败回跳及熔断，旧任务和失效流程按状态恢复", (t) => {
   const { project } = fixture(t);
   const flow = saveFlow(project, draft());
@@ -139,6 +147,10 @@ test("任务流程保存步骤、失败回跳及熔断，旧任务和失效流�
   assert.deepEqual(getBoardTask(project, task.id).stepLoops, { check: 3 });
   assert.throws(() => step("goto", "undefined-step"), { status: 400 });
   assert.throws(() => step("pass"), /Resolve the task challenge/);
+  const timeline = buildTaskTimeline(project, task.id);
+  assert.throws(() => step("start", "check"), { status: 409, message: /Resolve the task challenge/ });
+  assert.equal(getBoardTask(project, task.id).status, "needs_human");
+  assert.deepEqual(buildTaskTimeline(project, task.id).stages, timeline.stages);
   assert.throws(() => updateBoardTask(project, task.id, { currentStepId: "foreign" }), /step in this task/);
   updateBoardTask(project, task.id, { challengeActive: false, currentStepId: "approve" });
   assert.equal(step("pass").task.status, "shipped");

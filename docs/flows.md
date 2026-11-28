@@ -38,6 +38,8 @@ Custom flows live in `.duoship/flows/<id>.json`. Each project has room for 64 cu
 | Instructions | Optional `instructions` and `instructionsZh` are prompt text, up to 2,000 characters each. Optional `allowChallenge` is a boolean. Command, hook, and other unknown fields are rejected. |
 | Approval and loops | A human gate may set `action` to `approve`, `git_land`, or `artifact_deliver`. `onFail` points to a strictly earlier step. `maxLoops` is 1–5 and defaults to 2 when `onFail` is set. |
 
+Flow and step IDs exclude reserved names such as `constructor` and `prototype`. In the visual editor, renaming a step updates its incoming failure links. Removing the target or moving it after a step that points to it clears that step’s link and loop limit.
+
 Use the flow to guide the orchestrator’s existing agent dispatch. Actor and device selections, model, sandbox, and instructions are declarative. Applying a flow has no execution side effect. Devices and project settings still determine which agents and permissions are available.
 
 ## Track a task
@@ -48,6 +50,8 @@ Cards can store `flowId`, `currentStepId`, and `stepLoops`. When the flow is mis
 - `pass` records completion and advances. Use land for a Git worktree or land gate. All artifact tasks use the delivery operation to ship.
 - `fail` records failure and follows `onFail` while retries remain. Review loops increment `reviewRound`. Without a destination or after the limit, the task pauses in **Needs you** with a challenge. The existing artifact review limit still applies.
 - `goto` selects a step in the current flow. Use it when recovering or correcting a task. It records progress without supplying approval evidence.
+
+Resolve an active challenge before using `start` or `pass`. At an intermediate approval gate, the task drawer offers step approval and, when available, a revision request. An artifact task can pause for outline approval before production begins.
 
 Supply the current step ID with `pass` or `fail` if advancing from cached state. The request is rejected if the cursor has already moved.
 

@@ -6,6 +6,7 @@ import { createFlowEditor } from "../src/ui/public/flow-editor.js";
 import { validateFlowDefinition } from "../src/ui/public/flow-schema.js";
 import { BUILTIN_FLOWS, flowPrompt } from "../src/ui/public/flow-state.js";
 import { DICT } from "../src/ui/public/i18n.js";
+import { createTaskSheet } from "../src/ui/public/task-sheet.js";
 import { patchStepper } from "../src/ui/public/timeline-view.js";
 import { createWorkbenchControls } from "../src/ui/public/workbench-controls.js";
 
@@ -23,6 +24,8 @@ class Node {
     this.classList = { add() {}, remove() {}, toggle() {} };
   }
   get options() { return this.children; }
+  get selectedIndex() { return this.options.findIndex(({ value }) => value === this.value); }
+  set selectedIndex(index) { this.value = this.options[index]?.value ?? ""; }
   get textContent() { return this.text + this.children.map((child) => child.textContent).join(""); }
   set textContent(value) { this.text = String(value); this.children = []; }
   append(...nodes) { this.children.push(...nodes); }
@@ -98,6 +101,19 @@ const draft = validateFlowDefinition({
 const english = (key) => DICT["en-US"][key] || key;
 const chinese = (key) => DICT["zh-CN"][key] || key;
 
+async function openFlowEditor(t, custom) {
+  const { $, ...modes } = setup(t);
+  const state = { flows: custom ? [custom] : BUILTIN_FLOWS, demoMode: true, demoBundle: {} };
+  const editor = createFlowEditor({ state, $, t: english, isZh: () => false, renderAll() {}, showToast() {} });
+  editor.render();
+  await $(custom ? "flows-custom" : "flows-builtins").children[0].querySelector("button").dispatch("click");
+  const row = (index) => $("flow-visual-editor").querySelector(".flow-builder").children[index];
+  const control = (index, name) => row(index).querySelectorAll("input, select, textarea").find((node) => node.name === name);
+  const stepAction = (index, action) => row(index).querySelector(`[data-step-action="${action}"]`).dispatch("click");
+  const steps = () => JSON.parse($("flow-json-editor").value).steps;
+  return { $, ...modes, state, control, stepAction, steps };
+}
+
 test("流程编辑器复制预设、双向同步、保留无效 JSON、调整步骤及演示模式 CRUD", async (t) => {
   const { $, visual, json } = setup(t);
   const original = structuredClone(draft);
@@ -168,6 +184,144 @@ test("流程编辑器复制预设、双向同步、保留无效 JSON、调整步
   await row.querySelectorAll("button")[1].dispatch("click");
   await $("flow-delete-form").dispatch("submit");
   assert.equal(state.flows.some(({ id }) => id === copied.id), false);
+});
+
+test("复制标准流程后清空并重填开发步骤 ID，保存时恢复两个回跳链接", async (t) => {
+  const { $, state, control } = await openFlowEditor(t);
+  let id = control(1, "id");
+  id.value = "";
+  await id.dispatch("input");
+  await id.dispatch("change");
+  id = control(1, "id");
+  id.value = "impl";
+  await id.dispatch("input");
+  await id.dispatch("change");
+  await $("flow-editor-form").dispatch("submit");
+  assert.equal($("flow-editor-modal").open, false);
+  assert.equal($("flow-editor-error").hidden, true);
+  const saved = state.flows.find(({ id }) => id === "duoship-standard-copy");
+  assert.deepEqual(saved.steps.slice(2, 4).map(({ onFail, maxLoops }) => [onFail, maxLoops]), [["impl", 2], ["impl", 2]]);
+});
+
+test("清空目标步骤 ID 时 JSON 省略回跳字段", async (t) => {
+  const { $, visual, json, control, steps } = await openFlowEditor(t);
+  const id = control(1, "id");
+  id.value = "";
+  await id.dispatch("input");
+  await id.dispatch("change");
+  assert.equal(control(2, "onFail").value, "");
+  await json.dispatch("click");
+  assert.doesNotMatch($("flow-json-editor").value, /"onFail":\s*""/);
+  for (const step of steps().slice(2, 4)) {
+    assert.equal(Object.hasOwn(step, "onFail"), false);
+    assert.equal(Object.hasOwn(step, "maxLoops"), false);
+  }
+  await visual.dispatch("click");
+  const restoredId = control(1, "id");
+  restoredId.value = "impl";
+  await restoredId.dispatch("input");
+  assert.deepEqual(steps().slice(2, 4).map(({ onFail, maxLoops }) => [onFail, maxLoops]), [["impl", 2], ["impl", 2]]);
+});
+
+const similarStepIds = validateFlowDefinition({ id: "similar-ids", name: "Similar IDs", steps: [
+  { id: "step", title: "First", kind: "agent" },
+  { id: "step-2", title: "Second", kind: "agent" },
+  { id: "review", title: "Review", kind: "review_gate", onFail: "step-2", maxLoops: 4 },
+] });
+
+test("重命名经过重复 ID 时，回跳仍指向原步骤", async (t) => {
+  const { $, control, steps } = await openFlowEditor(t, similarStepIds);
+  const id = control(0, "id");
+  for (const value of ["step-2", "step-20"]) {
+    id.value = value;
+    await id.dispatch("input");
+  }
+  await id.dispatch("change");
+  assert.equal(steps()[2].onFail, "step-2");
+  assert.equal(control(2, "onFail").value, "step-2");
+  await $("flow-editor-form").dispatch("submit");
+  assert.equal($("flow-editor-modal").open, false);
+});
+
+test("调整或删除目标步骤会清除失效回跳，保留其他可用回跳", async (t) => {
+  const { control, stepAction, steps } = await openFlowEditor(t, similarStepIds);
+  await stepAction(1, "moveUp");
+  assert.equal(steps()[2].onFail, "step-2");
+  const onFail = control(2, "onFail");
+  onFail.value = "step";
+  await onFail.dispatch("input");
+  await onFail.dispatch("change");
+  await stepAction(2, "moveUp");
+  assert.equal(steps()[1].onFail, undefined);
+  assert.equal(steps()[1].maxLoops, undefined);
+  const newTarget = control(1, "onFail");
+  newTarget.value = "step-2";
+  await newTarget.dispatch("input");
+  await newTarget.dispatch("change");
+  const maxLoops = control(1, "maxLoops");
+  Object.assign(maxLoops, { value: "4", valueAsNumber: 4 });
+  await maxLoops.dispatch("input");
+  await stepAction(0, "removeStep");
+  assert.equal(steps()[0].onFail, undefined);
+  assert.equal(steps()[0].maxLoops, undefined);
+});
+
+function approvalSheet(t, flow) {
+  const { $ } = setup(t);
+  const root = $("task-sheet");
+  const actions = [];
+  const sheet = createTaskSheet(root, {
+    t: english, lang: () => "en-US", isDev: () => false, taskTitle: ({ title }) => title, formatDate: () => "",
+    title: $("title"), meta: $("meta"), stepper: $("stepper"), flows: () => [flow],
+    onAction: (...args) => actions.push(args),
+  });
+  const toolbar = root.querySelector(".action-bar");
+  return { sheet, actions, toolbar, notice: root.querySelector(".task-notice"), revision: root.querySelector(".revision-form"),
+    buttons: () => toolbar.children.map(({ textContent }) => textContent) };
+}
+
+test("代码任务最终审批随工作树切换为合入，并始终可请求修改", async (t) => {
+  const flow = validateFlowDefinition({ id: "code-approval", name: "Code approval", steps: [
+    { id: "coding", title: "Code", kind: "agent" },
+    { id: "done", title: "Finish", kind: "human_gate", action: "approve" },
+  ] });
+  const { sheet, actions, toolbar, buttons } = approvalSheet(t, flow);
+  const card = { id: "code-task", title: "Code task", status: "needs_human", flowId: flow.id, currentStepId: "done" };
+  sheet.patchTask({ ...card, worktreeDir: "workspace" }, [], "");
+  sheet.patchTimeline({});
+  assert.deepEqual(buttons(), [english("action.land"), english("workbench.revise")]);
+  await toolbar.children[0].dispatch("click");
+  assert.equal(actions[0][0], "land");
+  sheet.patchTask(card, [], "");
+  assert.deepEqual(buttons(), [english("flows.approve"), english("workbench.revise")]);
+  sheet.patchTask({ ...card, worktreeNode: "remote" }, [], "");
+  assert.deepEqual(buttons(), [english("action.land"), english("workbench.revise")]);
+});
+
+test("产物任务可在制作前审批大纲或请求修改，验收失败时保留阻断提示", async (t) => {
+  const flow = validateFlowDefinition({ id: "outline-flow", name: "Outline approval", taskKind: "artifact", steps: [
+    { id: "plan", title: "Plan", kind: "agent", phase: "plan" },
+    { id: "outline_approve", title: "Approve outline", kind: "human_gate", action: "approve" },
+    { id: "produce", title: "Produce", kind: "agent" },
+    { id: "review", title: "Review", kind: "review_gate" },
+    { id: "deliver", title: "Deliver", kind: "human_gate", action: "artifact_deliver" },
+  ] });
+  const { sheet, actions, toolbar, buttons, notice, revision } = approvalSheet(t, flow);
+  const card = { id: "outline-task", title: "Outline task", taskKind: "artifact", status: "needs_human",
+    flowId: flow.id, currentStepId: "outline_approve" };
+  sheet.patchTask(card, [], "");
+  sheet.patchTimeline({});
+  assert.notEqual(notice.textContent, english("artifact.awaitingReview"));
+  assert.deepEqual(buttons(), [english("flows.approve"), english("workbench.revise")]);
+  await toolbar.children[1].dispatch("click");
+  assert.equal(revision.hidden, false);
+  assert.deepEqual(buttons(), [english("flows.approve")]);
+  await revision.querySelector(".btn-dismiss").dispatch("click");
+  await toolbar.children[0].dispatch("click");
+  assert.deepEqual(actions, [["flow", card, { action: "pass", stepId: "outline_approve" }]]);
+  sheet.patchTimeline({ qa: { summary: { fail: 1 } } });
+  assert.deepEqual(buttons(), [english("workbench.requestChange")]);
+  assert.equal(notice.textContent, english("workbench.blockedQa"));
 });
 
 test("新建任务流程随类型筛选，卡片进度、抽屉步骤和提示词使用同一份定义", async (t) => {

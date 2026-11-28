@@ -1,7 +1,7 @@
 import { createArtifactView } from "./artifact-view.js";
 import { button, element, setText } from "./dom.js";
 import { BOARD_LANES, taskLane } from "./board-view.js";
-import { resolveTaskFlow } from "./flow-state.js";
+import { needsShipGate, resolveTaskFlow } from "./flow-state.js";
 import { taskBlockers } from "./task-state.js";
 import { createQaView } from "./qa-view.js";
 import { createTimelineView, patchStepper } from "./timeline-view.js";
@@ -143,18 +143,19 @@ export function createTaskSheet(root, options) {
     const hookLabel = lang() === "zh-CN" ? hook?.labelZh || hook?.label : hook?.label;
     const qa = timeline?.qa;
     const { failedQa, failedReview } = taskBlockers(task, timeline);
-    const artifactBlocked = artifact && (!deliverables?.reviewPassed || deliverables.verified === false);
-    const blocked = challengeActive || failedQa || (artifact ? artifactBlocked : failedReview);
+    const deliveryBlocked = artifact && (!deliverables?.reviewPassed || deliverables.verified === false);
     const accepting = status === "needs_human";
     const flows = options.flows?.();
     const { step, flow, index } = resolveTaskFlow(task, flows);
     const approveStep = step.kind === "human_gate" && (!step.action || step.action === "approve") &&
-      (index < flow.steps.length - 1 || !artifact);
+      (index < flow.steps.length - 1 || !needsShipGate(task, flow));
+    const stepBlocked = challengeActive || failedQa || (!approveStep && (artifact ? deliveryBlocked : failedReview));
     const limitReached = artifact && task.reviewRound >= 2;
     const canRevise = !limitReached && (accepting || (artifact && status === "review") ||
       (challengeActive && ["coding", "review", "testing"].includes(status)));
     const key = JSON.stringify([status, challengeActive, failedQa, failedReview, !!timeline, !!qa?.targets?.length,
-      busy, revisionOpen, continuation, lang(), isDev(), task.archived, artifactBlocked, hookLabel, limitReached, step.id, approveStep]);
+      busy, revisionOpen, continuation, lang(), isDev(), task.archived, artifact, deliveryBlocked, hookLabel, limitReached,
+      step.id, approveStep, task.worktreeDir, task.worktreeNode]);
     if (key !== actionsKey) {
       actionsKey = key;
       toolbar.replaceChildren();
@@ -170,15 +171,17 @@ export function createTaskSheet(root, options) {
         if (qa?.targets?.length) append("workbench.export", "ghost", () => act("export"));
       } else if (status === "backlog") {
         append("workbench.copyLaunch", "primary", () => act("launch"));
-      } else if (accepting && approveStep && !challengeActive) {
-        append("flows.approve", "primary", () => act("flow", { action: "pass", stepId: step.id }));
-      } else if (accepting && timeline) {
-        if (!blocked && artifact) {
-          if (hookLabel) append(hookLabel, "primary", () => act("deliver", { mode: "hook", hookId: task.deliveryHook }));
-          append("artifact.markShipped", hookLabel ? "secondary" : "primary", () => act("deliver", { mode: "mark_shipped" }));
+      } else if (accepting && (approveStep || timeline)) {
+        if (!stepBlocked) {
+          if (approveStep) append("flows.approve", "primary", () => act("flow", { action: "pass", stepId: step.id }));
+          else if (artifact) {
+            if (hookLabel) append(hookLabel, "primary", () => act("deliver", { mode: "hook", hookId: task.deliveryHook }));
+            append("artifact.markShipped", hookLabel ? "secondary" : "primary", () => act("deliver", { mode: "mark_shipped" }));
+          } else append("action.land", "primary", () => act("land"));
         }
-        if (!blocked && !artifact) append("action.land", "primary", () => act("land"));
-        if (canRevise && !revisionOpen) append(blocked ? "workbench.requestChange" : "workbench.revise", blocked ? "primary" : "secondary", showRevision, false);
+        if (canRevise && !revisionOpen) {
+          append(stepBlocked ? "workbench.requestChange" : "workbench.revise", stepBlocked ? "primary" : "secondary", showRevision, false);
+        }
       } else if (status === "shipped") {
         append("workbench.archive", "secondary", () => act("archive"));
         if (qa?.targets?.length) append("workbench.export", "ghost", () => act("export"));
@@ -190,13 +193,13 @@ export function createTaskSheet(root, options) {
         append("workbench.copyResume", "ghost", () => act("resume"));
       }
 
-      const message = task.archived || status === "backlog" || status === "shipped" ? ""
+      const message = task.archived || status === "backlog" || status === "shipped" || (accepting && approveStep && !stepBlocked) ? ""
         : challengeActive ? t("workbench.challenge") : accepting && failedQa ? t("workbench.blockedQa")
-          : accepting && artifactBlocked ? t(limitReached ? "artifact.reviewLimit" : "artifact.awaitingReview")
+          : accepting && deliveryBlocked ? t(limitReached ? "artifact.reviewLimit" : "artifact.awaitingReview")
             : accepting && failedReview && !artifact ? t("workbench.blockedReview") : accepting && !timeline ? t("workbench.checking")
             : accepting && artifact ? t("artifact.ready") : t(`workbench.status.${status}`);
       notice.hidden = !message;
-      notice.classList.toggle("warning", blocked && (accepting || challengeActive));
+      notice.classList.toggle("warning", stepBlocked && (accepting || challengeActive));
       setText(notice, message);
       revision.hidden = !revisionOpen || !canRevise;
       setText(noteText, t(challengeActive ? "workbench.responseLabel" : "workbench.revisionLabel"));
@@ -206,13 +209,13 @@ export function createTaskSheet(root, options) {
       setText(submit, t(busy ? "workbench.saving" : "workbench.sendRevision"));
       setText(cancel, t("action.cancel"));
       submit.disabled = cancel.disabled = busy;
-      submit.classList.toggle("btn-primary", blocked || !accepting);
-      submit.classList.toggle("btn-secondary", !blocked && accepting);
+      submit.classList.toggle("btn-primary", stepBlocked || !accepting);
+      submit.classList.toggle("btn-secondary", !stepBlocked && accepting);
     }
     timing.hidden = !artifact;
     insert.hidden = !artifactView.hasPlayer();
     patchStepper(options.stepper, task, flows, {
-      t, zh: lang() === "zh-CN", dev: isDev(), blocked: challengeActive || (accepting && !approveStep && blocked),
+      t, zh: lang() === "zh-CN", dev: isDev(), blocked: challengeActive || (accepting && stepBlocked),
     });
   }
 

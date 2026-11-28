@@ -16,8 +16,11 @@ function invalid(message, messageZh) {
 }
 
 export function validateFlowId(id, custom = false) {
-  if (typeof id !== "string" || !FLOW_ID.test(id) || CONTROLS.test(id)) throw invalid("Use a lowercase flow ID of up to 48 letters, digits, underscores or hyphens.",
-    "流程 ID 最多 48 个字符，以小写字母或数字开头，可包含下划线和连字符。");
+  if (typeof id !== "string" || !FLOW_ID.test(id) || CONTROLS.test(id) ||
+      id === "prototype" || Object.hasOwn(Object.prototype, id)) {
+    throw invalid("Use a non-reserved lowercase flow ID of up to 48 letters, digits, underscores or hyphens.",
+      "流程 ID 最多 48 个字符，以小写字母或数字开头，可包含下划线和连字符，且不能使用保留名称。");
+  }
   if (custom && BUILTIN_FLOWS.some((flow) => flow.id === id)) throw invalid("Built-in flows are read-only. Duplicate the preset to customize it.",
     "内置预设为只读。请复制后再自定义。");
   return id;

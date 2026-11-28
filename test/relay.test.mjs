@@ -2430,3 +2430,37 @@ test("Hub 流程 REST、客户端、导入校验及外部编辑通知共享工�
   assert.deepEqual(await hub.deleteFlow(first.id), { deleted: true });
   assert.equal((await hub.stepFlow(task.id, { action: "start" })).task.flowId, "duoship-standard");
 });
+
+test("Hub 客户端拒绝缺失的流程 ID，保全名为 undefined 的流程", async (t) => {
+  const { join, root } = await sharedHubFixture(t);
+  const { credentials } = await join("flow-client");
+  const hub = createHubClient(root, { project: "flow-id", credentials });
+  const steps = [{ id: "work", title: "Work", kind: "agent" }];
+  const original = await hub.saveFlow({ id: "undefined", name: "Original flow", steps }, { mode: "create" });
+  const read = async () => (await hub.listFlows()).flows.find(({ id }) => id === original.id);
+  await assert.rejects(hub.saveFlow({ name: "No ID", steps }), { status: 400, message: /lowercase flow ID/ });
+  assert.deepEqual(await read(), original);
+  await assert.rejects(hub.deleteFlow(undefined), { status: 400, message: /lowercase flow ID/ });
+  assert.deepEqual(await read(), original);
+});
+
+test("删除 Hub 项目释放流程 watcher，同 ID 重建后重新监听", async (t) => {
+  const { req, browser } = await sharedHubFixture(t);
+  const watch = t.mock.method(fs, "watch", () => Object.assign(new EventEmitter(), { close: t.mock.fn() }));
+  const project = "watch-flow";
+  const add = () => req("/api/projects", postJson({ id: project, activate: true }, browser));
+  const open = () => req("/api/state", { headers: browser });
+  assert.equal((await open()).status, 200);
+  assert.equal((await add()).status, 201);
+  assert.equal((await open()).json().projectId, project);
+  assert.equal(watch.mock.callCount(), 2);
+  const [defaultWatcher, projectWatcher] = watch.mock.calls.map(({ result }) => result);
+  assert.match(watch.mock.calls[1].arguments[0], /watch-flow-/);
+  const removed = await req(`/api/projects/${project}`, { method: "DELETE", headers: browser });
+  assert.equal(removed.status, 200, removed.text());
+  assert.equal(projectWatcher.close.mock.callCount(), 1);
+  assert.equal(defaultWatcher.close.mock.callCount(), 0);
+  assert.equal((await add()).status, 201);
+  assert.equal((await open()).json().projectId, project);
+  assert.equal(watch.mock.callCount(), 3);
+});

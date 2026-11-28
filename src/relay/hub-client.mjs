@@ -5,6 +5,7 @@ import { listArchivedTasks, listBoardTasks } from "../core/board.mjs";
 import { getDefaultArtifactsRoot, readJsonIfExists } from "../core/config.mjs";
 import { resolveArtifactDir, resolveContainedPath } from "../core/deliverables.mjs";
 import { validateRunResult } from "../core/qa.mjs";
+import { validateFlowId } from "../ui/public/flow-schema.js";
 import { relayCredentials, relayEndpoint } from "./config.mjs";
 import { exchange } from "./http.mjs";
 import { hubProjectSlug, sanitizeHubConfig } from "./hub-project.mjs";
@@ -60,6 +61,15 @@ export async function relayRequest(relay, endpoint, {
 
 const taskRoute = (taskId) => `/api/tasks/${encodeURIComponent(taskId)}`;
 
+function flowRoute(id) {
+  try {
+    validateFlowId(id, true);
+  } catch (error) {
+    throw Object.assign(error, { status: 400 });
+  }
+  return `/api/flows/${encodeURIComponent(id)}`;
+}
+
 export function createHubClient(projectRoot, { project = hubProjectSlug(projectRoot), credentials = relayCredentials() } = {}) {
   const prefix = `/_hub/projects/${encodeURIComponent(project)}`;
   const request = (endpoint, options) => relayRequest(credentials.relay, endpoint, { ...options, token: credentials.token });
@@ -93,14 +103,17 @@ export function createHubClient(projectRoot, { project = hubProjectSlug(projectR
     listFlows: () => call("/api/flows"),
     async saveFlow(flow, { mode = "upsert" } = {}) {
       if (mode === "create") return call("/api/flows", "POST", flow);
+      const endpoint = flowRoute(flow?.id);
       try {
-        return await call(`/api/flows/${encodeURIComponent(flow?.id)}`, "PUT", flow);
+        return await call(endpoint, "PUT", flow);
       } catch (error) {
         if (mode !== "upsert" || error.status !== 404) throw error;
         return call("/api/flows", "POST", flow);
       }
     },
-    deleteFlow: (id) => call(`/api/flows/${encodeURIComponent(id)}`, "DELETE"),
+    async deleteFlow(id) {
+      return call(flowRoute(id), "DELETE");
+    },
     stepFlow: (id, body) => call(taskRoute(id) + "/flow", "POST", body),
     createTask: (body) => call("/api/tasks", "POST", body),
     updateTask: (id, body) => call(taskRoute(id), "PATCH", body),

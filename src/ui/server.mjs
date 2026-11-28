@@ -514,7 +514,10 @@ export function createUiServer({
         }
         const remove = pathname.match(/^\/api\/projects\/([^/]+)$/);
         if (remove && req.method === "DELETE") {
-          const result = hub.projects({ action: "remove", input: { id: decodeURIComponent(remove[1]) } });
+          const id = decodeURIComponent(remove[1]);
+          const result = hub.projects({ action: "remove", input: { id } });
+          hubFlowWatchers.get(id)?.();
+          hubFlowWatchers.delete(id);
           broadcastUpdate("board_changed");
           return sendJson(res, 200, result);
         }

@@ -45,6 +45,11 @@ export function stepStatus(step) {
   return { review: "review", qa: "testing", land: "needs_human" }[step.phase] || "coding";
 }
 
+export function needsShipGate(task, flow) {
+  return task.taskKind === "artifact" || Boolean(task.worktreeDir || task.worktreeNode) ||
+    flow.steps.some(({ action }) => action === "git_land" || action === "artifact_deliver");
+}
+
 export function resolveTaskFlow(task, flows = BUILTIN_FLOWS) {
   const taskKind = task.taskKind === "artifact" ? "artifact" : "code";
   const selected = flows.find((flow) => flow.id === task.flowId && flow.taskKind === taskKind);
