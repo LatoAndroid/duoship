@@ -26,6 +26,7 @@ import {
   getBoardTask,
   listArchivedTasks,
   listBoardTasks,
+  normalizeImportedTask,
   restoreBoardTask,
   updateBoardTask,
 } from "../src/core/board.mjs";
@@ -1611,6 +1612,25 @@ test("演示工作台打开时不注册文件夹，两个示例项目各有独�
   assert.equal(content.deliverables["demo-desk-cards"].manifest.items.filter(({ kind }) => kind === "image").length, 4);
 });
 
+test("看板扩展字段排除原型属性，保留普通字段", () => {
+  const root = fs.mkdtempSync(path.join(testRoot, "board-extension-"));
+  const keys = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "__defineGetter__"];
+  const extensions = Object.fromEntries(keys.map((key) => [key, "invalid"]));
+  const task = createBoardTask(root, { id: "extension-case", ...extensions, flowId: "created" });
+  updateBoardTask(root, task.id, { ...extensions, flowId: "updated" });
+  const saved = getBoardTask(root, task.id);
+  assert.equal(saved.flowId, "updated");
+  const exported = fs.readFileSync(task.filePath, "utf8").split("\n");
+  const original = ["---", ...keys.map((key) => `${key}: "invalid"`), 'flowId: "imported"', "---", ""].join("\n");
+  const imported = normalizeImportedTask(original, task.id).split("\n");
+  assert.ok(imported.includes('flowId: "imported"'));
+  for (const key of keys) {
+    assert.equal(Object.hasOwn(saved, key), false, key);
+    assert.equal(exported.some((line) => line.startsWith(key + ":")), false, key);
+    assert.equal(imported.some((line) => line.startsWith(key + ":")), false, key);
+  }
+});
+
 test("内容产物看板在无 Git 目录中创建、编辑、归档和恢复", (t) => {
   const { root, project } = artifactFixture(t);
   const task = createBoardTask(project, {
@@ -2139,6 +2159,44 @@ test("产物详情复用播放器，插入播放时间并按审查结果显示�
   sheet.patchDeliverables({ manifest, reviewPassed: true, verified: false });
   assert.equal(action("打包并交付"), undefined);
   assert.equal(action(labels("artifact.markShipped")), undefined);
+});
+
+test("Hub 产物任务弹窗隐藏并禁用自定义文件夹，保留交付操作", (t) => {
+  const dom = setupWorkbenchDom(t);
+  const nodes = new Map();
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, dom.node());
+    return nodes.get(id);
+  };
+  const previousOption = Object.getOwnPropertyDescriptor(globalThis, "Option");
+  globalThis.Option = class Option {
+    constructor(text, value) { Object.assign(this, { text, value }); }
+  };
+  t.after(() => {
+    if (previousOption) Object.defineProperty(globalThis, "Option", previousOption);
+    else delete globalThis.Option;
+  });
+  const folder = { value: "local/output" };
+  const form = $("new-task-form");
+  form.elements = { taskKind: { value: "artifact" }, title: dom.node(), artifactDir: folder };
+  const hook = $("modal-delivery-hook");
+  Object.defineProperty(hook, "options", { get: () => hook.children });
+  const state = { hub: true };
+  const controls = createWorkbenchControls({ state, $, t: String, isZh: () => false });
+  controls.updateTaskKind();
+  assert.equal($("modal-artifact-options").hidden, false);
+  assert.equal($("modal-artifact-dir-field").hidden, true);
+  assert.equal(folder.disabled, true);
+  assert.equal(hook.options[0].value, "");
+
+  state.hub = false;
+  controls.updateTaskKind();
+  assert.equal($("modal-artifact-dir-field").hidden, false);
+  assert.equal(folder.disabled, false);
+  assert.equal(folder.value, "local/output");
+  form.elements.taskKind.value = "code";
+  controls.updateTaskKind();
+  assert.equal($("modal-artifact-options").hidden, true);
 });
 
 test("共享工作台设备弹窗生成和复制邀请，渲染双语状态并即时移除设备", async (t) => {

@@ -392,13 +392,17 @@ export function createWorkbenchControls(options) {
   }
 
   function updateTaskKind() {
-    const artifact = $("new-task-form").elements.taskKind.value === "artifact";
+    const { elements } = $("new-task-form");
+    const artifact = elements.taskKind.value === "artifact";
+    const hub = Boolean(state.hub);
     $("modal-repos-field").hidden = artifact;
     $("modal-artifact-options").hidden = !artifact;
+    $("modal-artifact-dir-field").hidden = hub;
+    elements.artifactDir.disabled = hub;
     const title = $("modal-task-title-label");
     title.dataset.i18n = artifact ? "field.artifactTitle" : "field.title";
     title.textContent = t(title.dataset.i18n);
-    const input = $("new-task-form").elements.title;
+    const input = elements.title;
     input.dataset.i18nPlaceholder = artifact ? "field.artifactTitlePlaceholder" : "field.titlePlaceholder";
     input.placeholder = t(input.dataset.i18nPlaceholder);
     const hook = $("modal-delivery-hook");

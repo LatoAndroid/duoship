@@ -3,9 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { assertSafeBasename, readJsonIfExists } from "../core/config.mjs";
-import { normalizeImportedTask } from "../core/board.mjs";
+import { normalizeImportedTask, validateImportedTaskId } from "../core/board.mjs";
 import { resolveContainedPath } from "../core/deliverables.mjs";
 import { limitBytes, FileLimitError } from "../mesh/file-transfer.mjs";
+import { tokenMatches } from "./config.mjs";
 import { RelayRequestError } from "./protocol.mjs";
 import { sanitizeHubConfig } from "./hub-project.mjs";
 
@@ -19,8 +20,17 @@ function importPath(relative) {
   if (parts.length > 24 || parts.some((part) => part.startsWith(".") || part !== assertSafeBasename(part))) {
     throw new RelayRequestError(400, "Unsafe upload path.");
   }
+  const task = relative.match(/^board\/(?:tasks|archive)\/([^/]+)\.md$/);
+  if (task) {
+    try {
+      validateImportedTaskId(task[1]);
+    } catch (error) {
+      throw new RelayRequestError(400, error.message);
+    }
+    return relative;
+  }
   if (/^(project|qa-matrix)\.json$/.test(relative) || /^qa-cases\/[^/]+\.md$/.test(relative) ||
-      /^board\/(?:tasks|archive)\/[^/]+\.md$/.test(relative) || (parts[0] === "artifacts" && parts.length >= 3)) return relative;
+      (parts[0] === "artifacts" && parts.length >= 3)) return relative;
   throw new RelayRequestError(400, "File is outside the Hub import area.");
 }
 
@@ -53,6 +63,17 @@ export function commitImport(staging, files, projectRoot) {
     const from = resolveContainedPath(staging, relative);
     if (relative === "project.json") {
       fs.writeFileSync(from, JSON.stringify(sanitizeHubConfig(readJsonIfExists(from)), null, 2) + "\n");
+    }
+    if (relative === "qa-matrix.json") {
+      let matrix;
+      try {
+        matrix = JSON.parse(fs.readFileSync(from, "utf8"));
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+      if (!matrix || typeof matrix !== "object" || Array.isArray(matrix)) {
+        throw new RelayRequestError(400, "qa-matrix.json must contain a JSON object.");
+      }
     }
     if (relative.startsWith("board/")) {
       const id = path.basename(relative, ".md");
@@ -127,7 +148,9 @@ export function createHubUploads(root) {
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       batch.pending = true;
       try {
-        await pipeline(req, limitBytes(limit, "File exceeds its byte limit."), fs.createWriteStream(destination, { flags: "wx", mode: 0o600 }));
+        // 保留 HTTP 连接，流式校验失败时仍能返回响应。
+        await pipeline(req.iterator({ destroyOnReturn: false }), limitBytes(limit, "File exceeds its byte limit."),
+          fs.createWriteStream(destination, { flags: "wx", mode: 0o600 }));
         const size = fs.statSync(destination).size;
         if (size !== expected) throw new Error("Incomplete file upload.");
         batch.files.set(safe, size);
@@ -163,7 +186,7 @@ export function createHubUploads(root) {
 
   function getBatch(id, owner, project) {
     const batch = batches.get(id);
-    if (!batch || batch.owner !== owner || batch.project !== project) throw new RelayRequestError(404, "Upload not found.");
+    if (!batch || !tokenMatches(owner, batch.owner) || batch.project !== project) throw new RelayRequestError(404, "Upload not found.");
     if (batch.pending) throw new RelayRequestError(409, "A file upload is in progress.");
     return batch;
   }

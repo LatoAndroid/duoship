@@ -482,8 +482,8 @@ async function cmdRelayInvite(peerId, flags) {
   let token;
   let scope;
   if (credentials) {
-    relay = flags.relay ?? credentials.relay;
-    advertised = relay;
+    relay = credentials.relay;
+    advertised = flags.relay ?? relay;
     token = credentials.token;
     scope = credentials.bridge ? "/_bridge" : "/_hub";
   } else {

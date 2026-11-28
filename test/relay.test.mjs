@@ -15,7 +15,7 @@ import { runInNewContext } from "node:vm";
 import { createTaskWorkspace } from "../src/core/worktree.mjs";
 import { createHubClient } from "../src/relay/hub-client.mjs";
 import { createServiceManager } from "../src/core/service.mjs";
-import { createBoardTask, getBoardTask } from "../src/core/board.mjs";
+import { createBoardTask, getBoardTask, normalizeImportedTask } from "../src/core/board.mjs";
 import { writeJson, writeJsonAtomic } from "../src/core/config.mjs";
 import { computeManifestDigest, loadDeliverables, MAX_CAPTURE_FILE_BYTES, registerDeliverables, resolveArtifactDir, verifyDeliverablesIntegrity } from "../src/core/deliverables.mjs";
 import { MAX_REMOTE_ARTIFACT_BYTES } from "../src/mesh/file-transfer.mjs";
@@ -1760,6 +1760,132 @@ function runHubCli(relay, env, argv, { input = "", preload = "" } = {}) {
   });
 }
 
+test("Hub QA 上传拒绝保留目标及媒体名，保全已交付的产物", async (t) => {
+  const { hubDir, join, req, root } = await sharedHubFixture(t);
+  const { auth, credentials } = await join("qa-writer");
+  const hub = createHubClient(root, { project: "default", credentials });
+  const { id: taskId } = await hub.createTask({ id: "qa-artifact", title: "Artifact", taskKind: "artifact" });
+  const { manifestSha256 } = await hub.registerDeliverables(taskId, [{ id: "copy", kind: "copy", text: "delivered" }]);
+  await hub.recordReview(taskId, { verdict: "PASS", manifestSha256 });
+  assert.equal((await hub.deliverArtifact(taskId, { mode: "mark_shipped" })).task.status, "shipped");
+  const projects = path.join(hubDir, "projects");
+  const artifact = path.join(projects, fs.readdirSync(projects)[0], ".duoship", "artifacts", taskId);
+  const metadata = ["deliverables.json", "review-verdict.json"].map((file) => path.join(artifact, "deliverables", file));
+  const before = metadata.map((file) => fs.readFileSync(file));
+  const uploads = "/_hub/projects/default/uploads";
+  const cell = { id: "smoke", title: "Smoke", status: "pass" };
+  for (const targetId of ["deliverables", "Deliverables", "deliverables.", "_history", "_preview", "timeline.json"]) {
+    const { id } = (await req(uploads, postJson({ kind: "qa" }, auth))).json();
+    const response = await req(`${uploads}/${id}/commit`,
+      postJson({ result: { taskId, targetId, cases: [cell] } }, auth));
+    assert.equal(response.status, 400, response.text());
+    assert.match(response.json().error, /reserved.*targetId/i);
+  }
+  for (const filename of ["deliverables.json", "REVIEW-VERDICT.JSON", "run-result.json", "timeline.json", "review-verdict.json."]) {
+    const { id } = (await req(uploads, postJson({ kind: "qa" }, auth))).json();
+    const relative = "screenshots/" + filename;
+    const body = Buffer.from("fixture");
+    assert.equal((await req(`${uploads}/${id}/file/${relative}`, {
+      method: "PUT", headers: { ...auth, "Content-Length": body.length }, body,
+    })).status, 200);
+    const response = await req(`${uploads}/${id}/commit`,
+      postJson({ result: { taskId, targetId: "desktop", cases: [{ ...cell, screenshots: [relative] }] } }, auth));
+    assert.equal(response.status, 400, response.text());
+    assert.match(response.json().error, /reserved.*media filename/i);
+  }
+  assert.deepEqual(metadata.map((file) => fs.readFileSync(file)), before);
+  assert.deepEqual(fs.readdirSync(artifact).sort(), ["deliverables", "timeline.json"]);
+  assert.equal((await hub.getTask(taskId)).status, "shipped");
+});
+
+test("Hub 导入要求规范的看板文件名和 QA 矩阵，并隔离上传批次", async (t) => {
+  const { hubDir, join, req } = await sharedHubFixture(t);
+  const { auth } = await join("import-owner");
+  const { auth: other } = await join("import-other");
+  const uploads = "/_hub/projects/import-test/uploads";
+  const begin = async () => (await req(uploads, postJson({ kind: "import" }, auth))).json().id;
+  const commit = (id, headers = auth) => req(`${uploads}/${id}/commit`, postJson({}, headers));
+  const upload = (id, file, body) => req(`${uploads}/${id}/file/${file}`, {
+    method: "PUT", headers: { ...auth, "Content-Length": Buffer.byteLength(body) }, body,
+  });
+  const content = '---\nid: "MyTask"\n---\nExample';
+  assert.throws(() => normalizeImportedTask(content, "MyTask"), /canonical/i);
+  for (const file of ["board/tasks/MyTask.md", "board/archive/MyTask.md", "board/tasks/%20mytask%20.md"]) {
+    const response = await upload(await begin(), file, content);
+    assert.equal(response.status, 400, response.text());
+    assert.match(response.json().error, /canonical/i);
+  }
+
+  const projects = path.join(hubDir, "projects");
+  const project = path.join(projects, fs.readdirSync(projects).find((dir) => dir.startsWith("import-test-")));
+  for (const matrix of ["{", "[]", "null", "42"]) {
+    const id = await begin();
+    assert.equal((await upload(id, "board/tasks/mytask.md", content)).status, 200);
+    assert.equal((await upload(id, "qa-matrix.json", matrix)).status, 200);
+    const rejected = await commit(id);
+    assert.equal(rejected.status, 400, rejected.text());
+    assert.match(rejected.json().error, /qa-matrix\.json.*JSON object/);
+    assert.equal(getBoardTask(project, "mytask"), null);
+  }
+  const id = await begin();
+  assert.equal((await upload(id, "board/tasks/mytask.md", content)).status, 200);
+  assert.equal((await upload(id, "qa-matrix.json", '{"version":1}')).status, 200);
+  assert.equal((await commit(id, other)).status, 404);
+  assert.equal((await req(`/_hub/projects/other-project/uploads/${id}/commit`, postJson({}, auth))).status, 404);
+  assert.equal((await commit(id)).status, 200);
+  assert.equal(getBoardTask(project, "mytask").id, "mytask");
+});
+
+test("Hub 流式上传触发字节上限时返回 HTTP 413，允许重传", async (t) => {
+  const { relay, join, req } = await sharedHubFixture(t);
+  const { auth } = await join("upload-owner");
+  const uploads = "/_hub/projects/upload-test/uploads";
+  const { id } = (await req(uploads, postJson({ kind: "import" }, auth))).json();
+  const file = `${uploads}/${id}/file/qa-matrix.json`;
+  const limit = 8 * 1024 * 1024;
+  const upload = (body) => req(file, {
+    method: "PUT", headers: { ...auth, "Content-Length": body.length }, body, earlyResponse: true,
+  });
+  const oversize = Buffer.alloc(limit + 1);
+  assert.equal((await upload(oversize)).status, 413);
+  // 保留 Node 的 HTTP 分帧，只在应用层模拟声明大小未触发预检。
+  relay.server.prependOnceListener("request", (incoming) => {
+    incoming.headers["content-length"] = String(limit);
+  });
+  const response = await upload(oversize);
+  assert.equal(response.status, 413, response.text());
+  assert.match(response.json().error, /File exceeds its byte limit/);
+  assert.equal((await upload(Buffer.from("{}"))).status, 200);
+  assert.equal((await req(`${uploads}/${id}/commit`, postJson({}, auth))).status, 200);
+});
+
+test("已加入的 CLI 只用 --relay 修改邀请中的地址", async (t) => {
+  const { relay, join, root, req } = await sharedHubFixture(t);
+  const device = await join("issuer");
+  const deviceHome = path.join(root, "issuer-home");
+  writeJsonAtomic(path.join(deviceHome, "relay-peer.json"), {
+    relay: device.credentials.relay, peerId: "issuer", peerToken: device.credentials.token,
+  });
+  const advertised = "http://localhost:61999/advertised";
+  const result = await runHubCli(relay, { ...cleanEnv, DUOSHIP_HOME: deviceHome },
+    ["relay", "invite", "next-device", "--relay", advertised, "--json"], {
+      preload: `
+        import inviteHttp from "node:http";
+        const addRequest = inviteHttp.Agent.prototype.addRequest;
+        inviteHttp.Agent.prototype.addRequest = function (request, options) {
+          if (options.hostname === "localhost") throw new Error("Unexpected invitation request destination.");
+          return addRequest.call(this, request, options);
+        };
+      `,
+    });
+  assert.equal(result.status, 0, result.stderr);
+  assertSecretFree(result, device.credentials.token);
+  const invite = JSON.parse(result.stdout);
+  assert.equal(invite.relay, advertised);
+  assert.equal(invite.command, `duoship join --relay "${advertised}" --code ${invite.inviteCode}`);
+  assert.equal((await req("/_peer/join", postJson({ code: invite.inviteCode }))).json().peerId, "next-device");
+});
+
 test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运行中的 Hub", { timeout: 25_000 }, async (t) => {
   const { relay, base, home, hubDir, req, browser, readConfig, root } = await sharedHubFixture(t, { publicUrl: "https://hub.example.invalid/duoship" });
   const configFile = path.join(home, "relay-server.json");
@@ -1950,6 +2076,7 @@ test("服务管理器替换旧的 macOS 服务，并生成 Windows 桌面任务�
     if (["bootstrap", "bootout"].includes(args[0]) && oldLaunchctl) return { status: 1 };
     if (["bootstrap", "load"].includes(args[0])) running = true;
     if (["bootout", "unload"].includes(args[0])) running = false;
+    if (args[0] === "print" && !running) return { status: 1 };
     return { status: 0, stdout: args[0] === "print" && running ? "\tstate = running\n" : "" };
   };
   const mac = createServiceManager({ platform: "darwin", userHome, homeDir, uid: 501, env: {}, run });
@@ -1987,6 +2114,117 @@ test("服务管理器替换旧的 macOS 服务，并生成 Windows 桌面任务�
   assert.ok(history.some((call) => call.slice(0, 4).join(" ") === "systemctl --user disable --now"));
 });
 
+test("macOS 服务安装和重启等待 bootout 完成，并重试瞬时 bootstrap 错误", (t) => {
+  const root = tempDir(t);
+  const events = [];
+  let polls = null;
+  let transient = false;
+  let stuck = false;
+  let running = true;
+  const manager = createServiceManager({
+    platform: "darwin", homeDir: root, userHome: root, uid: 501, env: {},
+    sleep(ms) { assert.ok(ms > 0); events.push("wait"); },
+    run(_file, [action]) {
+      if (action === "bootout") polls = 2;
+      if (action === "print") {
+        if (stuck) return { status: 0, stdout: "state = stopping\n" };
+        if (polls !== null && polls-- > 0) {
+          events.push("unloading");
+          return { status: 0, stdout: "state = running\n" };
+        }
+        if (polls !== null) {
+          polls = null;
+          running = false;
+        }
+        events.push(running ? "running" : "absent");
+        return running ? { status: 0, stdout: "state = running\n" } : { status: 1 };
+      }
+      if (action === "bootstrap") {
+        events.push("bootstrap");
+        assert.equal(running, false);
+        if (transient) {
+          transient = false;
+          return { status: 5, stderr: "Bootstrap failed: 5: Input/output error" };
+        }
+        running = true;
+      }
+      assert.notEqual(action, "load");
+      return { status: 0 };
+    },
+  });
+  manager.install([process.execPath, "duoship.mjs"]);
+  assert.deepEqual(events.slice(0, 5), ["unloading", "wait", "unloading", "wait", "absent"]);
+  assert.equal(events.filter((event) => event === "bootstrap").length, 1);
+  assert.equal(manager.status().running, true);
+  events.length = 0;
+  transient = true;
+  manager.restart();
+  assert.deepEqual(events.slice(0, 5), ["unloading", "wait", "unloading", "wait", "absent"]);
+  assert.equal(events.filter((event) => event === "bootstrap").length, 2);
+  assert.equal(manager.status().running, true);
+  events.length = 0;
+  stuck = true;
+  assert.throws(() => manager.restart(), /Timed out waiting/);
+  assert.equal(events.length, 50);
+  assert.ok(events.every((event) => event === "wait"));
+});
+
+test("Linux 安装替换磁盘上存在但 systemd 未加载的用户单元", (t) => {
+  const root = tempDir(t);
+  const calls = [];
+  let active = false;
+  const manager = createServiceManager({
+    platform: "linux", homeDir: path.join(root, ".duoship"), userHome: root, env: {},
+    run(file, args) {
+      assert.equal(file, "systemctl");
+      calls.push(args[1]);
+      if (args[1] === "stop" || args[1] === "disable") return { status: 5, stderr: "Unit not loaded" };
+      if (args[1] === "is-active") return { status: active ? 0 : 3 };
+      return { status: 0 };
+    },
+  });
+  const unit = path.join(root, ".config", "systemd", "user", "duoship-node.service");
+  fs.mkdirSync(path.dirname(unit), { recursive: true });
+  fs.writeFileSync(unit, "old unit");
+  active = true;
+  assert.throws(() => manager.install([process.execPath, "duoship.mjs"]), /Could not stop/);
+  assert.equal(fs.readFileSync(unit, "utf8"), "old unit");
+  calls.length = 0;
+  active = false;
+  assert.equal(manager.install([process.execPath, "duoship.mjs"]), unit);
+  assert.match(fs.readFileSync(unit, "utf8"), /ExecStart=.*duoship\.mjs/);
+  assert.deepEqual(calls, ["stop", "is-active", "daemon-reload", "enable"]);
+  assert.throws(() => manager.stop(), /Could not disable/);
+});
+
+test("启动器在三个平台拒绝多行和 NUL，并转义 PowerShell 单引号", (t) => {
+  const root = tempDir(t);
+  const invalid = ["\r", "\n", "\0"];
+  const args = [process.execPath, "duoship.mjs"];
+  for (const platform of ["darwin", "linux", "win32"]) {
+    const options = { platform, homeDir: path.join(root, platform), userHome: root, uid: 501, env: {},
+      run() { assert.fail("无效参数不得调用服务管理器"); } };
+    for (const char of invalid) {
+      const manager = createServiceManager(options);
+      assert.throws(() => manager.install([...args, `before${char}after`]), /launcher argument/i);
+      const invalidEnv = createServiceManager({ ...options, env: { DUOSHIP_HUB_PROJECT: `before${char}after` } });
+      assert.throws(() => invalidEnv.writeLauncher(args), /DUOSHIP_HUB_PROJECT/);
+    }
+    assert.equal(fs.existsSync(options.homeDir), false);
+  }
+  const homeDir = path.join(root, "用户‘目录’");
+  const manager = createServiceManager({ platform: "win32", homeDir, userHome: root, env: {
+    DUOSHIP_HUB_PROJECT: "a'b‘c’d‚e‛f",
+  } });
+  const registration = fs.readFileSync(manager.writeLauncher([...args, "a'b‘c’d‚e‛f"]), "utf8");
+  const launcher = fs.readFileSync(path.join(homeDir, "launchers", "start-duoship-node.ps1"), "utf8");
+  assert.equal(registration[0], "\uFEFF");
+  assert.ok(registration.includes("用户‘‘目录’’"));
+  assert.equal(launcher[0], "\uFEFF");
+  assert.ok(launcher.includes("$env:DUOSHIP_HUB_PROJECT = 'a''b‘‘c’’d‚‚e‛‛f'"));
+  assert.ok(launcher.includes("'duoship.mjs' 'a''b‘‘c’’d‚‚e‛‛f'"));
+});
+
 test("join 默认调用服务管理器并验证已加入设备的真实中继健康检查", { timeout: 20_000 }, async (t) => {
   const { req, browser, relay, base, root, net } = await sharedHubFixture(t);
   const invited = (await req("/api/nodes/invite", postJson({ peerId: "auto-started" }, browser))).json();
@@ -2003,6 +2241,7 @@ test("join 默认调用服务管理器并验证已加入设备的真实中继健
     import { syncBuiltinESMExports } from "node:module";
     childProcess.spawnSync = (file, args) => {
       fs.appendFileSync(${JSON.stringify(path.join(root, "service-calls"))}, JSON.stringify([file, ...args]) + "\\n");
+      if (file === "launchctl" && args[0] === "print") return { status: 1 };
       return { status: 0, stdout: "" };
     };
     syncBuiltinESMExports();

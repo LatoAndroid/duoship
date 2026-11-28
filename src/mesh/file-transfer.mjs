@@ -31,7 +31,7 @@ export function limitBytes(limit, message) {
   return new Transform({
     transform(chunk, _encoding, done) {
       received += chunk.length;
-      if (received > limit) return done(new Error(message));
+      if (received > limit) return done(new FileLimitError(message));
       done(null, chunk);
     },
   });

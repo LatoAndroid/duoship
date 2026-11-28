@@ -86,7 +86,8 @@ const INPUT_KEYS = new Set([...FRONTMATTER_KEYS, "description", "body", "lang", 
   "forceOverride", "filePath", "archived", "task_id", "project_root"]);
 
 function isFrontmatterKey(key) {
-  return key && key.trim() === key && !key.startsWith("#") && !/[:\x00-\x1f\x7f]/.test(key);
+  return key && key.trim() === key && !key.startsWith("#") && !/[:\x00-\x1f\x7f]/.test(key)
+    && key !== "__proto__" && key !== "prototype" && !(key in Object.prototype);
 }
 
 function extensionFields(input) {
@@ -112,8 +113,12 @@ function serializeFrontmatter(meta) {
   return lines.join("\n");
 }
 
+export function validateImportedTaskId(id) {
+  if (validateTaskId(id) !== id) throw new Error("Expected a canonical lowercase task ID.");
+}
+
 export function normalizeImportedTask(content, id) {
-  validateTaskId(id);
+  validateImportedTaskId(id);
   const { meta, body } = parseFrontmatter(content);
   meta.id = id;
   if (meta.taskKind === "artifact") meta.artifactDir = `.duoship/artifacts/${id}/deliverables`;

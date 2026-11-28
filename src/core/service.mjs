@@ -10,13 +10,26 @@ function writeServiceFile(file, content) {
   fs.writeFileSync(file, content, { mode: 0o600 });
 }
 
-const psQuote = (value) => "'" + value.replaceAll("'", "''") + "'";
+const psQuote = (value) => "'" + value.replace(/['\u2018-\u201b]/g, (quote) => quote.repeat(2)) + "'";
 const xml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const systemdQuote = (value) => JSON.stringify(value.replaceAll("%", "%%"));
+const UNLOAD_POLL_MS = 100;
+const UNLOAD_TIMEOUT_MS = 5_000;
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(sleepBuffer, 0, 0, ms);
+}
+
+function validateLauncherValue(value, label) {
+  if (typeof value !== "string" || /[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid ${label}: expected a string without line breaks or NUL.`);
+  }
+}
 
 export function createServiceManager({
   role = "node", homeDir = getHomeStateDir(), platform = process.platform,
-  userHome = os.homedir(), uid = process.getuid?.(), env = process.env, run = spawnSync,
+  userHome = os.homedir(), uid = process.getuid?.(), env = process.env, run = spawnSync, sleep = sleepSync,
 } = {}) {
   if (!["node", "ui"].includes(role)) throw new Error("Service role must be node or ui.");
   if (!["darwin", "win32", "linux"].includes(platform)) throw new Error("Automatic startup is unavailable on this operating system.");
@@ -49,11 +62,17 @@ export function createServiceManager({
     return invoke("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
   }
 
-  function write(command, { launcherOnly = false } = {}) {
-    const file = launcherOnly && platform === "linux" ? path.join(launchers, `duoship-${role}.service`) : entryFile(role);
+  function launcherEnvironment(command) {
     const envKeys = ["PATH", "DUOSHIP_HUB_PROJECT", "DUOSHIP_MESH_FILE", "DUOSHIP_NODE_TOKEN_FILE", "DUOSHIP_WORKSPACES_ROOT"];
     const variables = { DUOSHIP_HOME: homeDir, ...Object.fromEntries(envKeys
       .filter((key) => typeof env[key] === "string" && env[key]).map((key) => [key, env[key]])) };
+    for (const arg of command) validateLauncherValue(arg, "launcher argument");
+    for (const [key, value] of Object.entries(variables)) validateLauncherValue(value, `launcher environment value ${key}`);
+    return variables;
+  }
+
+  function write(command, variables, { launcherOnly = false } = {}) {
+    const file = launcherOnly && platform === "linux" ? path.join(launchers, `duoship-${role}.service`) : entryFile(role);
     if (platform === "darwin") {
       const logDir = path.join(homeDir, "logs");
       fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
@@ -76,11 +95,12 @@ export function createServiceManager({
       ].join("\n"));
     } else if (platform === "win32") {
       const script = path.join(launchers, `start-duoship-${role}.ps1`);
-      writeServiceFile(script, [
+      // Windows PowerShell 5.1 需要 BOM 才能按 UTF-8 读取非 ASCII 字符。
+      writeServiceFile(script, "\uFEFF" + [
         ...Object.entries(variables).map(([key, value]) => `$env:${key} = ${psQuote(value)}`),
         "& " + command.map(psQuote).join(" "), "exit $LASTEXITCODE", "",
       ].join("\n"));
-      writeServiceFile(file, [
+      writeServiceFile(file, "\uFEFF" + [
         "$ErrorActionPreference = 'Stop'",
         '$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ' +
           psQuote('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + script + '"'),
@@ -103,9 +123,21 @@ export function createServiceManager({
     return file;
   }
 
+  function macServiceTarget(name) { return `gui/${uid}/${label(name)}`; }
+
+  function waitForUnload(name) {
+    for (let waited = 0; waited <= UNLOAD_TIMEOUT_MS; waited += UNLOAD_POLL_MS) {
+      const result = launchctl("print", macServiceTarget(name));
+      if (typeof result.status !== "number") requireSuccess(result, "check");
+      if (result.status !== 0) return;
+      if (waited < UNLOAD_TIMEOUT_MS) sleep(UNLOAD_POLL_MS);
+    }
+    throw new Error(`Timed out waiting for the old DuoShip ${name} service to unload. Stop it and retry.`);
+  }
+
   function status(name = role) {
     if (platform === "darwin") {
-      const result = launchctl("print", `gui/${uid}/${label(name)}`);
+      const result = launchctl("print", macServiceTarget(name));
       return { installed: fs.existsSync(plist(name)), running: result.status === 0 && /^\s*state = running\s*$/m.test(result.stdout) };
     }
     if (platform === "linux") {
@@ -118,13 +150,16 @@ export function createServiceManager({
 
   function stop(name = role, { replacing = false } = {}) {
     if (platform === "darwin") {
-      const result = launchctl("bootout", `gui/${uid}/${label(name)}`);
+      const result = launchctl("bootout", macServiceTarget(name));
       if (result.status !== 0 && fs.existsSync(plist(name))) launchctl("unload", plist(name));
+      waitForUnload(name);
       if (status(name).running) throw new Error(`The old DuoShip ${name} service is still running. Stop it and retry.`);
-      if (!replacing && fs.existsSync(plist(name))) requireSuccess(launchctl("disable", `gui/${uid}/${label(name)}`), "disable");
+      if (!replacing && fs.existsSync(plist(name))) requireSuccess(launchctl("disable", macServiceTarget(name)), "disable");
     } else if (platform === "linux") {
       const result = systemctl(...(replacing ? ["stop"] : ["disable", "--now"]), unit(name));
-      if (result.status !== 0 && (status(name).running || fs.existsSync(entryFile(name)))) requireSuccess(result, "stop");
+      if (result.status !== 0 && (status(name).running || (!replacing && fs.existsSync(entryFile(name))))) {
+        requireSuccess(result, replacing ? "stop" : "disable");
+      }
     } else {
       const result = powershell(`$ErrorActionPreference = 'Stop'; $t = Get-ScheduledTask -TaskName ${psQuote(task(name))} -ErrorAction SilentlyContinue; if ($t) { if ($t.State -eq 'Running') { Stop-ScheduledTask -InputObject $t }${replacing ? "" : "; Disable-ScheduledTask -InputObject $t | Out-Null"} }`);
       requireSuccess(result, "stop");
@@ -133,9 +168,17 @@ export function createServiceManager({
 
   function start() {
     if (platform === "darwin") {
-      launchctl("enable", `gui/${uid}/${label(role)}`);
-      const result = launchctl("bootstrap", `gui/${uid}`, plist(role));
-      if (result.status !== 0) requireSuccess(launchctl("load", "-w", plist(role)), "start");
+      launchctl("enable", macServiceTarget(role));
+      const file = plist(role);
+      const result = launchctl("bootstrap", `gui/${uid}`, file);
+      if (result.status === 0 || status().running) return;
+      if (result.status === 5 || /Bootstrap failed:\s*5:/.test(result.stderr || "")) {
+        sleep(UNLOAD_POLL_MS);
+        if (status().running) return;
+        const retry = launchctl("bootstrap", `gui/${uid}`, file);
+        if (retry.status === 0 || status().running) return;
+      }
+      requireSuccess(launchctl("load", "-w", file), "start");
     } else if (platform === "linux") {
       requireSuccess(systemctl("daemon-reload"), "reload");
       requireSuccess(systemctl("enable", "--now", isolated ? entryFile(role) : unit(role)), "start");
@@ -147,11 +190,12 @@ export function createServiceManager({
   }
 
   return {
-    writeLauncher: (command) => write(command, { launcherOnly: true }),
+    writeLauncher: (command) => write(command, launcherEnvironment(command), { launcherOnly: true }),
     install(command, { replaceUi = false } = {}) {
+      const variables = launcherEnvironment(command);
       if (replaceUi && role === "node") stop("ui", { replacing: false });
       stop(role, { replacing: true });
-      const file = write(command);
+      const file = write(command, variables);
       start();
       return file;
     },

@@ -23,6 +23,8 @@ import { validateTaskId } from "./worktree.mjs";
 const VALID_CASE_STATUS = new Set(["pass", "fail", "skipped", "blocked"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,80}$/;
 const INLINE_MEDIA_MAX_BYTES = 4 * 1024 * 1024;
+const RESERVED_TARGET_NAMES = new Set(["deliverables", "timeline.json"]);
+const RESERVED_MEDIA_NAMES = new Set(["run-result.json", "deliverables.json", "review-verdict.json", "timeline.json"]);
 
 export function assertSafeIdentifier(val, label = "id") {
   const s = String(val || "").trim();
@@ -128,12 +130,26 @@ export function listQaCases(projectRoot) {
     });
 }
 
+function reservedNameKey(name) {
+  // Windows 会将末尾带空格或点的路径分量解析为同名文件或目录。
+  return name.toLowerCase().replace(/[. ]+$/, "");
+}
+
+function rejectReservedMediaName(name) {
+  if (RESERVED_MEDIA_NAMES.has(reservedNameKey(name))) {
+    throw new Error(`Reserved QA media filename: "${name}". Rename the media file and retry.`);
+  }
+}
+
 export function validateRunResult(result) {
   if (!result || typeof result !== "object") {
     throw new Error("run-result.json must be a JSON object.");
   }
   if (!result.taskId) throw new Error("run-result.json missing required field: taskId");
-  assertSafeIdentifier(result.targetId, "targetId");
+  const targetId = assertSafeIdentifier(result.targetId, "targetId");
+  if (targetId.startsWith("_") || RESERVED_TARGET_NAMES.has(reservedNameKey(targetId))) {
+    throw new Error(`Reserved QA targetId: "${targetId}". Choose a different target ID.`);
+  }
   if (!Array.isArray(result.cases)) {
     throw new Error("run-result.json missing required array: cases");
   }
@@ -144,6 +160,10 @@ export function validateRunResult(result) {
     assertSafeIdentifier(c.id, "case.id");
     if (!VALID_CASE_STATUS.has(c.status)) {
       throw new Error(`Invalid status "${c.status}" in case "${c.id}". Expected pass|fail|skipped|blocked.`);
+    }
+    for (const media of [...(c.screenshots || []), ...(c.gifs || c.videos || [])]) {
+      const rel = typeof media === "string" ? media : media?.path;
+      if (rel) rejectReservedMediaName(path.posix.basename(String(rel).replaceAll("\\", "/")));
     }
   }
   return true;
@@ -167,6 +187,7 @@ function copyMediaList(mediaList, sourceDir, destDir) {
       continue;
     }
     const safeName = assertSafeBasename(path.basename(src), "media filename");
+    rejectReservedMediaName(safeName);
     const dst = path.resolve(destDir, safeName);
     if (!isPathInside(destDir, dst)) {
       throw new Error(`Media destination escaped target dir: "${safeName}"`);
