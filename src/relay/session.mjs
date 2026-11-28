@@ -8,7 +8,7 @@ const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_LIMIT = 5;
 
 export function isSecure(req, trustProxy) {
-  return Boolean(req.socket.encrypted || (trustProxy && req.headers["x-forwarded-proto"] === "https"));
+  return Boolean(req.socket.encrypted || (trustProxy && req.headers["x-forwarded-proto"]?.toLowerCase() === "https"));
 }
 
 export function isSameOrigin(req, trustProxy) {

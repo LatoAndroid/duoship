@@ -169,11 +169,15 @@ function getUiToken() {
   return localStorage.getItem("duoship_ui_token") || "";
 }
 
+let relayLoginRequired = false;
 function detectRelay(response) {
   if (response.headers.get("X-DuoShip-Relay") !== "1") return;
   state.relay = true;
   $("relay-sign-out").hidden = false;
-  if (response.status === 401) location.replace(workbenchUrl("/login"));
+  if (response.status === 401 && !relayLoginRequired) {
+    relayLoginRequired = true;
+    location.replace(workbenchUrl("/login"));
+  }
 }
 
 async function apiJson(url, opts = {}) {
@@ -281,8 +285,17 @@ function enableDemoMode(id) {
 }
 
 let hasConnectedSse = false;
+async function reconnectRelaySse() {
+  if (relayLoginRequired) return;
+  const response = await fetch(workbenchUrl("/api/state?summary=1")).catch(() => null);
+  if (response) detectRelay(response);
+  if (relayLoginRequired) return;
+  if (response?.status === 200) connectSse();
+  else setTimeout(reconnectRelaySse, 3000);
+}
+
 function connectSse() {
-  if (state.demoMode) return;
+  if (state.demoMode || relayLoginRequired) return;
   const token = getUiToken();
   const url = workbenchUrl("/api/events");
   if (token) url.searchParams.set("token", token);
@@ -300,8 +313,11 @@ function connectSse() {
   source.onerror = () => {
     $("live-indicator").classList.add("is-offline");
     setText($("live-sync-label"), t("live.offline"));
-    // EventSource 遇到离线期间的 503 会停止自动重连。
-    if (state.relay && source.readyState === EventSource.CLOSED) setTimeout(connectSse, 3000);
+    if (state.relay && source.readyState === EventSource.CLOSED) {
+      // 完全关闭的连接只启动一轮探测，以区分会话失效与桥接离线。
+      source.onerror = null;
+      void reconnectRelaySse();
+    }
   };
   source.addEventListener("job_delta", (event) => {
     void refreshJobs();

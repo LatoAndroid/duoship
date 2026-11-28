@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { Duplex } from "node:stream";
+import { Duplex, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 import { getBoardTask } from "../src/core/board.mjs";
 import { registerDeliverables, resolveArtifactDir } from "../src/core/deliverables.mjs";
 import { startBridge } from "../src/relay/bridge-client.mjs";
-import { normalizeBasePath } from "../src/relay/protocol.mjs";
+import { normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
 import { createRelayServer, startRelayServer } from "../src/relay/relay-server.mjs";
 import { createUiServer, startUiServer } from "../src/ui/server.mjs";
 
@@ -50,7 +52,8 @@ function socketPair(server) {
         if (!socket.peer.destroyed) socket.peer.destroy();
       },
     });
-    for (const method of ["setTimeout", "setNoDelay", "setKeepAlive", "ref", "unref"]) socket[method] = () => socket;
+    for (const method of ["setNoDelay", "setKeepAlive", "ref", "unref"]) socket[method] = () => socket;
+    socket.setTimeout = (timeout) => { socket.timeout = timeout; return socket; };
     socket.remoteAddress = "127.0.0.1";
     return socket;
   }
@@ -93,11 +96,20 @@ function testNetwork(t) {
       servers.set(port, service.server);
       return { ...service, port, url: `http://127.0.0.1:${port}` };
     },
-    open(url, { method = "GET", headers = {}, body, chunked = false } = {}) {
+    open(url, { method = "GET", headers = {}, body, chunked = false, earlyResponse = false } = {}) {
       const req = http.request(url, { method, headers, agent });
       const incoming = new Promise((resolve, reject) => {
+        let writeError;
         req.once("response", resolve);
-        req.once("error", reject);
+        req.on("error", (error) => {
+          if (earlyResponse && (error.code === "EPIPE" || error.code === "ECONNRESET")) {
+            // 若连接关闭前没有收到 HTTP 响应，仍将写入错误报告给测试。
+            writeError ??= error;
+            return;
+          }
+          reject(error);
+        });
+        req.once("close", () => { if (writeError) reject(writeError); });
       });
       if (chunked) req.write(body);
       req.end(chunked ? undefined : body);
@@ -178,19 +190,67 @@ test("relay init 生成独立私密令牌，默认保护已有配置并支持主
   assert.match(cli("start", "--access-token", "short").stderr, /Access token/);
 });
 
+test("Docker 的默认参数与 Compose 初始化命令使用中继子命令", (t) => {
+  const dockerfile = fs.readFileSync(new URL("../deploy/Dockerfile", import.meta.url), "utf8");
+  const compose = fs.readFileSync(new URL("../deploy/docker-compose.yml", import.meta.url), "utf8");
+  const entrypoint = JSON.parse(/^ENTRYPOINT (.+)$/m.exec(dockerfile)[1]);
+  const cmd = JSON.parse(/^CMD (.+)$/m.exec(dockerfile)[1]);
+  const composeCmd = JSON.parse(/^\s+command: (.+)$/m.exec(compose)[1]);
+  assert.deepEqual(entrypoint, ["node", "bin/duoship.mjs", "relay"]);
+  assert.deepEqual(cmd, ["start"]);
+  assert.deepEqual(composeCmd, cmd);
+  assert.match(compose, /^\s+- DUOSHIP_BASE_PATH$/m);
+  assert.match(compose, /^\s+- DUOSHIP_TRUST_PROXY=true$/m);
+  const home = tempDir(t);
+  const init = spawnSync(process.execPath, [...entrypoint.slice(1), "init"], {
+    encoding: "utf8", env: { ...process.env, DUOSHIP_HOME: home },
+  });
+  assert.equal(init.status, 0, init.stderr);
+  assert.ok(fs.existsSync(path.join(home, "relay-server.json")));
+});
+
+test("请求提前返回 413 时保留响应，缺少响应或连接异常时仍报错", async (t) => {
+  const net = testNetwork(t);
+  t.after(() => net.close());
+  let req;
+  t.mock.method(http, "request", () => {
+    req = new EventEmitter();
+    req.end = () => {};
+    return req;
+  });
+  for (const code of ["EPIPE", "ECONNRESET"]) {
+    const error = Object.assign(new Error(code), { code });
+    const incoming = net.request("http://localhost", { earlyResponse: true });
+    req.emit("error", error);
+    req.emit("response", Object.assign(Readable.from([Buffer.from("too large")]), { statusCode: 413 }));
+    req.emit("error", error);
+    req.emit("close");
+    assert.equal((await incoming).status, 413);
+    const missing = net.request("http://localhost", { earlyResponse: true });
+    req.emit("error", error);
+    req.emit("close");
+    await assert.rejects(missing, { code });
+  }
+  const refused = net.request("http://localhost", { earlyResponse: true });
+  req.emit("error", Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" }));
+  await assert.rejects(refused, { code: "ECONNREFUSED" });
+});
+
 test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", { timeout: 15_000 }, async (t) => {
   const net = testNetwork(t);
   const relay = await net.listen(startRelayServer, createRelayServer, {
     accessToken, bridgeToken, basePath: "/duoship/", trustProxy: true,
   });
   t.after(async () => { net.close(); await relay.stop(); });
-  const headers = { "X-Forwarded-Host": "workbench.example.invalid", "X-Forwarded-Proto": "https" };
+  const headers = { "X-Forwarded-Host": "workbench.example.invalid", "X-Forwarded-Proto": "HTTPS" };
   const req = (url, options = {}) => net.request(relay.url + prefix + url, {
     ...options, headers: { ...headers, ...options.headers },
   });
   assert.deepEqual((await req("/healthz")).json(), { ok: true, bridgeConnected: false });
   assert.equal((await req("/")).headers.location, prefix + "/login");
-  assert.equal((await req("/api/state")).status, 401);
+  const unauthenticated = await req("/api/state?summary=1");
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.headers["x-duoship-relay"], "1");
   assert.equal((await req("/app.js")).status, 401);
   assert.equal((await net.request(relay.url + "/duoship-other/healthz")).status, 404);
   assert.equal((await net.request(relay.url + "/duoship/%2e%2e/healthz")).status, 404);
@@ -203,6 +263,21 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
   assert.equal((await req("/api/state", { headers: bridgeAuth })).status, 401);
   assert.equal((await req("/api/state?token=" + accessToken)).status, 401);
   assert.equal((await req("/auth/login", postJson({ accessToken: bridgeToken }, { "X-Forwarded-For": "203.0.113.41" }))).status, 401);
+  for (const [body, status] of [["{", 400], [JSON.stringify({ accessToken: bridgeToken }), 401], [JSON.stringify({ accessToken }), 200]]) {
+    const json = await req("/auth/login", {
+      method: "POST", body,
+      headers: { "Content-Type": "Application/JSON; charset=utf-8", Origin: "https://workbench.example.invalid" },
+    });
+    assert.equal(json.status, status);
+    assert.match(json.headers["content-type"], /^application\/json/);
+    if (status === 200) assert.match(json.headers["set-cookie"][0], /; Secure$/);
+  }
+  const rejected = await req("/auth/login", {
+    method: "POST", earlyResponse: true,
+    headers: { "Content-Type": "APPLICATION/JSON", "Content-Length": 16 * 1024 + 1 },
+  });
+  assert.equal(rejected.status, 413);
+  assert.match(rejected.headers["content-type"], /^application\/json/);
 
   const wrongIp = "203.0.113.42";
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -229,7 +304,7 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
   const tampered = cookie.slice(0, -7) + "invalid";
   assert.equal((await req("/api/state", { headers: { Cookie: tampered } })).status, 401);
   assert.equal((await req("/_bridge/connect", options)).status, 401);
-  assert.equal((await req("/api/state", options)).status, 503);
+  assert.equal((await req("/api/state?summary=1", options)).status, 503);
   for (const metadata of [
     { "Sec-Fetch-Site": "cross-site" },
     { Origin: "https://other.example.invalid" },
@@ -242,7 +317,7 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
   assert.equal(logout.status, 303);
   assert.equal(logout.headers.location, prefix + "/login");
   assert.match(logout.headers["set-cookie"][0], /duoship_session=; Max-Age=0; Path=\/duoship/);
-  assert.equal((await req("/api/state", options)).status, 401);
+  assert.equal((await req("/api/state?summary=1", options)).status, 401);
 });
 
 test("根路径中继忽略未受信的转发信息", async (t) => {
@@ -260,6 +335,135 @@ test("根路径中继忽略未受信的转发信息", async (t) => {
   const [cookie] = login.headers["set-cookie"];
   assert.match(cookie, /Path=\/;/);
   assert.doesNotMatch(cookie, /; Secure/);
+});
+
+test("桥接在并发边界收到连续取消和新请求时保持连接并清理在途请求", { timeout: 15_000 }, async (t) => {
+  const net = testNetwork(t);
+  const relay = await net.listen(startRelayServer, createRelayServer, { accessToken, bridgeToken });
+  let control, bridge, target, slowSocket;
+  const active = new Map();
+  t.after(async () => {
+    await bridge?.stop();
+    net.close();
+    await relay.stop();
+    if (target?.server.listening) await new Promise((resolve) => target.server.close(resolve));
+  });
+  const makeTarget = () => {
+    const server = http.createServer((req, res) => {
+      active.set(req.url, res);
+      res.once("close", () => active.delete(req.url));
+    });
+    return { server };
+  };
+  target = await net.listen(async ({ port }) => {
+    const target = makeTarget();
+    await new Promise((resolve, reject) => {
+      target.server.once("error", reject);
+      target.server.listen(port, "127.0.0.1", resolve);
+    });
+    return { ...target, port: target.server.address().port };
+  }, makeTarget);
+  relay.server.prependListener("request", (req, res) => {
+    if (req.url === "/_bridge/connect") control = res;
+    if (req.url === "/api/slow") slowSocket = req.socket;
+  });
+  bridge = startBridge({ relay: relay.url, bridgeToken, target: target.url });
+  const health = () => net.request(relay.url + "/healthz");
+  await until(async () => (await health()).json().bridgeConnected);
+  const slow = net.request(relay.url + "/api/slow", { headers: access });
+  await until(() => active.has("/api/slow"));
+  assert.ok(slowSocket.timeout > 120_000);
+  active.get("/api/slow").end("ready");
+  const result = await slow;
+  assert.equal(result.status, 200);
+  assert.equal(result.text(), "ready");
+  await until(() => active.size === 0);
+  const connectedControl = control;
+  const request = () => {
+    const id = randomUUID();
+    return { type: "request", id, path: "/held/" + id, method: "GET", bodyLength: 0 };
+  };
+  const send = (messages) => connectedControl.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
+
+  // 测试两个边界：中继释放名额后的消息重叠，以及桥接达到自身上限时立即复用名额。
+  for (const limit of [64, 128]) {
+    const batch = Array.from({ length: limit - active.size }, request);
+    send(batch);
+    await until(() => active.size === limit || connectedControl.destroyed);
+    assert.equal(active.size, limit);
+    const canceled = batch[0];
+    const replacement = request();
+    send([{ type: "cancel", id: canceled.id }, replacement]);
+    await until(() => active.has(replacement.path) || connectedControl.destroyed);
+    assert.ok(active.has(replacement.path));
+    await until(() => !active.has(canceled.path));
+    assert.equal(active.size, limit);
+    assert.equal(control, connectedControl);
+    assert.equal(connectedControl.destroyed, false);
+  }
+  await bridge.stop();
+  await until(() => active.size === 0);
+  await until(async () => !(await health()).json().bridgeConnected);
+});
+
+test("中继 SSE 在离线时单次重试、恢复时立即连接、会话失效时返回子路径登录页", async () => {
+  // 在独立上下文运行实际前端连接逻辑，用可控的 EventSource、探测请求和计时器重现故障。
+  const source = fs.readFileSync(new URL("../src/ui/public/app.js", import.meta.url), "utf8");
+  const auth = source.slice(source.indexOf("function getUiToken("), source.indexOf("async function apiJson("));
+  const live = source.slice(source.indexOf("let hasConnectedSse"), source.indexOf("async function refreshJobs("));
+  const sources = [];
+  const probes = [];
+  const timers = [];
+  const redirects = [];
+  const page = new URL("https://workbench.example.invalid/duoship/");
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const respond = (status) => ({ status, headers: new Headers({ "X-DuoShip-Relay": "1" }) });
+  runInNewContext(auth + live + "\nconnectSse();", {
+    state: { relay: true },
+    $: () => ({ classList: { add() {} } }),
+    setText() {},
+    t: (key) => key,
+    workbenchUrl: (url) => new URL("." + url, page),
+    location: { replace: (url) => redirects.push(url.pathname) },
+    EventSource: class {
+      static CLOSED = 2;
+      constructor(url) { this.url = url; sources.push(this); }
+      addEventListener() {}
+      fail(readyState = 2) { this.readyState = readyState; this.onerror?.(); }
+    },
+    fetch: (url) => new Promise((resolve, reject) => probes.push({ url, resolve, reject })),
+    setTimeout: (callback, ms) => timers.push({ callback, ms }),
+  });
+
+  assert.equal(sources[0].url.pathname, "/duoship/api/events");
+  sources[0].fail(0);
+  assert.equal(probes.length, 0);
+  sources[0].fail();
+  sources[0].fail();
+  assert.equal(probes.length, 1);
+  assert.equal(probes[0].url.href, page.href + "api/state?summary=1");
+  probes[0].resolve(respond(503));
+  await settle();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 3000);
+  timers.shift().callback();
+  probes[1].reject(new Error("Network unavailable"));
+  await settle();
+  assert.equal(timers.length, 1);
+  assert.equal(sources.length, 1);
+  timers.shift().callback();
+  probes[2].resolve(respond(200));
+  await settle();
+  assert.equal(timers.length, 0);
+  assert.equal(sources.length, 2);
+  sources[0].fail();
+  assert.equal(probes.length, 3);
+  sources[1].fail();
+  probes[3].resolve(respond(401));
+  await settle();
+  assert.deepEqual(redirects, ["/duoship/login"]);
+  assert.equal(timers.length, 0);
+  assert.equal(sources.length, 2);
 });
 
 test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取消及桥接切换", { timeout: 25_000 }, async (t) => {
@@ -387,12 +591,16 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
   assert.equal(head.headers["content-length"], "64");
   assert.equal(head.body.length, 0);
 
-  const largeBody = Buffer.alloc(2 * 1024 * 1024 + 1);
-  for (const chunked of [false, true]) {
+  for (const upload of [
+    // 声明长度已超限时，仅发送请求头，直接验证中继无需读取请求体即可拒绝。
+    { headers: { ...headers, "Content-Length": REQUEST_LIMIT + 1 } },
+    { headers, body: Buffer.alloc(REQUEST_LIMIT + 1), chunked: true },
+  ]) {
     const rejected = await net.request(url + "/api/tasks", {
-      method: "POST", headers, body: largeBody, chunked,
+      method: "POST", earlyResponse: true, ...upload,
     });
     assert.equal(rejected.status, 413);
+    assert.deepEqual(rejected.json(), { error: "Payload too large" });
   }
 
   await until(() => heartbeats > 0 && events.join("").includes(": keepalive"), 20_000);

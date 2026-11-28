@@ -8,5 +8,5 @@ USER node
 ENV DUOSHIP_HOME=/home/node/.duoship \
     DUOSHIP_RELAY_HOST=0.0.0.0
 EXPOSE 4620
-ENTRYPOINT ["node", "bin/duoship.mjs"]
-CMD ["relay", "start"]
+ENTRYPOINT ["node", "bin/duoship.mjs", "relay"]
+CMD ["start"]

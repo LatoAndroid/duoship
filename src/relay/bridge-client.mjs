@@ -7,6 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { bridgeEndpoints, checkBridgeToken } from "./config.mjs";
 import { HTTP_METHODS, IDLE_TIMEOUT_MS, REQUEST_LIMIT, TUNNEL_ID, requestHeaders, requestUrl, responseHeaders } from "./protocol.mjs";
 
+// 中继结束浏览器响应后，桥接可能仍在等待另一条连接的上传回执。
+const MAX_ACTIVE_JOBS = 128;
+
 function exchange(url, options, input) {
   const transport = url.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
@@ -109,6 +112,7 @@ export function startBridge({
     const abort = () => connection.abort();
     lifetime.signal.addEventListener("abort", abort, { once: true });
     const jobs = new Map();
+    const draining = new Set();
     let timeout;
     const armTimeout = () => {
       clearTimeout(timeout);
@@ -141,27 +145,34 @@ export function startBridge({
           reply.resume();
           if (reply.statusCode !== 204) throw new Error("Bridge heartbeat rejected");
         } else if (message.type === "cancel") {
-          jobs.get(message.id)?.controller.abort();
+          const job = jobs.get(message.id);
+          if (!job) continue;
+          jobs.delete(message.id);
+          draining.add(job);
+          job.controller.abort();
         } else if (message.type === "request") {
           if (!TUNNEL_ID.test(message.id) || !requestUrl(message.path) || !HTTP_METHODS.has(message.method) ||
               !Number.isInteger(message.bodyLength) || message.bodyLength < 0 || message.bodyLength > REQUEST_LIMIT ||
-              jobs.size >= 64 || jobs.has(message.id)) {
+              jobs.size >= MAX_ACTIVE_JOBS || jobs.has(message.id)) {
             throw new Error("Invalid bridge request");
           }
           const controller = new AbortController();
           const task = proxy(message, session, controller.signal)
             // 浏览器取消时，响应上传和控制消息可能经不同连接到达。
             .catch(() => controller.abort())
-            .finally(() => jobs.delete(message.id));
-          jobs.set(message.id, { controller, task });
+            .finally(() => {
+              if (!draining.delete(job)) jobs.delete(message.id);
+            });
+          const job = { controller, task };
+          jobs.set(message.id, job);
         }
       }
     } finally {
       abort();
       lifetime.signal.removeEventListener("abort", abort);
       clearTimeout(timeout);
-      const running = [...jobs.values()];
-      for (const { controller } of running) controller.abort();
+      const running = [...jobs.values(), ...draining];
+      for (const { controller } of jobs.values()) controller.abort();
       await Promise.all(running.map(({ task }) => task));
     }
   }

@@ -7,7 +7,8 @@ import {
 
 const MAX_PENDING = 64;
 const MAX_CONTROL_BACKLOG = 256 * 1024;
-const RESPONSE_TIMEOUT_MS = 30_000;
+const RESPONSE_TIMEOUT_MS = 120_000;
+export const RELAY_SOCKET_TIMEOUT_MS = IDLE_TIMEOUT_MS + 15_000;
 
 function decodeResponse(value) {
   if (typeof value !== "string" || value.length > 8192) throw new Error("Invalid response metadata");
@@ -43,6 +44,7 @@ export function createTunnel({ sendJson, offline }) {
     const { res, req, pathname } = job;
     if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) return res.destroy();
+    res.setTimeout(RELAY_SOCKET_TIMEOUT_MS);
     if (!req.complete) {
       res.setHeader("Connection", "close");
       req.resume();
@@ -126,6 +128,7 @@ export function createTunnel({ sendJson, offline }) {
     }
     job.upload = req;
     clearTimeout(job.timer);
+    job.res.setTimeout(RELAY_SOCKET_TIMEOUT_MS);
     const streaming = upstream.headers["content-type"]?.startsWith("text/event-stream");
     if (streaming) {
       upstream.headers["cache-control"] = "no-cache";
@@ -148,6 +151,8 @@ export function createTunnel({ sendJson, offline }) {
     const job = { id: randomUUID(), bridge: active, req, res, pathname, session, dispatched: false };
     pending.set(job.id, job);
     res.once("close", () => remove(job, !res.writableFinished));
+    // 等待上游响应头时，由请求计时器先返回 504，避免连接空闲超时提前关闭。
+    res.setTimeout(RESPONSE_TIMEOUT_MS + 1000);
     job.timer = setTimeout(() => fail(job, 504), RESPONSE_TIMEOUT_MS);
     let body;
     try {

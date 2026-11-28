@@ -29,7 +29,7 @@ Nginx 连接中继时需使用 HTTP/1.1，关闭请求和响应缓冲，并为�
 在 DuoShip 安装包或源码目录运行：
 
 ```sh
-export DUOSHIP_BASE_PATH=/duoship   # 挂载在根路径时留空。
+export DUOSHIP_BASE_PATH=/duoship   # 可选，不设置时使用卷内配置。
 docker compose -f deploy/docker-compose.yml run --rm relay init
 docker compose -f deploy/docker-compose.yml up -d
 ```

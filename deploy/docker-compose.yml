@@ -3,10 +3,10 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    command: ["relay", "start"]
+    command: ["start"]
     environment:
-      DUOSHIP_BASE_PATH: ${DUOSHIP_BASE_PATH:-}
-      DUOSHIP_TRUST_PROXY: "true"
+      - DUOSHIP_BASE_PATH
+      - DUOSHIP_TRUST_PROXY=true
     ports:
       - "127.0.0.1:4620:4620"
     volumes:

@@ -1,9 +1,9 @@
 import http from "node:http";
 import { bearerToken, checkRelayTokens, tokenMatches } from "./config.mjs";
 import { loginPage, offlinePage, sendPage } from "./pages.mjs";
-import { BodyLimitError, HTTP_METHODS, IDLE_TIMEOUT_MS, MUTATIONS, normalizeBasePath, readBody, requestUrl } from "./protocol.mjs";
+import { BodyLimitError, HTTP_METHODS, MUTATIONS, normalizeBasePath, readBody, requestUrl } from "./protocol.mjs";
 import { createLoginLimiter, createSessions, isSameOrigin } from "./session.mjs";
-import { createTunnel } from "./tunnel.mjs";
+import { createTunnel, RELAY_SOCKET_TIMEOUT_MS } from "./tunnel.mjs";
 
 function sendJson(res, status, value) {
   const body = JSON.stringify(value);
@@ -33,34 +33,31 @@ export function createRelayServer({ accessToken, bridgeToken, basePath = "", tru
     return sendJson(res, 503, { error: "Workbench host offline", bridgeConnected: false });
   } });
 
-  function loginError(req, res, status, error) {
-    if (req.headers["content-type"]?.startsWith("application/json")) return sendJson(res, status, { error });
-    return sendPage(res, status, loginPage(basePath, status));
-  }
-
   async function login(req, res) {
+    const json = req.headers["content-type"]?.toLowerCase().startsWith("application/json");
+    const loginError = (status, error) => json
+      ? sendJson(res, status, { error }) : sendPage(res, status, loginPage(basePath, status));
     const retryAfter = limiter.attempt(req);
     if (retryAfter) {
       res.setHeader("Retry-After", String(retryAfter));
-      return loginError(req, res, 429, "Too many login attempts");
+      return loginError(429, "Too many login attempts");
     }
     let token;
     const timeout = setTimeout(() => req.destroy(), 30_000);
     try {
       const body = (await readBody(req, 16 * 1024)).toString("utf8");
-      token = req.headers["content-type"]?.startsWith("application/json")
-        ? JSON.parse(body)?.accessToken : new URLSearchParams(body).get("accessToken");
+      token = json ? JSON.parse(body)?.accessToken : new URLSearchParams(body).get("accessToken");
     } catch (error) {
       if (res.destroyed) return;
       if (error instanceof BodyLimitError) {
         res.setHeader("Connection", "close");
-        return loginError(req, res, 413, "Payload too large");
+        return loginError(413, "Payload too large");
       }
-      return loginError(req, res, 400, "Invalid login request");
+      return loginError(400, "Invalid login request");
     } finally {
       clearTimeout(timeout);
     }
-    if (!tokenMatches(token, accessToken)) return loginError(req, res, 401, "Invalid access token");
+    if (!tokenMatches(token, accessToken)) return loginError(401, "Invalid access token");
     limiter.reset(req);
     const previous = sessions.read(req);
     if (previous) {
@@ -68,7 +65,7 @@ export function createRelayServer({ accessToken, bridgeToken, basePath = "", tru
       tunnel.endSession(previous);
     }
     res.setHeader("Set-Cookie", sessions.issue(req));
-    if (req.headers["content-type"]?.startsWith("application/json")) return sendJson(res, 200, { ok: true });
+    if (json) return sendJson(res, 200, { ok: true });
     return redirect(res, 303, basePath + "/");
   }
 
@@ -129,7 +126,7 @@ export function createRelayServer({ accessToken, bridgeToken, basePath = "", tru
       sendJson(res, 500, { error: "Relay request failed" });
     });
   });
-  server.timeout = IDLE_TIMEOUT_MS + 15_000;
+  server.timeout = RELAY_SOCKET_TIMEOUT_MS;
 
   return {
     server,

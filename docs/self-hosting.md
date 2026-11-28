@@ -29,7 +29,7 @@ Nginx needs HTTP/1.1 towards the relay, request and response buffering disabled,
 From the DuoShip package or source directory:
 
 ```sh
-export DUOSHIP_BASE_PATH=/duoship   # Leave empty for the root mount.
+export DUOSHIP_BASE_PATH=/duoship   # Optional. Omit to use the volume's config.
 docker compose -f deploy/docker-compose.yml run --rm relay init
 docker compose -f deploy/docker-compose.yml up -d
 ```
