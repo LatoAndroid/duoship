@@ -222,7 +222,7 @@ function qaEvidenceStage(target, cases) {
 }
 
 export function buildTaskTimeline(projectRoot, taskId, {
-  jobsDir = path.join(getHomeStateDir(), "controller-jobs"), includeLegacyJobs = true,
+  jobsDir = path.join(getHomeStateDir(), "controller-jobs"), includeLegacyJobs = true, useLocalWorktree = true,
 } = {}) {
   const id = validateTaskId(taskId);
   const persisted = readStages(taskDirectory(projectRoot, id));
@@ -253,7 +253,7 @@ export function buildTaskTimeline(projectRoot, taskId, {
     });
   }
   const task = getBoardTask(projectRoot, id) || listArchivedTasks(projectRoot).find((entry) => entry.id === id);
-  const workspace = task?.taskKind === "artifact" ? null : taskWorkspace(projectRoot, id);
+  const workspace = !useLocalWorktree || task?.taskKind === "artifact" ? null : taskWorkspace(projectRoot, id);
   const verdict = workspace?.taskDir
     ? readJsonIfExists(path.join(workspace.taskDir, ".task-meta", "review-verdict.json"), null) : null;
   if (verdict?.recordedAt) {

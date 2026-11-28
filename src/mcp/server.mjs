@@ -16,7 +16,7 @@ import {
   updateBoardTask,
 } from "../core/board.mjs";
 import {
-  findProjectRoot,
+  connectionMode, findProjectRoot,
   loadMeshConfig,
   loadProjectConfig,
   loadProjectRegistry,
@@ -25,7 +25,6 @@ import {
 import { detectCliDefaultModels, detectEnvironment } from "../core/detect.mjs";
 import {
   exportStaticHtmlReport,
-  getTaskQaMatrix,
   ingestQaRun,
   recommendQaPlan,
 } from "../core/qa.mjs";
@@ -34,6 +33,7 @@ import {
   createTaskWorkspace,
   getTaskWorkspaceDiff,
   landTaskWorkspace,
+  loadTaskWorkspaceManifest,
   pushTaskTestBranches,
   recordReviewVerdict,
 } from "../core/worktree.mjs";
@@ -130,7 +130,7 @@ const TOOLS = [
         body: { type: "string" },
       },
       required: ["title"],
-      additionalProperties: false,
+      additionalProperties: true,
     },
   },
   {
@@ -162,7 +162,7 @@ const TOOLS = [
         appendLog: { type: "string" },
       },
       required: ["task_id"],
-      additionalProperties: false,
+      additionalProperties: true,
     },
   },
   {
@@ -426,39 +426,59 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
   }
 
   async function callTool(name, args = {}) {
-    if (name === "duoship_projects_list") return loadProjectRegistry();
+    if (name === "duoship_projects_list") {
+      if (connectionMode(loadMeshConfig()) !== "relay") return loadProjectRegistry();
+      const { client } = getClient();
+      return client.hub()?.projects() ?? loadProjectRegistry();
+    }
     const { root, client } = getClient(args.project_root);
+    const hubBoard = () => client.hub();
     switch (name) {
       case "duoship_env_detect":
         return detectEnvironment(root);
       case "duoship_board_list":
-        return { projectRoot: root, tasks: listBoardTasks(root) };
+        return hubBoard()?.call("/api/tasks") ?? { projectRoot: root, tasks: listBoardTasks(root) };
       case "duoship_board_create": {
-        const mesh = loadMeshConfig();
-        return createBoardTask(root, { ...args, createdByNode: mesh.self });
+        return hubBoard()?.createTask(args) ?? createBoardTask(root, { ...args, createdByNode: loadMeshConfig().self });
       }
       case "duoship_board_update":
-        return updateBoardTask(root, args.task_id, args);
+        return hubBoard()?.updateTask(args.task_id, args) ?? updateBoardTask(root, args.task_id, args);
       case "duoship_deliverables_register":
-        return registerTaskDeliverables(root, args.task_id, args.items);
+        return hubBoard()?.registerDeliverables(args.task_id, args.items) ?? registerTaskDeliverables(root, args.task_id, args.items);
       case "duoship_artifact_deliver":
-        return deliverArtifact(root, args.task_id, args);
+        return hubBoard()?.deliverArtifact(args.task_id, args) ?? deliverArtifact(root, args.task_id, args);
       case "duoship_capture_pull":
         return await client.pullRemoteCapture(args.peer, args.task_id);
-      case "duoship_timeline_append":
-        return mutateTaskTimeline(root, args.task_id, { ...args, stageId: args.stage_id });
+      case "duoship_timeline_append": {
+        const input = { ...args, stageId: args.stage_id };
+        return hubBoard()?.appendTimeline(args.task_id, input) ?? mutateTaskTimeline(root, args.task_id, input);
+      }
       case "duoship_worktree_create": {
-        const manifest = createTaskWorkspace(root, {
+        const hub = hubBoard();
+        const task = hub ? await hub.getTask(args.task_id) : getBoardTask(root, args.task_id);
+        const self = loadMeshConfig().self;
+        if (hub && task?.taskKind === "artifact") throw new Error("Artifact tasks use a shared deliverables folder.");
+        if (hub && task?.worktreeNode && task.worktreeNode !== self) throw new Error("The worktree belongs to another device.");
+        let manifest;
+        if (hub && task) {
+          try { manifest = loadTaskWorkspaceManifest(root, args.task_id).manifest; } catch {}
+        }
+        manifest ??= createTaskWorkspace(root, {
           taskId: args.task_id,
           repos: args.repos,
           title: args.title,
           baseBranch: args.base_branch,
         });
-        if (getBoardTask(root, manifest.taskId)) {
-          updateBoardTask(root, manifest.taskId, {
+        if (task) {
+          const patch = {
             worktreeDir: manifest.workDir,
             appendLog: `Created isolated worktree at ${manifest.taskDir} (slot ${manifest.slot}).`,
-          });
+          };
+          if (hub) {
+            if (task.worktreeNode !== self || task.worktreeDir !== manifest.workDir) {
+              await hub.updateTask(manifest.taskId, { ...patch, worktreeNode: self });
+            }
+          } else updateBoardTask(root, manifest.taskId, patch);
         }
         return manifest;
       }
@@ -467,22 +487,31 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
       case "duoship_worktree_push_test":
         return pushTaskTestBranches(root, args.task_id);
       case "duoship_worktree_land": {
+        const hub = hubBoard();
+        const task = hub ? await hub.getTask(args.task_id) : getBoardTask(root, args.task_id);
+        if (hub && task?.worktreeNode && task.worktreeNode !== loadMeshConfig().self) throw new Error("Land on the device that owns this worktree.");
         const landed = landTaskWorkspace(root, args.task_id, {
           push: Boolean(args.push),
           ffOnly: Boolean(args.ff_only),
           skipReviewGate: Boolean(args.skip_review_gate),
+          requireReview: Boolean(hub),
         });
-        if (getBoardTask(root, args.task_id)) {
-          updateBoardTask(root, args.task_id, {
-            status: "shipped",
-            challengeActive: false,
-            worktreeDir: "",
+        if (task) {
+          const patch = {
+            status: "shipped", challengeActive: false, worktreeDir: "",
             appendLog: `Landed to base branch (${landed.landed.map((l) => `${l.repoId}@${l.baseBranch}`).join(", ")}).`,
-          });
+          };
+          if (hub) {
+            await hub.updateTask(args.task_id, patch);
+            await hub.appendTimeline(args.task_id, { phase: "land", status: "passed",
+              summary: patch.appendLog, commits: Object.fromEntries(landed.landed.map((entry) => [entry.repoId, entry.commit])) });
+          } else updateBoardTask(root, args.task_id, patch);
         }
         return landed;
       }
       case "duoship_review_record": {
+        const hub = hubBoard();
+        if (hub) return hub.recordReview(args.task_id, args);
         const rec = recordReviewVerdict(root, args.task_id, {
           verdict: args.verdict,
           reviewer: args.reviewer || "independent-reviewer",
@@ -497,11 +526,17 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
         }
         return rec;
       }
-      case "duoship_worktree_clean":
-        return cleanTaskWorkspace(root, args.task_id, {
+      case "duoship_worktree_clean": {
+        const hub = hubBoard();
+        const task = hub && await hub.getTask(args.task_id);
+        if (task?.worktreeNode && task.worktreeNode !== loadMeshConfig().self) throw new Error("Clean on the device that owns this worktree.");
+        const cleaned = cleanTaskWorkspace(root, args.task_id, {
           force: Boolean(args.force),
           deleteRemote: Boolean(args.delete_remote),
         });
+        if (task) await hub.updateTask(args.task_id, { worktreeDir: "", worktreeNode: "" });
+        return cleaned;
+      }
       case "duoship_agent_nodes":
         return await client.listNodes();
       case "duoship_agent_start":
@@ -555,9 +590,9 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
         if (args.peer) {
           return await client.pullRemoteArtifacts(args.peer, args.task_id, args.target_id);
         }
-        return ingestQaRun(root, args.result, { sourceDir: args.source_dir || "" });
+        return hubBoard()?.ingestQa(args.result, args.source_dir) ?? ingestQaRun(root, args.result, { sourceDir: args.source_dir || "" });
       case "duoship_qa_export":
-        return exportStaticHtmlReport(root, args.task_id, args.output_file || "");
+        return hubBoard()?.exportQa(args.task_id, args.output_file) ?? exportStaticHtmlReport(root, args.task_id, args.output_file || "");
       default:
         throw new Error(`Unknown tool: ${name}`);
     }

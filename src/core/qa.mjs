@@ -1,3 +1,4 @@
+import { resolveContainedPath } from "./deliverables.mjs";
 /**
  * QA Matrix Risk Router, Evidence Protocol (`run-result.json` v1),
  * Visual Baseline Tracker, and Self-Contained Static HTML Report Exporter.
@@ -417,6 +418,14 @@ export function getTaskQaMatrix(projectRoot, taskId) {
   };
 }
 
+function containedMediaDataUrl(root, relative) {
+  try {
+    return fileToDataUrl(resolveContainedPath(root, relative));
+  } catch {
+    return "";
+  }
+}
+
 function fileToDataUrl(absPath) {
   if (!fs.existsSync(absPath)) return "";
   const stat = fs.statSync(absPath);
@@ -448,21 +457,21 @@ export function exportStaticHtmlReport(projectRoot, taskId, outputFile) {
   const artifactsRoot = getDefaultArtifactsRoot(projectRoot);
 
   // Embed media inline so the exported report.html is 100% standalone & shareable.
-  const embeddedCells = {};
+  const embeddedCells = Object.create(null);
   for (const [caseId, row] of Object.entries(matrix.cells)) {
-    embeddedCells[caseId] = {};
+    embeddedCells[caseId] = Object.create(null);
     for (const [targetId, cell] of Object.entries(row)) {
-      const targetDir = path.join(artifactsRoot, id, targetId);
+      const mediaBase = `${id}/${targetId}`;
       const screenshots = (cell.screenshots || []).map((s) => ({
         ...s,
-        dataUrl: s.missing ? "" : fileToDataUrl(path.join(targetDir, s.path)),
+        dataUrl: s.missing ? "" : containedMediaDataUrl(artifactsRoot, `${mediaBase}/${s.path}`),
       }));
       const gifs = (cell.gifs || []).map((g) => ({
         ...g,
-        dataUrl: g.missing ? "" : fileToDataUrl(path.join(targetDir, g.path)),
+        dataUrl: g.missing ? "" : containedMediaDataUrl(artifactsRoot, `${mediaBase}/${g.path}`),
       }));
       const baselineDataUrl = cell.baselineScreenshot
-        ? fileToDataUrl(path.join(artifactsRoot, cell.baselineScreenshot))
+        ? containedMediaDataUrl(artifactsRoot, cell.baselineScreenshot)
         : "";
       embeddedCells[caseId][targetId] = {
         ...cell,

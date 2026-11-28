@@ -14,10 +14,15 @@ export function isPeerId(value) {
 
 export function peerRequestPath(method, raw) {
   const url = requestUrl(raw);
-  if (!url || url.search) return null;
+  if (!url) return null;
   try {
     const [resource, ...segments] = url.pathname.slice(1).split("/");
     const names = segments.map((part) => assertSafeBasename(decodeURIComponent(part)));
+    if (resource === "worktrees" && names.length === 2) {
+      if (method === "GET" && names[1] === "diff" && (!url.search || url.search === "?full=1")) return resource;
+      if (method === "POST" && ["land", "review"].includes(names[1]) && !url.search) return resource;
+    }
+    if (url.search) return null;
     if (resource === "health" && method === "GET" && !names.length) return resource;
     if (resource === "jobs") {
       if (method === "GET" && names.length <= 1) return resource;
@@ -86,3 +91,20 @@ export async function readBody(req, limit = REQUEST_LIMIT) {
 }
 
 export class BodyLimitError extends Error {}
+
+export class RelayRequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function readRelayJson(req, limit) {
+  try {
+    const parsed = JSON.parse((await readBody(req, limit)).toString("utf8") || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch (error) {
+    if (error instanceof BodyLimitError) throw new RelayRequestError(413, "Request body is too large.");
+  }
+  throw new RelayRequestError(400, "Expected a JSON object.");
+}

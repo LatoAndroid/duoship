@@ -27,7 +27,7 @@ function checkPeerId(id) {
 
 export function validateRelayPeers(peers = {}, bridgeToken, password, passwordHash) {
   if (!peers || typeof peers !== "object" || Array.isArray(peers)) throw new Error("Invalid relay peer registry.");
-  const credentials = [bridgeToken, password];
+  const credentials = [bridgeToken, password, passwordHash];
   const registry = new Map(Object.entries(peers).map(([id, entry]) => {
     checkPeerId(id);
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("Invalid relay peer entry.");
@@ -178,8 +178,7 @@ function applyRelayAccount(config, { username, password, bridgeToken }, keepPlai
   Object.assign(config, { username, bridgeToken });
 }
 
-function updateRelayServerConfig(edit) {
-  const file = relayServerConfigPath();
+export function updateRelayServerConfig(edit, file = relayServerConfigPath()) {
   return withDirectoryLock(path.dirname(file), "relay-server", () => {
     const config = loadPrivateConfig(file, true);
     edit(config);
@@ -196,7 +195,7 @@ export function listRelayPeers() {
 export function editRelayPeer(action, id, { token, tags = [] } = {}) {
   checkPeerId(id);
   return updateRelayServerConfig((config) => {
-    checkBridgeToken(config.bridgeToken);
+    if (config.bridgeToken !== undefined) checkBridgeToken(config.bridgeToken);
     const peers = validateRelayPeers(config.peers, config.bridgeToken, config.password, config.passwordHash);
     const existing = peers.get(id);
     if (action === "add" && existing) throw new Error("Peer already exists. Use relay peer rotate to change its token.");
@@ -255,6 +254,9 @@ export function relayOptions(flags) {
     bridgeToken: option(flags["bridge-token"], "DUOSHIP_BRIDGE_TOKEN", config.bridgeToken),
     peers: config.peers,
     trustProxy: booleanOption(option(flags["trust-proxy"], "DUOSHIP_TRUST_PROXY", config.trustProxy, false)),
+    proxyMode: booleanOption(flags["proxy-bridge"] ?? config.proxyMode ?? false),
+    configFile: fs.existsSync(relayServerConfigPath()) ? relayServerConfigPath() : undefined,
+    publicUrl: flags["public-url"] ?? config.publicUrl,
   };
 }
 
@@ -281,7 +283,14 @@ export function bridgeOptions(flags, localUi = false) {
   if (name !== undefined && (typeof name !== "string" || name.length > 80 || /[\x00-\x1f\x7f]/.test(name))) {
     throw new Error("Bridge name must be a label of up to 80 characters.");
   }
-  return { relay, bridgeToken, target, name };
+  return { relay, bridgeToken, target, name, ...(config.proxyMode === true ? { proxyMode: true } : {}) };
+}
+
+export function saveJoinedPeer(relay, { peerId, peerToken }) {
+  relayEndpoint(relay);
+  checkPeerId(peerId);
+  checkPeerToken(peerToken);
+  return saveRelayConfig(path.join(getHomeStateDir(), "relay-peer.json"), { relay, peerId, peerToken }, true);
 }
 
 export function relayPeerOptions(flags = {}, { token, initialize = false } = {}) {
@@ -295,6 +304,19 @@ export function relayPeerOptions(flags = {}, { token, initialize = false } = {})
   checkPeerId(peerId);
   checkPeerToken(peerToken);
   const options = { relay, peerId, peerToken };
-  if (initialize) saveRelayConfig(defaultFile, options, true);
+  if (initialize) saveJoinedPeer(relay, options);
   return options;
+}
+
+export function relayCredentials() {
+  if (fs.existsSync(path.join(getHomeStateDir(), "relay-peer.json"))) {
+    const { relay, peerToken, peerId } = relayPeerOptions();
+    return { relay, token: peerToken, peerId };
+  }
+  return bridgeCredentials();
+}
+
+export function bridgeCredentials() {
+  const { relay, bridgeToken, proxyMode } = bridgeOptions({}, true);
+  return { relay, token: bridgeToken, bridge: true, proxyMode };
 }

@@ -76,7 +76,9 @@ Run `duoship mode show` to see the active mode and `duoship mode set <mode>` to 
 | `local` | Run jobs and QA on this computer. |
 | `lan` | Connect directly to devices on a trusted LAN. The controller uses `modes.lan.peers`. |
 | `tailscale` | Connect directly to devices on the same Tailscale network. The controller uses `modes.tailscale.peers`. For a private browser link, run `tailscale serve --bg http://127.0.0.1:4600` on the controller. |
-| `relay` | Connect the Workbench and peers outbound to your HTTPS server. The relay registry supplies the peer list. See the [self-hosting setup](self-hosting.md). |
+| `relay` | Host the shared Workbench on your HTTPS server. Start the Hub, then invite each computer with `duoship join`. Devices connect outbound and start automatically at sign-in. See the [self-hosting setup](self-hosting.md). |
+
+In relay mode, MCP, `duoship task` and `duoship timeline` share the Hub board. The project ID comes from `.duoship/project.json` or the folder name. Set `DUOSHIP_HUB_PROJECT` to share a project across differently named checkouts, or pass `--project` to CLI board commands. Use `duoship service install|restart|stop|status` to manage automatic startup.
 
 For a direct connection, run `duoship node init --mode lan --name qa-laptop` or `duoship node init --mode tailscale --name qa-laptop` on the peer. LAN detection uses IPv4 in `10/8`, `172.16/12` or `192.168/16`. Tailscale detection uses IPv4 in `100.64/10`. Initialization reports an error when the selected network has no matching address. Use `--bind-host <ip>` to set an address explicitly. Run `duoship node start --mode <mode>` in the peer’s project folder, or use the generated startup script.
 

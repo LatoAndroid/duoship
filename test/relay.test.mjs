@@ -12,6 +12,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
+import { createTaskWorkspace } from "../src/core/worktree.mjs";
+import { createHubClient } from "../src/relay/hub-client.mjs";
+import { createServiceManager } from "../src/core/service.mjs";
 import { createBoardTask, getBoardTask } from "../src/core/board.mjs";
 import { writeJson, writeJsonAtomic } from "../src/core/config.mjs";
 import { computeManifestDigest, loadDeliverables, MAX_CAPTURE_FILE_BYTES, registerDeliverables, resolveArtifactDir, verifyDeliverablesIntegrity } from "../src/core/deliverables.mjs";
@@ -20,7 +23,7 @@ import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { createPeerNodeServer, startPeerNodeServer } from "../src/mesh/node-server.mjs";
 import { startBridge, startPeerBridge } from "../src/relay/bridge-client.mjs";
 import { relayOptions, relayPeerOptions } from "../src/relay/config.mjs";
-import { normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
+import { HEARTBEAT_MS, normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
 import { createRelayServer, startRelayServer } from "../src/relay/relay-server.mjs";
 import { createUiServer, startUiServer } from "../src/ui/server.mjs";
 
@@ -176,7 +179,7 @@ function assertPasswordHash(value, password) {
 }
 
 test("中继拒绝不符合规则的账号、密码、哈希及桥接令牌", () => {
-  const config = { ...account, bridgeToken };
+  const config = { ...account, bridgeToken, proxyMode: true };
   for (const invalid of [undefined, null, 123, "a", "a".repeat(65), "a b", "user\n", "用户"]) {
     assert.throws(() => createRelayServer({ ...config, username: invalid }), /Username/);
   }
@@ -268,7 +271,7 @@ function mockCliListen(host, port, { stopAfterListen = false } = {}) {
 test("ui --demo 在保存的中继模式下保留正在运行的工作台桥接", async (t) => {
   const { home, run } = connectionCli(t);
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken });
+  const relay = await net.listen(startRelayServer, createRelayServer, { proxyMode: true, ...account, bridgeToken });
   let connections = 0;
   relay.server.prependListener("request", (req) => {
     if (req.url === "/_bridge/connect") connections += 1;
@@ -316,7 +319,7 @@ test("ui 拒绝中继选项冲突并显示无效私密配置的原因", (t) => {
   const start = () => run(["ui", "--port", "0"], mockCliListen("127.0.0.1", 0, { stopAfterListen: true }));
   const missing = start();
   assert.equal(missing.status, 0, missing.stderr);
-  assert.match(missing.stderr, /Configure relay-client\.json and restart to connect to the relay\.\s*$/);
+  assert.match(missing.stderr, /Join a relay.*relay-client\.json for legacy proxy mode\.\s*$/);
   const warns = (message) => {
     const result = start();
     assert.equal(result.status, 0, result.stderr);
@@ -390,7 +393,7 @@ test("node start --mode relay 读取命令行凭据、连接中继并在 SIGTERM
   const peerToken = randomUUID();
   const config = { ...account, bridgeToken, peers: { [peerId]: { peerToken } }, basePath: prefix };
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, config);
+  const relay = await net.listen(startRelayServer, createRelayServer, { ...config, proxyMode: true });
   t.after(async () => {
     net.close();
     await relay.stop();
@@ -403,7 +406,7 @@ test("node start --mode relay 读取命令行凭据、连接中继并在 SIGTERM
     import http from "node:http";
     import { Duplex } from "node:stream";
     import { createRelayServer } from ${JSON.stringify(new URL("../src/relay/relay-server.mjs", import.meta.url).href)};
-    const { server } = createRelayServer(${JSON.stringify(config)});
+    const { server } = createRelayServer(${JSON.stringify({ ...config, proxyMode: true })});
     ${socketPair.toString()}
     http.Agent.prototype.createConnection = (options) => {
       assert.equal(Number(options.port), ${relay.port});
@@ -669,7 +672,7 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
   syncBuiltinESMExports();
   t.after(() => { scrypt.mock.restore(); syncBuiltinESMExports(); });
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, {
+  const relay = await net.listen(startRelayServer, createRelayServer, { proxyMode: true,
     ...account, bridgeToken, basePath: "/duoship/", trustProxy: true,
   });
   t.after(async () => { net.close(); await relay.stop(); });
@@ -805,7 +808,7 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
 
 test("根路径中继忽略未受信的转发信息", async (t) => {
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken });
+  const relay = await net.listen(startRelayServer, createRelayServer, { proxyMode: true, ...account, bridgeToken });
   t.after(async () => { net.close(); await relay.stop(); });
   const spoofed = { "X-Forwarded-Host": "other.example.invalid", "X-Forwarded-Proto": "https" };
   assert.equal((await net.request(relay.url + "/")).headers.location, "/login");
@@ -822,7 +825,7 @@ test("根路径中继忽略未受信的转发信息", async (t) => {
 
 test("桥接在并发边界收到连续取消和新请求时保持连接并清理在途请求", { timeout: 15_000 }, async (t) => {
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken });
+  const relay = await net.listen(startRelayServer, createRelayServer, { proxyMode: true, ...account, bridgeToken });
   let control, bridge, target, slowSocket;
   const active = new Map();
   t.after(async () => {
@@ -972,7 +975,7 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
   });
   const salt = randomBytes(16);
   const passwordHash = `scrypt$${salt.toString("base64url")}$${scryptSync(password, salt, 32).toString("base64url")}`;
-  relay = await net.listen(startRelayServer, createRelayServer, { username, passwordHash, bridgeToken, basePath: prefix, trustProxy: true });
+  relay = await net.listen(startRelayServer, createRelayServer, { proxyMode: true, username, passwordHash, bridgeToken, basePath: prefix, trustProxy: true });
   ui = await net.listen(startUiServer, createUiServer, { projectRoot, jobsDir: path.join(root, "jobs") });
   const url = relay.url + prefix;
   const connect = () => startBridge({ relay: url + "/", bridgeToken, target: ui.url });
@@ -1145,8 +1148,8 @@ for (const basePath of ["", prefix]) {
     const bearer = (value) => ({ Authorization: "Bearer " + value });
     const peers = { "peer-a": { peerToken: a, tags: ["qa", "desk"] }, "peer-b": { peerToken: b } };
     const net = testNetwork(t);
-    const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken, peers, basePath });
-    const relayConfig = { relay: relay.url + basePath + "/", bridgeToken };
+    const relay = await net.listen(startRelayServer, createRelayServer, { proxyMode: true, ...account, bridgeToken, peers, basePath });
+    const relayConfig = { proxyMode: true, relay: relay.url + basePath + "/", bridgeToken };
     const base = relay.url + basePath;
     let primary, replacement, bridge, node, ui, openFile;
     t.after(async () => {
@@ -1168,7 +1171,8 @@ for (const basePath of ["", prefix]) {
     t.mock.method(globalThis, "fetch", () => assert.fail("Relay mode used direct peer transport"));
 
     const req = (route, options) => net.request(base + route, options);
-    const discovery = async () => (await req("/_bridge/peers", { headers: bridgeAuth })).json().peers;
+    const discovery = async () => (await req("/_bridge/peers", { headers: bridgeAuth })).json().peers
+      .map(({ id, tags, online }) => ({ id, tags, online }));
     const browser = sessionHeaders(await req("/auth/login", postJson(account)));
     assert.deepEqual(await discovery(), [
       { id: "peer-a", tags: ["qa", "desk"], online: false }, { id: "peer-b", tags: [], online: false },
@@ -1412,3 +1416,645 @@ for (const basePath of ["", prefix]) {
     assert.equal(isolated.transport.code, "relay_unreachable");
   });
 }
+
+function deviceAuth(token) {
+  return { Authorization: `Bearer ${token}` };
+}
+
+async function sharedHubFixture(t, options = {}) {
+  const root = tempDir(t);
+  const home = path.join(root, "state");
+  const previous = process.env.DUOSHIP_HOME;
+  process.env.DUOSHIP_HOME = home;
+  const hubDir = path.join(home, "hub");
+  const net = testNetwork(t);
+  const services = [];
+  t.after(async () => {
+    await Promise.all(services.map((service) => service.bridge?.stop()));
+    net.close();
+    await Promise.all(services.map((service) => service.stop()));
+    if (previous === undefined) delete process.env.DUOSHIP_HOME;
+    else process.env.DUOSHIP_HOME = previous;
+  });
+  const configFile = path.join(home, "relay-server.json");
+  const config = { ...account, bridgeToken, basePath: prefix, trustProxy: true, customSetting: "keep", ...options };
+  writeJsonAtomic(configFile, config);
+  const relay = await net.listen(startRelayServer, createRelayServer, { ...config, hubDir, configFile });
+  services.push(relay);
+  const base = relay.url + prefix;
+  const req = (route, opts) => net.request(base + route, opts);
+  const browser = sessionHeaders(await req("/auth/login", postJson(account)));
+  const readConfig = () => JSON.parse(fs.readFileSync(configFile, "utf8"));
+  const openEvents = async () => {
+    const connection = net.open(base + "/api/events", { headers: browser });
+    await connection.incoming.then((response) => {
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.headers["x-accel-buffering"], "no");
+      assert.equal(response.headers["referrer-policy"], "same-origin");
+    });
+    return connection;
+  };
+  async function join(id, from = bridgeAuth, input = {}, headers = {}) {
+    const invited = await req(from === browser ? "/api/nodes/invite" : "/_hub/invites", postJson({ peerId: id, ...input }, from));
+    assert.equal(invited.status, 201, invited.text());
+    const invite = invited.json();
+    const result = await req("/_peer/join", postJson({ code: invite.inviteCode }, headers));
+    assert.equal(result.status, 200, result.text());
+    const peer = result.json();
+    const peerAuth = deviceAuth(peer.peerToken);
+    return {
+      ...peer, auth: peerAuth, invite, credentials: { relay: base, token: peer.peerToken, peerId: id },
+      async startNode(projectRoot, nodeOptions = {}) {
+        const token = randomBytes(32).toString("base64url");
+        const target = await net.listen(startPeerNodeServer, createPeerNodeServer, {
+          mode: "relay", token, projectRoot, stateDir: path.join(home, id + "-jobs"), ...nodeOptions,
+        });
+        services.push(target);
+        target.bridge = startPeerBridge({ relay: base, target: target.url, nodeToken: token, ...peer });
+        await until(async () => (await req("/_hub/peers", { headers: peerAuth })).json().peers.find(({ id: current }) => id === current)?.online);
+        return target;
+      },
+    };
+  }
+  return { base, browser, configFile, hubDir, home, join, net, openEvents, readConfig, relay, req, root };
+}
+
+test("共享 Hub 无设备时可访问，邀请限时且原子消费，轮换和删除立即生效", { timeout: 15_000 }, async (t) => {
+  const { req, base, browser, openEvents, readConfig, configFile, join, net } = await sharedHubFixture(t);
+  assert.deepEqual((await req("/healthz")).json(), { ok: true, mode: "hub" });
+  const home = await req("/", { headers: browser });
+  assert.equal(home.status, 200);
+  assert.match(home.text(), /name="duoship-relay".*btn-add-device/s);
+  assert.equal(home.headers["referrer-policy"], "same-origin");
+  const initial = (await req("/api/state", { headers: browser })).json();
+  assert.equal(initial.hub, true);
+  assert.deepEqual(initial.tasks, []);
+  assert.deepEqual((await req("/api/nodes", { headers: browser })).json().nodes, []);
+  for (const headers of [{ Origin: "https://wrong.example" }, { "Sec-Fetch-Site": "cross-site" }, { "Sec-Fetch-Site": "same-site" }]) {
+    assert.equal((await req("/api/nodes/invite", postJson({ peerId: "blocked" }, { ...browser, ...headers }))).status, 403);
+  }
+  assert.equal((await req("/_hub/invites", postJson({ peerId: "browser" }, browser))).status, 401);
+  assert.equal((await req("/_bridge/invites", postJson({ peerId: "browser" }, browser))).status, 401);
+  assert.equal((await req("/api/nodes/invite", postJson({ peerId: "bridge" }, bridgeAuth))).status, 401);
+  assert.equal((await req("/api/nodes/invite", postJson({ peerId: "..", tags: ["qa"] }, browser))).status, 400);
+  assert.equal((await req("/api/nodes/invite", postJson({ peerId: "bad", tags: [""] }, browser))).status, 400);
+  assert.equal((await req("/api/nodes/invite", postJson({ peerId: "bad", tags: [bridgeToken] }, browser))).status, 400);
+
+  const observation = await openEvents();
+  const stream = await observation.incoming;
+  let events = "";
+  stream.on("data", (chunk) => { events += chunk; });
+  t.after(() => observation.req.destroy());
+  const a = await join("qa-a", browser, { tags: ["desk", "qa"] });
+  await until(() => events.includes("event: nodes_changed"));
+  assert.equal(a.invite.relay, base);
+  assert.deepEqual(readConfig().peers["qa-a"], { peerToken: a.peerToken, tags: ["desk", "qa"] });
+  assert.equal(readConfig().customSetting, "keep");
+  if (process.platform !== "win32") assert.equal(fs.statSync(configFile).mode & 0o777, 0o600);
+  const listing = async () => (await req("/_hub/peers", { headers: a.auth })).json().peers;
+  assert.equal((await listing())[0].disconnectReason, "never_connected");
+  assert.equal((await req("/auth/login", postJson(account, a.auth))).status, 401);
+  assert.equal((await req("/api/nodes", { headers: { ...browser, ...a.auth } })).status, 401);
+  assert.equal((await req("/_bridge/peers", { headers: a.auth })).status, 401);
+  assert.equal((await req("/_peer/qa-a/connect", { headers: bridgeAuth })).status, 401);
+  assert.equal((await req("/_peer/qa-a/connect", { headers: browser })).status, 401);
+  assert.equal((await req("/_hub/invites", postJson({ peerId: "qa-a" }, a.auth))).status, 409);
+
+  const invite = (await req("/_hub/invites", postJson({ peerId: "qa-b", ttlSec: 1 }, a.auth))).json();
+  assert.ok(Math.abs(Date.parse(invite.expiresAt) - Date.now() - 60_000) < 3000);
+  assert.equal((await req("/_peer/join", postJson({ code: invite.inviteCode }, browser))).status, 401);
+  const concurrent = await Promise.all([1, 2].map(() => req("/_peer/join", postJson({ code: invite.inviteCode }))));
+  assert.deepEqual(concurrent.map((res) => res.status).sort(), [200, 401]);
+  const b = concurrent.find((res) => res.status === 200).json();
+  assert.notEqual(a.peerToken, b.peerToken);
+  assert.equal((await req("/_peer/qa-b/connect", { headers: a.auth })).status, 401);
+  assert.equal((await req("/_peer/qa-a/some-session/ping", { method: "POST", headers: deviceAuth(b.peerToken) })).status, 401);
+
+  const clock = Date.now;
+  const expired = (await req("/_bridge/invites", postJson({ peerId: "expired", ttlSec: 60 }, bridgeAuth))).json();
+  const mockedNow = t.mock.method(Date, "now", () => clock() + 61_000);
+  assert.equal((await req("/_peer/join", postJson({ code: expired.inviteCode }))).status, 401);
+  mockedNow.mock.restore();
+  const limited = { "X-Forwarded-For": "203.0.113.22" };
+  for (let i = 0; i < 5; i++) assert.equal((await req("/_peer/join", postJson({ code: "missing" }, limited))).status, 401);
+  const throttled = await req("/_peer/join", postJson({ code: "missing" }, limited));
+  assert.equal(throttled.status, 429);
+  assert.ok(Number(throttled.headers["retry-after"]) > 0);
+
+  const connection = net.open(base + "/_peer/qa-a/connect", { headers: { ...a.auth, "X-DuoShip-Bridge-Instance": randomUUID() } });
+  const incoming = await connection.incoming;
+  incoming.resume();
+  assert.equal(incoming.statusCode, 200);
+  assert.equal((await listing())[0].online, true);
+  assert.ok((await listing())[0].connectedAt);
+  connection.req.destroy();
+  await until(async () => (await listing())[0].disconnectReason === "disconnected");
+  assert.ok((await listing())[0].lastSeenAt);
+
+  const active = net.open(base + "/_peer/qa-a/connect", { headers: { ...a.auth, "X-DuoShip-Bridge-Instance": randomUUID() } });
+  const activeStream = await active.incoming;
+  const closed = new Promise((resolve) => activeStream.once("close", resolve));
+  activeStream.resume();
+  const rotated = await join("qa-a", browser, { rotate: true });
+  await closed;
+  assert.notEqual(rotated.peerToken, a.peerToken);
+  assert.equal((await req("/_hub/peers", { headers: a.auth })).status, 401);
+  const current = (await req("/api/nodes", { headers: browser })).json().nodes;
+  assert.equal(current.find(({ id }) => id === "qa-a").disconnectReason, "replaced");
+  for (const route of ["/api/nodes", "/healthz", "/_hub/peers", "/_bridge/peers"]) {
+    const headers = route.startsWith("/api") ? browser : bridgeAuth;
+    const response = await req(route, { headers });
+    assert.equal(response.status, 200);
+    assertSecretFree({ stdout: response.text(), stderr: "" }, a.peerToken, b.peerToken, rotated.peerToken,
+      bridgeToken, invite.inviteCode, a.invite.inviteCode, rotated.invite.inviteCode);
+  }
+  assert.ok(!fs.readFileSync(configFile, "utf8").includes(rotated.invite.inviteCode));
+  assert.deepEqual((await req("/_hub/peers/qa-b", { method: "DELETE", headers: rotated.auth })).json(), { deleted: true, id: "qa-b" });
+  assert.deepEqual((await req("/api/nodes/qa-a", { method: "DELETE", headers: browser })).json(), { deleted: true, id: "qa-a" });
+  assert.equal(Object.hasOwn(readConfig(), "peers"), false);
+  assert.equal((await req("/api/state", { headers: browser })).status, 200);
+});
+
+function git(cwd, ...args) {
+  const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+test("对等设备共用任务、实时事件、QA、作业和 commit 绑定的工作树合入", { timeout: 20_000 }, async (t) => {
+  const { root, req, join, browser, openEvents } = await sharedHubFixture(t);
+  const name = "same-project";
+  const projectA = path.join(root, "project-a");
+  const projectB = path.join(root, "project-b");
+  fs.mkdirSync(projectA);
+  fs.mkdirSync(projectB);
+  git(projectA, "init", "-b", "main");
+  git(projectA, "config", "user.email", "duoship@example.invalid");
+  git(projectA, "config", "user.name", "DuoShip Test");
+  fs.writeFileSync(path.join(projectA, "code.txt"), "base\n");
+  git(projectA, "add", "code.txt");
+  git(projectA, "commit", "-m", "基础提交");
+  const worker = path.join(root, "worker.mjs");
+  fs.writeFileSync(worker, 'import fs from "node:fs"; const value = fs.readFileSync(0, "utf8").trim(); console.log(JSON.stringify({ type: "turn.completed", message: value }));');
+  writeJson(path.join(projectA, ".duoship", "project.json"), {
+    name, repos: [{ id: "main", path: "." }],
+    adapters: { worker: { command: process.execPath, args: [worker] } },
+  });
+  writeJson(path.join(projectB, ".duoship", "project.json"), { name });
+  const previous = process.env.DUOSHIP_WORKSPACES_ROOT;
+  process.env.DUOSHIP_WORKSPACES_ROOT = path.join(root, "worktrees");
+  t.after(() => {
+    if (previous === undefined) delete process.env.DUOSHIP_WORKSPACES_ROOT;
+    else process.env.DUOSHIP_WORKSPACES_ROOT = previous;
+  });
+  const a = await join("device-a", browser);
+  const b = await join("device-b", a.auth);
+  const node = await a.startNode(projectA, { defaultAdapter: "worker" });
+  const clientA = createMeshClient(projectA, { mode: "relay", relayConfig: a.credentials });
+  const clientB = createMeshClient(projectB, { mode: "relay", relayConfig: b.credentials });
+  const hubA = clientA.hub();
+  const hubB = clientB.hub();
+  assert.equal(hubA.project, name);
+  assert.equal(hubB.project, name);
+  assert.equal((await hubA.projects()).activeId, name);
+  assert.ok((await clientB.listNodes()).nodes.some((entry) => entry.id === "device-a" && entry.online));
+  const select = await req("/api/projects/active", { ...postJson({ id: name }, browser), method: "PUT" });
+  assert.equal(select.status, 200, select.text());
+  const events = await openEvents();
+  t.after(() => events.req.destroy());
+  let changes = "";
+  (await events.incoming).on("data", (chunk) => { changes += chunk; });
+  const taskId = "shared-task";
+  const task = await hubA.createTask({ id: taskId, title: "Shared board", flowId: { name: "fixture" }, worktreeNode: "device-a" });
+  assert.equal(task.createdByNode, "device-a");
+  await until(() => changes.includes("event: board_changed") && changes.includes('"projectId":"same-project"'));
+  const list = await hubB.call("/api/tasks");
+  assert.equal(list.tasks[0].id, taskId);
+  await hubB.updateTask(taskId, { priority: "high", anotherExtension: ["a"] });
+  const shared = (await req("/api/state", { headers: browser })).json().tasks[0];
+  assert.deepEqual(shared.flowId, { name: "fixture" });
+  assert.equal(shared.worktreeNode, "device-a");
+  assert.deepEqual(shared.anotherExtension, ["a"]);
+  await hubB.appendTimeline(taskId, { stageId: "phase-note", phase: "coding", status: "passed", summary: "共享进度" });
+  await until(() => changes.includes("event: timeline_delta"));
+
+  const job = await clientB.startJob({ target: "device-a", taskId, adapter: "worker", prompt: "来自设备 B", waitSeconds: 4 });
+  assert.equal(job.status, "completed");
+  assert.equal(job.lastMessage, "来自设备 B");
+  assert.equal(node.runner.list().length, 1);
+
+  const qaDir = path.join(root, "qa");
+  fs.mkdirSync(qaDir);
+  const shot = Buffer.from("screen evidence");
+  fs.writeFileSync(path.join(qaDir, "screen.png"), shot);
+  await hubA.ingestQa({ taskId, targetId: "desktop", cases: [{ id: "smoke", title: "Smoke", status: "pass", screenshots: ["screen.png"] }] }, qaDir);
+  const timeline = (await req(`/api/tasks/${taskId}/timeline`, { headers: browser })).json();
+  assert.ok(timeline.stages.some((stage) => stage.id === "phase-note" && stage.summary === "共享进度"));
+  assert.ok(timeline.stages.some((stage) => stage.jobId === job.jobId));
+  assert.equal(timeline.qa.summary.pass, 1);
+  const exposed = await req(`/api/artifacts/${taskId}/desktop/screen.png`, { headers: browser });
+  assert.deepEqual(exposed.body, shot);
+  const report = await hubB.exportQa(taskId, path.join(root, "export.html"));
+  assert.match(fs.readFileSync(report.outputPath, "utf8"), /data:image\/png;base64/);
+
+  const manifest = createTaskWorkspace(projectA, { taskId });
+  fs.writeFileSync(path.join(manifest.workDir, "code.txt"), "reviewed\n");
+  git(manifest.workDir, "add", "code.txt");
+  git(manifest.workDir, "commit", "-m", "提交工作树变更");
+  const route = `/api/tasks/${taskId}`;
+  const diff = (await req(route + "/diff?full=1", { headers: browser })).json();
+  assert.match(diff.repos[0].diff, /\+reviewed/);
+  assert.equal((await req(route + "/land", postJson({ skipReviewGate: true }, browser))).status, 400);
+  const first = await hubB.recordReview(taskId, { verdict: "PASS" });
+  assert.equal(first.commits.main, git(manifest.workDir, "rev-parse", "HEAD"));
+  fs.appendFileSync(path.join(manifest.workDir, "code.txt"), "updated\n");
+  git(manifest.workDir, "commit", "-am", "补充变更");
+  assert.match((await req(route + "/land", postJson({}, browser))).json().error, /changed since review/);
+  await hubA.recordReview(taskId, { verdict: "PASS" });
+  await hubA.updateTask(taskId, { status: "needs_human" });
+  const landed = await req(route + "/land", postJson({ requireReady: true }, browser));
+  assert.equal(landed.status, 200, landed.text());
+  assert.equal((await hubB.getTask(taskId)).status, "shipped");
+  assert.match(fs.readFileSync(path.join(projectA, "code.txt"), "utf8"), /updated/);
+  await node.bridge.stop();
+  await until(async () => !(await req("/_hub/peers", { headers: b.auth })).json().peers.find(({ id }) => id === "device-a").online);
+  assert.match((await req(route + "/diff", { headers: browser })).json().note, /offline/);
+});
+
+function runHubCli(relay, env, argv, { input = "", preload = "" } = {}) {
+  // 子进程走与主测试相同的 HTTP/socket 路径。沙箱中仅用 IPC 转运原始 HTTP 字节。
+  const usePipe = !relay.server.listening;
+  const transport = usePipe ? `
+    import http from "node:http";
+    import { Duplex } from "node:stream";
+    import { randomUUID } from "node:crypto";
+    const sockets = new Map();
+    const active = new Set();
+    const listenFor = (id, needed) => {
+      if (needed) active.add(id);
+      else active.delete(id);
+      if (active.size) process.channel.ref();
+      else process.channel.unref();
+    };
+    const send = (message) => { if (process.connected) process.send(message); };
+    http.Agent.prototype.createConnection = (options) => {
+      if (Number(options.port) !== ${relay.port}) throw new Error("Unexpected test connection.");
+      const id = randomUUID();
+      const socket = new Duplex({
+        read() {},
+        write(chunk, _, done) { send({ kind: "data", id, data: chunk.toString("base64") }); done(); },
+        final(done) { send({ kind: "end", id }); done(); },
+        destroy(error, done) { sockets.delete(id); listenFor(id, false); send({ kind: "destroy", id }); done(error); },
+      });
+      socket.setTimeout = () => socket;
+      for (const key of ["setNoDelay", "setKeepAlive"]) socket[key] = () => socket;
+      socket.ref = () => { listenFor(id, true); return socket; };
+      socket.unref = () => { listenFor(id, false); return socket; };
+      socket.ref();
+      sockets.set(id, socket);
+      send({ kind: "open", id });
+      return socket;
+    };
+    process.on("message", ({ kind, id, data }) => {
+      const socket = sockets.get(id);
+      if (kind === "data") socket?.push(Buffer.from(data, "base64"));
+      if (kind === "end") socket?.push(null);
+      if (kind === "destroy") socket?.destroy();
+    });
+    process.channel.unref();
+  ` : "";
+  const setup = preload + transport;
+  const args = setup ? ["--import", "data:text/javascript;base64," + Buffer.from(setup).toString("base64")] : [];
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [...args, "bin/duoship.mjs", ...argv], {
+      env, stdio: usePipe ? ["pipe", "pipe", "pipe", "ipc"] : "pipe",
+    });
+    const timer = setTimeout(() => child.kill(), 12_000);
+    const sockets = new Map();
+    const send = (message) => { if (child.connected) child.send(message, () => {}); };
+    child.on("message", ({ kind, id, data }) => {
+      if (kind === "open") {
+        const socket = socketPair(relay.server);
+        sockets.set(id, socket);
+        socket.on("data", (chunk) => send({ kind: "data", id, data: chunk.toString("base64") }));
+        socket.on("end", () => send({ kind: "end", id }));
+        socket.on("close", () => { sockets.delete(id); send({ kind: "destroy", id }); });
+        socket.on("error", () => {});
+        return;
+      }
+      const socket = sockets.get(id);
+      if (kind === "data") socket?.write(Buffer.from(data, "base64"));
+      if (kind === "end") socket?.end();
+      if (kind === "destroy") socket?.destroy();
+    });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (data) => { stdout += data; });
+    child.stderr.setEncoding("utf8").on("data", (data) => { stderr += data; });
+    child.on("error", reject);
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      for (const socket of sockets.values()) socket.destroy();
+      resolve({ status, stdout, stderr });
+    });
+    child.stdin.end(input);
+  });
+}
+
+test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运行中的 Hub", { timeout: 25_000 }, async (t) => {
+  const { relay, base, home, hubDir, req, browser, readConfig, root } = await sharedHubFixture(t, { publicUrl: "https://hub.example.invalid/duoship" });
+  const configFile = path.join(home, "relay-server.json");
+  writeJsonAtomic(configFile, { ...readConfig(), port: relay.port });
+  const deviceHome = path.join(root, "joined-home");
+  const project = path.join(root, "migrated-project");
+  fs.mkdirSync(project);
+  const relayEnv = { ...cleanEnv, DUOSHIP_HOME: home };
+  const env = { ...cleanEnv, DUOSHIP_HOME: deviceHome };
+  const run = (args, opts) => runHubCli(relay, env, [...args, "--project-root", project], opts);
+  const inviteCli = await runHubCli(relay, relayEnv, ["relay", "invite", "cli-device", "--tags", "qa,desk", "--ttl", "600", "--json"]);
+  assert.equal(inviteCli.status, 0, inviteCli.stderr);
+  assertSecretFree(inviteCli, bridgeToken, password);
+  const invite = JSON.parse(inviteCli.stdout);
+  assert.equal(invite.relay, "https://hub.example.invalid/duoship");
+  assert.match(invite.command, /duoship join --relay/);
+  const args = ["join", "--relay", base, "--code-stdin", "--no-service"];
+  const joined = await run(args, { input: invite.inviteCode + "\n" });
+  assert.equal(joined.status, 0, joined.stderr);
+  const device = JSON.parse(fs.readFileSync(path.join(deviceHome, "relay-peer.json"), "utf8"));
+  assert.deepEqual(device, { relay: base, peerId: "cli-device", peerToken: readConfig().peers["cli-device"].peerToken });
+  assertSecretFree(joined, invite.inviteCode, device.peerToken, bridgeToken, password);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(deviceHome, "mesh.json"), "utf8")), { self: "cli-device", mode: "relay" });
+  for (const file of ["relay-peer.json", "mesh.json", "node-token"]) {
+    if (process.platform !== "win32") assert.equal(fs.statSync(path.join(deviceHome, file)).mode & 0o777, 0o600);
+  }
+  assert.equal(fs.existsSync(path.join(deviceHome, "launchers")), false);
+  const duplicate = await run(args, { input: invite.inviteCode + "\n" });
+  assert.equal(duplicate.status, 1);
+  assertSecretFree(duplicate, invite.inviteCode, device.peerToken);
+  const nonTls = await run(["join", "--relay", "http://relay.example.invalid", "--code", invite.inviteCode, "--no-service"]);
+  assert.equal(nonTls.status, 1);
+  assertSecretFree(nonTls, invite.inviteCode);
+
+  const meta = path.join(project, ".duoship");
+  const marker = path.join(root, "hook-ran");
+  writeJson(path.join(meta, "project.json"), { name: "migration", deliveryHooks: {
+    local: { command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`] },
+  }, adapters: { injected: { command: process.execPath, args: ["-v"] } } });
+  writeJson(path.join(meta, "qa-matrix.json"), { version: 1, targets: [], suites: [] });
+  const importedTask = createBoardTask(project, { id: "archived-code", title: "History", flowId: "migration-flow", worktreeNode: "cli-device" });
+  const archive = path.join(meta, "board", "archive", "archived-code.md");
+  fs.mkdirSync(path.dirname(archive));
+  fs.renameSync(importedTask.filePath, archive);
+  const legacy = createBoardTask(project, { id: "legacy-artifact", title: "Legacy artifact", taskKind: "artifact",
+    artifactDir: "custom-output", deliveryHook: "local", flowId: "migration-flow" });
+  const dir = resolveArtifactDir(project, legacy);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "deliverable.txt"), "migrated content");
+  registerDeliverables(dir, legacy.id, [{ id: "body", kind: "copy", path: "deliverable.txt" }]);
+  const qaDir = path.join(meta, "artifacts", "archived-code", "qa-mac");
+  fs.mkdirSync(qaDir, { recursive: true });
+  fs.writeFileSync(path.join(qaDir, "shot.png"), "history-shot");
+  fs.writeFileSync(path.join(qaDir, "motion.gif"), "history-motion");
+  writeJson(path.join(qaDir, "run-result.json"), { taskId: "archived-code", targetId: "qa-mac", status: "pass",
+    cases: [{ id: "smoke", title: "Smoke", status: "pass", screenshots: [{ path: "shot.png" }], gifs: [{ path: "motion.gif" }] }] });
+
+  const migration = await run(["hub", "import", project]);
+  assert.equal(migration.status, 0, migration.stderr);
+  assert.ok(JSON.parse(migration.stdout).imported >= 8);
+  const replay = await run(["hub", "import", project]);
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.equal(JSON.parse(replay.stdout).imported, 0);
+  assert.ok(fs.existsSync(archive));
+  assert.ok(fs.existsSync(path.join(dir, "deliverable.txt")));
+  const deviceCred = { relay: base, token: device.peerToken, peerId: device.peerId };
+  const hub = createHubClient(project, { credentials: deviceCred });
+  const state = await hub.call("/api/state");
+  assert.equal(state.archivedTasks[0].flowId, "migration-flow");
+  assert.equal(state.archivedTasks[0].worktreeNode, "cli-device");
+  assert.equal(state.tasks[0].flowId, "migration-flow");
+  assert.deepEqual(state.project.deliveryHooks, {});
+  assert.deepEqual(state.project.adapters, {});
+  const configs = fs.readdirSync(path.join(hubDir, "projects")).map((name) => path.join(hubDir, "projects", name, ".duoship", "project.json"));
+  const stored = JSON.parse(fs.readFileSync(configs.find((file) => fs.existsSync(file)), "utf8"));
+  assert.equal(Object.hasOwn(stored, "deliveryHooks"), false);
+  assert.equal(Object.hasOwn(stored, "adapters"), false);
+  assert.equal((await hub.call("/api/tasks/archived-code/timeline")).qa.summary.pass, 1);
+  assert.equal((await hub.call("/api/tasks/legacy-artifact/deliverables?verify=1")).verified, true);
+  await assert.rejects(hub.deliverArtifact(legacy.id, { mode: "hook", hookId: "local" }), /hooks run on a device/);
+  await assert.rejects(hub.deliverArtifact(legacy.id, { mode: "mark_shipped", skipReviewGate: true }), /Review-First/);
+  await assert.rejects(hub.call("/api/jobs", "POST", { target: "local", prompt: "fixture" }));
+  assert.equal(fs.existsSync(marker), false);
+  await hub.recordReview(legacy.id, { verdict: "PASS" });
+  const selected = await req("/api/projects/active", { ...postJson({ id: "migration" }, browser), method: "PUT" });
+  assert.equal(selected.status, 200);
+  const delivered = await req("/api/tasks/legacy-artifact/deliver", postJson({ mode: "mark_shipped" }, browser));
+  assert.equal(delivered.status, 200, delivered.text());
+  assert.equal(delivered.json().task.status, "shipped");
+  assert.equal(fs.existsSync(marker), false);
+
+  const create = await run(["task", "create", "--id", "cli-task", "--title", "From CLI"]);
+  assert.equal(create.status, 0, create.stderr);
+  assert.equal(JSON.parse(create.stdout).createdByNode, "cli-device");
+  const timeline = await run(["timeline", "append", "--task", "cli-task", "--phase", "coding", "--summary", "CLI note"]);
+  assert.equal(timeline.status, 0, timeline.stderr);
+  const list = await run(["task", "list", "--json"]);
+  assert.equal(list.status, 0, list.stderr);
+  assert.ok(JSON.parse(list.stdout).some(({ id }) => id === "cli-task"));
+  const names = ["duoship_projects_list", "duoship_board_create", "duoship_board_update", "duoship_timeline_append", "duoship_board_list"];
+  const inputs = [{}, { id: "mcp-task", title: "MCP", flowId: "opaque" },
+    { task_id: "mcp-task", worktreeNode: "cli-device" }, { task_id: "mcp-task", phase: "coding", summary: "MCP note" }, {}];
+  async function mcpCall(name, args, id = 1) {
+    const message = JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) + "\n";
+    const mcp = await run(["mcp"], { input: message });
+    assert.equal(mcp.status, 0, mcp.stderr);
+    const frame = JSON.parse(mcp.stdout);
+    assert.ok(frame.result && !frame.result.isError, mcp.stdout);
+    assert.equal(frame.id, id);
+    return JSON.parse(frame.result.content[0].text);
+  }
+  // 工具互相依赖，逐次调用以模拟使用同一个客户端的后续操作。
+  for (const [index, name] of names.entries()) await mcpCall(name, inputs[index], index);
+  const fromMcp = await hub.getTask("mcp-task");
+  assert.equal(fromMcp.flowId, "opaque");
+  assert.equal(fromMcp.worktreeNode, "cli-device");
+  assert.ok((await hub.call("/api/tasks/mcp-task/timeline")).stages.some((stage) => stage.summary === "MCP note"));
+  await mcpCall("duoship_qa_ingest", { source_dir: qaDir, result: {
+    taskId: "mcp-task", targetId: "desktop", cases: [{ id: "smoke", title: "Smoke", status: "pass", screenshots: ["shot.png"] }],
+  } });
+  const exportResult = await mcpCall("duoship_qa_export", { task_id: "mcp-task", output_file: path.join(root, "mcp-report.html") });
+  assert.equal(exportResult.summary.pass, 1);
+  await mcpCall("duoship_board_create", { id: "mcp-artifact", title: "MCP artifact", taskKind: "artifact" });
+  const uploaded = await mcpCall("duoship_deliverables_register", { task_id: "mcp-artifact", items: [{ id: "copy", kind: "copy", text: "example" }] });
+  await mcpCall("duoship_review_record", { task_id: "mcp-artifact", verdict: "PASS", manifestSha256: uploaded.manifestSha256 });
+  const shipped = await mcpCall("duoship_artifact_deliver", { task_id: "mcp-artifact", mode: "mark_shipped" });
+  assert.equal(shipped.task.status, "shipped");
+  const localRunner = path.join(project, "run-fixture.mjs");
+  fs.writeFileSync(localRunner, 'import fs from "node:fs"; fs.writeFileSync("local-agent-ran", "yes"); console.log(JSON.stringify({type:"turn.completed",message:"local fixture"}));');
+  const config = JSON.parse(fs.readFileSync(path.join(meta, "project.json"), "utf8"));
+  config.adapters.fixture = { command: process.execPath, args: [localRunner] };
+  writeJson(path.join(meta, "project.json"), config);
+  const local = await mcpCall("duoship_agent_start", {
+    target: "local", task_id: "mcp-task", adapter: "fixture", prompt: "fixture", wait_seconds: 4,
+  });
+  assert.equal(local.status, "completed");
+  assert.equal(local.target, "local");
+  assert.equal(fs.readFileSync(path.join(project, "local-agent-ran"), "utf8"), "yes");
+  assert.equal(fs.existsSync(path.join(state.project._loadedFrom, "..", "..", "local-agent-ran")), false);
+  const conflict = await run(["hub", "import", project]);
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /Hub already contains a different/);
+});
+
+test("邀请数有限，定时清理失效邀请，隧道空闲超时保留真实上次心跳时间", async (t) => {
+  const { req, browser, base, net } = await sharedHubFixture(t);
+  const device = (await req("/api/nodes/invite", postJson({ peerId: "idle-test" }, browser))).json();
+  const { peerToken } = (await req("/_peer/join", postJson({ code: device.inviteCode }))).json();
+  const auth = deviceAuth(peerToken);
+  const setIntervalReal = globalThis.setInterval;
+  let heartbeat;
+  t.mock.method(globalThis, "setInterval", (callback, ms, ...args) => {
+    if (ms === HEARTBEAT_MS) heartbeat = callback;
+    return setIntervalReal(callback, ms, ...args);
+  });
+  const tunnel = net.open(base + "/_peer/idle-test/connect", {
+    headers: { ...auth, "X-DuoShip-Bridge-Instance": randomUUID() },
+  });
+  (await tunnel.incoming).resume();
+  const before = (await req("/_hub/peers", { headers: auth })).json().peers[0];
+  for (let i = 0; i < 32; i++) {
+    assert.equal((await req("/_hub/invites", postJson({ peerId: `test-${i}`, ttlSec: 60 }, auth))).status, 201);
+  }
+  assert.equal((await req("/_hub/invites", postJson({ peerId: "overflow" }, auth))).status, 429);
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 61_000);
+  try {
+    heartbeat();
+    const after = (await req("/_hub/peers", { headers: auth })).json().peers[0];
+    assert.equal(after.disconnectReason, "idle_timeout");
+    assert.equal(after.lastSeenAt, before.lastSeenAt);
+    assert.equal((await req("/_hub/invites", postJson({ peerId: "pruned" }, auth))).status, 201);
+  } finally {
+    clock.mock.restore();
+  }
+});
+
+test("服务管理器替换旧的 macOS 服务，并生成 Windows 桌面任务和 Linux 用户单元", (t) => {
+  const root = tempDir(t);
+  const userHome = path.join(root, "fake-user");
+  const homeDir = path.join(root, "isolated");
+  const command = [process.execPath, "/path with spaces/duoship.mjs", "node", "start", "--mode", "relay", "--port", "0"];
+  const history = [];
+  let running = false;
+  let oldLaunchctl = false;
+  const run = (file, args) => {
+    history.push([file, ...args]);
+    if (["bootstrap", "bootout"].includes(args[0]) && oldLaunchctl) return { status: 1 };
+    if (["bootstrap", "load"].includes(args[0])) running = true;
+    if (["bootout", "unload"].includes(args[0])) running = false;
+    return { status: 0, stdout: args[0] === "print" && running ? "\tstate = running\n" : "" };
+  };
+  const mac = createServiceManager({ platform: "darwin", userHome, homeDir, uid: 501, env: {}, run });
+  const file = mac.install(command);
+  assert.equal(path.dirname(file), path.join(homeDir, "launchers"));
+  assert.equal(fs.existsSync(path.join(userHome, "Library", "LaunchAgents")), false);
+  assert.match(fs.readFileSync(file, "utf8"), /<string>--mode<\/string>[\s\S]*<string>relay<\/string>/);
+  assert.ok(history.some(([bin, action, label]) => bin === "launchctl" && action === "bootout" && /^gui\/501\/io\.duoship\.node-/.test(label)));
+  assert.ok(history.some((call) => call[1] === "bootstrap" && call[2] === "gui/501" && call[3] === file));
+  assert.deepEqual(mac.status(), { installed: true, running: true });
+  oldLaunchctl = true;
+  history.length = 0;
+  mac.restart();
+  assert.ok(history.some((call) => call[1] === "unload" && call[2] === file));
+  assert.ok(history.some((call) => call[1] === "load" && call[2] === "-w" && call[3] === file));
+  mac.stop();
+  assert.deepEqual(mac.status(), { installed: true, running: false });
+  const override = path.join(root, "agents");
+  const isolated = createServiceManager({ platform: "darwin", userHome, homeDir, uid: 501,
+    env: { DUOSHIP_LAUNCH_AGENTS_DIR: override }, run });
+  assert.equal(path.dirname(isolated.writeLauncher(command)), override);
+
+  const win = createServiceManager({ platform: "win32", userHome, homeDir, env: {}, run });
+  const windows = fs.readFileSync(win.install(command), "utf8");
+  assert.match(windows, /New-ScheduledTaskTrigger -AtLogOn -User \$User/);
+  assert.match(windows, /LogonType Interactive/);
+  assert.match(windows, /Start-ScheduledTask/);
+  assert.match(fs.readFileSync(path.join(homeDir, "launchers", "start-duoship-node.ps1"), "utf8"), /'--mode' 'relay' '--port' '0'/);
+
+  const linux = createServiceManager({ platform: "linux", userHome, homeDir, env: { DUOSHIP_HUB_PROJECT: "work" }, run });
+  const linuxFile = linux.install(command);
+  assert.match(fs.readFileSync(linuxFile, "utf8"), /Environment="DUOSHIP_HUB_PROJECT=work"\nExecStart=:.*"--mode" "relay"/);
+  assert.ok(history.some((call) => call.join(" ") === `systemctl --user enable --now ${linuxFile}`));
+  linux.stop();
+  assert.ok(history.some((call) => call.slice(0, 4).join(" ") === "systemctl --user disable --now"));
+});
+
+test("join 默认调用服务管理器并验证已加入设备的真实中继健康检查", { timeout: 20_000 }, async (t) => {
+  const { req, browser, relay, base, root, net } = await sharedHubFixture(t);
+  const invited = (await req("/api/nodes/invite", postJson({ peerId: "auto-started" }, browser))).json();
+  const project = path.join(root, "project");
+  const home = path.join(root, "device");
+  fs.mkdirSync(project);
+  const token = randomBytes(32).toString("base64url");
+  const node = await net.listen(startPeerNodeServer, createPeerNodeServer, {
+    mode: "relay", token, projectRoot: project, stateDir: path.join(root, "node-jobs"),
+  });
+  const preload = `
+    import childProcess from "node:child_process";
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    childProcess.spawnSync = (file, args) => {
+      fs.appendFileSync(${JSON.stringify(path.join(root, "service-calls"))}, JSON.stringify([file, ...args]) + "\\n");
+      return { status: 0, stdout: "" };
+    };
+    syncBuiltinESMExports();
+  `;
+  const args = ["join", "--relay", base, "--code", invited.inviteCode, "--project-root", project];
+  const processResult = runHubCli(relay, { ...cleanEnv, DUOSHIP_HOME: home }, args, { preload });
+  await until(() => fs.existsSync(path.join(home, "launchers")) && fs.readdirSync(path.join(home, "launchers")).length > 0);
+  const peer = JSON.parse(fs.readFileSync(path.join(home, "relay-peer.json"), "utf8"));
+  const bridge = startPeerBridge({ ...peer, target: node.url, nodeToken: token });
+  t.after(async () => { await bridge.stop(); await node.stop(); });
+  const result = await processResult;
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Device is online/);
+  assertSecretFree(result, peer.peerToken, invited.inviteCode, bridgeToken);
+  const calls = fs.readFileSync(path.join(root, "service-calls"), "utf8");
+  const manager = process.platform === "darwin" ? /bootout.*bootstrap/s
+    : process.platform === "win32" ? /ScheduledTask.*-File/s : /daemon-reload.*enable/s;
+  assert.match(calls, manager);
+  assert.ok(!calls.includes(peer.peerToken) && !calls.includes(invited.inviteCode));
+  const status = await runHubCli(relay, { ...cleanEnv, DUOSHIP_HOME: home }, ["service", "status", "--json"], { preload });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).installed, true);
+});
+
+test("Hub 接收客户端原样配置时仍移除命令，且拒绝替换性文件导入", async (t) => {
+  const { join, req, root } = await sharedHubFixture(t);
+  const device = await join("importing-node");
+  const project = "/_hub/projects/raw-import";
+  const upload = async (batch, file, body) => req(`${project}/uploads/${batch}/file/${file}`, {
+    method: "PUT", body, headers: { ...device.auth, "Content-Length": Buffer.byteLength(body) },
+  });
+  const start = async () => (await req(project + "/uploads", postJson({ kind: "import" }, device.auth))).json().id;
+  const commit = (id) => req(`${project}/uploads/${id}/commit`, postJson({}, device.auth));
+  const marker = path.join(root, "forbidden");
+  const batch = await start();
+  const config = JSON.stringify({
+    name: "raw-import",
+    deliveryHooks: { forbidden: { command: process.execPath, args: ["-e", "process.exit(35)"] } },
+    adapters: { forbidden: { command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`] } },
+  });
+  assert.equal((await upload(batch, "project.json", config)).status, 200);
+  assert.equal((await upload(batch, "board/tasks/raw-task.md", '---\nid: "raw-task"\nflowId: "existing"\n---\nOriginal\n')).status, 200);
+  assert.equal((await commit(batch)).status, 200);
+  const state = (await req(project + "/api/state", { headers: device.auth })).json();
+  assert.deepEqual(state.project.adapters, {});
+  assert.deepEqual(state.project.deliveryHooks, {});
+  assert.equal(state.tasks[0].flowId, "existing");
+  assert.equal(fs.existsSync(marker), false);
+  const collision = await start();
+  assert.equal((await upload(collision, "board/tasks/new-task.md", "New")).status, 200);
+  assert.equal((await upload(collision, "board/tasks/raw-task.md", "Conflict")).status, 200);
+  assert.equal((await commit(collision)).status, 409);
+  const tasks = (await req(project + "/api/tasks", { headers: device.auth })).json().tasks;
+  assert.deepEqual(tasks.map(({ id, body }) => [id, body]), [["raw-task", "Original"]]);
+});

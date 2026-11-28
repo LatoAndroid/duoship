@@ -26,9 +26,10 @@ import {
   resolveArtifactDir, resolveContainedPath,
 } from "../core/deliverables.mjs";
 import { getBoardTask } from "../core/board.mjs";
-import { validateTaskId } from "../core/worktree.mjs";
+import { getTaskWorkspaceDiff, landTaskWorkspace, recordReviewVerdict, validateTaskId } from "../core/worktree.mjs";
 import { createJobRunner } from "../core/runner.mjs";
-import { isLoopback } from "../relay/config.mjs";
+import { hubProjectSlug } from "../relay/hub-project.mjs";
+import { isLoopback, tokenMatches } from "../relay/config.mjs";
 import { requestUrl } from "../relay/protocol.mjs";
 import { captureFiles, FileLimitError, MAX_CAPTURE_MANIFEST_BYTES, MAX_REMOTE_ARTIFACT_BYTES } from "./file-transfer.mjs";
 
@@ -51,13 +52,6 @@ function enforceSandboxCeiling(requested, maxAllowed) {
   }
   return requested;
 }
-function safeTokenMatch(actual, expected) {
-  const a = Buffer.from(actual || "", "utf8");
-  const b = Buffer.from(expected || "", "utf8");
-  if (a.length === 0 || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -118,8 +112,13 @@ function sendFile(res, file, limit, expectedBytes) {
 
 export function ensureNodeToken(tokenFile = getNodeTokenPath(), { rotate = false } = {}) {
   if (!rotate && fs.existsSync(tokenFile)) {
+    const entry = fs.lstatSync(tokenFile);
+    if (!entry.isFile()) throw new Error("Node token must be a regular file.");
     const existing = fs.readFileSync(tokenFile, "utf8").trim();
-    if (existing.length >= 24) return existing;
+    if (existing.length >= 24) {
+      if (process.platform !== "win32" && (entry.mode & 0o077)) fs.chmodSync(tokenFile, 0o600);
+      return existing;
+    }
   }
   const token = crypto.randomBytes(32).toString("hex");
   writePrivateFile(tokenFile, token + "\n");
@@ -180,7 +179,7 @@ export function createPeerNodeServer({
   const server = http.createServer(async (req, res) => {
     const auth = req.headers.authorization || "";
     const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (!safeTokenMatch(provided, resolvedToken)) {
+    if (!tokenMatches(provided, resolvedToken)) {
       return sendJson(res, 401, { error: "Unauthorized" });
     }
 
@@ -219,6 +218,29 @@ export function createPeerNodeServer({
       const cancelMatch = pathname.match(/^\/jobs\/([^/]+)\/cancel$/);
       if (req.method === "POST" && cancelMatch) {
         return sendJson(res, 200, runner.cancel(assertSafeBasename(decodeURIComponent(cancelMatch[1]), "job ID")));
+      }
+
+      const worktree = pathname.match(/^\/worktrees\/([^/]+)\/(diff|land|review)$/);
+      if (worktree && mode === "relay") {
+        if (!projectRoot || req.headers["x-duoship-project"] !== hubProjectSlug(projectRoot)) {
+          return sendJson(res, 404, { error: "This device serves a different project. Check its project root and Hub project ID." });
+        }
+        const taskId = validateTaskId(decodeURIComponent(worktree[1]));
+        const operation = worktree[2];
+        if (operation === "diff" && req.method === "GET") {
+          return sendJson(res, 200, getTaskWorkspaceDiff(projectRoot, taskId, { full: url.search === "?full=1" }));
+        }
+        if (operation !== "diff" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          if (operation === "review") {
+            return sendJson(res, 200, recordReviewVerdict(projectRoot, taskId, {
+              verdict: body.verdict, reviewer: body.reviewer, summary: body.summary,
+            }));
+          }
+          return sendJson(res, 200, landTaskWorkspace(projectRoot, taskId, {
+            push: body.push === true, requireReview: true,
+          }));
+        }
       }
 
       const captureMatch = pathname.match(/^\/captures\/([^/]+)\/([^/]+)$/);

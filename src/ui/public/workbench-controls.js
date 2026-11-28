@@ -9,7 +9,7 @@ const ROLE_ADAPTER_OPTIONS = {
 const HOST_MANAGED_ADAPTERS = new Set(["antigravity", "antigravity-subagent", "independent-subagent"]);
 
 export function createWorkbenchControls(options) {
-  const { state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast } = options;
+  const { state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast, copyText } = options;
   function getRoleProfile(role) {
     const profiles = state.project?.agentProfiles;
     if (profiles && profiles[role]) return profiles[role];
@@ -199,28 +199,132 @@ export function createWorkbenchControls(options) {
 
   /* ==================== TASK DRAWER ==================== */
 
+  let deviceRequest = 0;
+  let inviteRequest = 0;
+  let inviteTimer;
+
+  function relativePresence(time) {
+    const age = Math.max(0, Math.round((Date.now() - Date.parse(time)) / 1000));
+    if (!Number.isFinite(age)) return "";
+    const [unit, scale] = age < 60 ? ["second", 1] : age < 3600 ? ["minute", 60]
+      : age < 86400 ? ["hour", 3600] : ["day", 86400];
+    return new Intl.RelativeTimeFormat(state.lang, { numeric: "auto" }).format(-Math.round(age / scale), unit);
+  }
+
+  function bindDeviceControls(relayUrl, confirmRemoval = (message) => window.confirm(message)) {
+    const dialog = $("device-invite-modal");
+    const form = $("device-invite-form");
+    const error = $("device-invite-error");
+    const result = $("device-invite-result");
+    const commandNode = $("device-invite-command");
+    const generate = $("btn-generate-device-invite");
+    function clearInvite() {
+      clearTimeout(inviteTimer);
+      result.hidden = true;
+      commandNode.textContent = "";
+      $("btn-copy-device-command").disabled = false;
+      $("btn-copy-device-prompt").disabled = false;
+    }
+
+    $("btn-add-device").addEventListener("click", () => {
+      form.reset();
+      error.hidden = true;
+      clearInvite();
+      dialog.showModal();
+    });
+    $("btn-close-device-invite").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      inviteRequest++;
+      generate.disabled = false;
+      clearInvite();
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const request = ++inviteRequest;
+      clearInvite();
+      error.hidden = true;
+      generate.disabled = true;
+      const data = new FormData(form);
+      const tags = String(data.get("tags") || "").split(",").map((tag) => tag.trim()).filter(Boolean);
+      try {
+        const invite = await apiJson("/api/nodes/invite", { method: "POST", body: JSON.stringify({
+          peerId: data.get("peerId").trim(), ...(tags.length ? { tags } : {}), rotate: data.has("rotate"),
+        }) });
+        if (request !== inviteRequest) return;
+        const url = new URL(invite.relay || relayUrl());
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+            !/^[\w-]{43}$/.test(invite.inviteCode)) throw new Error();
+        commandNode.textContent = `duoship join --relay "${url.href.replace(/\/$/, "")}" --code ${invite.inviteCode}`;
+        const expires = new Date(invite.expiresAt);
+        const time = new Intl.DateTimeFormat(state.lang, { hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(expires);
+        $("device-invite-expiry").textContent = t("devices.expires").replace("{time}", time);
+        result.hidden = false;
+        inviteTimer = setTimeout(() => {
+          $("device-invite-expiry").textContent = t("devices.expired");
+          commandNode.textContent = "";
+          $("btn-copy-device-command").disabled = true;
+          $("btn-copy-device-prompt").disabled = true;
+        }, Math.max(0, expires.getTime() - Date.now()));
+      } catch {
+        if (request !== inviteRequest) return;
+        error.textContent = t("devices.inviteFailed");
+        error.hidden = false;
+      } finally {
+        if (request === inviteRequest) generate.disabled = false;
+      }
+    });
+    const copy = (prompt) => {
+      if (!commandNode.textContent) return;
+      const text = prompt ? t("devices.prompt").replace("{command}", commandNode.textContent) : commandNode.textContent;
+      void copyText(text).catch((error) => showToast(error.message));
+    };
+    $("btn-copy-device-command").addEventListener("click", () => copy(false));
+    $("btn-copy-device-prompt").addEventListener("click", () => copy(true));
+    $("nodes-grid").addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-remove-device]");
+      if (!button) return;
+      const id = button.dataset.removeDevice;
+      if (!confirmRemoval(t("devices.confirmRemove").replace("{id}", id))) return;
+      button.disabled = true;
+      try {
+        await apiJson(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast(t("devices.removed"));
+        await renderNodesView();
+      } catch {
+        showToast(t("devices.removeFailed"));
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
   async function renderNodesView() {
+    const request = ++deviceRequest;
     let payload = state.nodes;
     let failed = false;
     if (!state.demoMode) {
       try {
         payload = await apiJson("/api/nodes");
+        if (request !== deviceRequest) return;
         state.nodes = payload;
       } catch {
         failed = true;
       }
     }
+    if (request !== deviceRequest) return;
     const nodes = payload?.nodes || [];
     const grid = $("nodes-grid");
     const mode = payload?.mode || state.connectionMode;
-    $("nodes-connection-mode").textContent = mode ? t(`nodes.mode.${mode}`) : "";
+    $("nodes-connection-mode").textContent = payload?.hub ? t("devices.hub") : mode ? t(`nodes.mode.${mode}`) : "";
+    const canManage = mode === "relay" && !state.demoMode;
+    $("btn-add-device").hidden = !canManage;
     const transport = payload?.transport?.code;
     const peers = nodes.filter((node) => !node.self);
     const guidance = failed ? "nodes.loadError"
       : transport === "relay_config" ? "nodes.relayConfig"
       : transport === "relay_unreachable" ? "nodes.relayUnreachable"
       : mode && !peers.length ? `nodes.empty.${mode}`
-      : mode && peers.some((peer) => !peer.online) ? `nodes.offline.${mode}`
+      : mode && peers.some((peer) => !peer.online && !peer.disconnectReason) ? `nodes.offline.${mode}`
       : "";
 
     grid.innerHTML =
@@ -246,16 +350,22 @@ export function createWorkbenchControls(options) {
               : isZh() && !isDevMode()
                 ? "离线"
                 : "OFFLINE";
-          const modelLine = `${n.defaultAdapter || "codex"}${n.defaultModel ? ` · ${n.defaultModel}` : ""}`;
+          const platform = [n.platform, n.arch].filter(Boolean).join("/");
+          const model = [n.defaultAdapter, n.defaultModel].filter(Boolean).join(" · ");
+          const metadata = [platform, model].filter(Boolean).join(" · ");
+          const diagnostic = !n.online && mode === "relay" && n.disconnectReason ? t(`devices.${n.disconnectReason}`) : "";
+          const lastSeen = diagnostic && n.lastSeenAt ? relativePresence(n.lastSeenAt) : "";
           return `
             <div class="node-card">
               <div class="node-head">
                 <strong><span class="dot ${n.online ? "online" : "offline"}"></span>${escapeHtml(n.id)}</strong>
                 <span class="badge-subtle">${escapeHtml(statusBadge)}</span>
               </div>
-              <div class="mono muted">${escapeHtml(n.platform || "")}/${escapeHtml(n.arch || "")} · ${escapeHtml(modelLine)}</div>
+              ${metadata ? `<div class="mono muted">${escapeHtml(metadata)}</div>` : ""}
+              ${diagnostic ? `<p class="node-diagnostic muted">${escapeHtml(diagnostic)}${lastSeen ? " " + escapeHtml(t("devices.lastSeen").replace("{time}", lastSeen)) : ""}</p>` : ""}
               <div class="tags-row">${(n.tags || []).map((tg) => `<span class="tag">${escapeHtml(tg)}</span>`).join("")}</div>
               ${vmItems ? `<div class="vm-list">${vmItems}</div>` : ""}
+              ${canManage && !n.self ? `<button type="button" class="btn btn-ghost node-remove" data-remove-device="${escapeHtml(n.id)}">${escapeHtml(t("devices.remove"))}</button>` : ""}
             </div>
           `;
         })
@@ -341,5 +451,5 @@ export function createWorkbenchControls(options) {
     $("new-task-modal").close();
   }
 
-  return { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, openNewTaskModal, closeNewTaskModal, updateTaskKind };
+  return { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal, updateTaskKind };
 }

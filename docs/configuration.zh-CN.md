@@ -38,7 +38,9 @@ duoship timeline append --task <id> --phase review --status passed --title "独�
 | `local` | 任务和验收都在本机执行。 |
 | `lan` | 直连同一可信局域网里的设备，主控读取 `modes.lan.peers`。 |
 | `tailscale` | 直连同一 Tailscale 网络里的设备，主控读取 `modes.tailscale.peers`。可在主控机运行 `tailscale serve --bg http://127.0.0.1:4600` 生成私有浏览器链接。 |
-| `relay` | 工作台和节点都主动连接自己的 HTTPS 服务器，由中继提供设备列表。参见[自托管步骤](self-hosting.zh-CN.md)。 |
+| `relay` | 在自己的 HTTPS 服务器上运行共享工作台，再用 `duoship join` 加入每台电脑。设备主动向外连接，并在登录后自动启动。参见[自托管步骤](self-hosting.zh-CN.md)。 |
+
+中继模式下，MCP、`duoship task` 和 `duoship timeline` 使用同一个共享看板。项目 ID 来自 `.duoship/project.json` 的项目名或目录名。各电脑的目录名不同时，可以设置同一个 `DUOSHIP_HUB_PROJECT`，命令行看板操作也可以传 `--project`。用 `duoship service install|restart|stop|status` 管理自动启动。
 
 直连时，在节点电脑上运行 `duoship node init --mode lan --name qa-laptop` 或 `duoship node init --mode tailscale --name qa-laptop`。局域网模式只识别 `10/8`、`172.16/12` 和 `192.168/16` 的 IPv4 地址。Tailscale 模式只识别 `100.64/10` 的 IPv4 地址。找不到对应地址时会报错，也可用 `--bind-host <IP>` 手动指定。然后在节点的项目目录运行 `duoship node start --mode <模式>`，或使用生成的启动脚本。
 

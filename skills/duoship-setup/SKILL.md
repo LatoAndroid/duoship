@@ -87,7 +87,7 @@ When a user wants **one single fixed URL** to view all tasks, timelines, screens
 
 Use relay mode when the user wants to connect through their own HTTPS server. Follow the [self-hosting guide](../../docs/self-hosting.md) for root and subpath reverse proxy configuration. Use the same HTTPS URL on every machine.
 
-1. Initialize the server with `duoship relay init`. For each device, run `duoship relay peer add <id> --tags <a,b>`, then restart the relay to load the registry.
-2. Transfer only the controller’s `bridgeToken` to its private `relay-client.json`. Start it with `duoship ui --mode relay`. To use relay for the controller’s MCP and CLI commands as well, save the mode with `duoship mode set relay`.
-3. Transfer only the device’s own `peerToken` to that device. Run `duoship node init --mode relay --relay <url> --peer-id <id> --peer-token-stdin` with the private token file as input. Run `duoship node start --mode relay --project-root <projectRoot>` in the correct desktop session or use the generated launcher.
-4. Sign in with the browser account. Confirm each device in **Devices** and verify that a job can run and return its evidence. Both the controller and peers keep local listeners on loopback. If a device is offline, check the relay URL, mount, device ID and that device’s credential.
+1. Initialize the server with `duoship relay init`, start the shared Relay Hub with `duoship relay start`, and sign in at the HTTPS URL. The Hub hosts the board and stays available while the devices are offline.
+2. In **Devices → Add device**, create a single-use invite for each computer. A relay host or joined computer can also run `duoship relay invite <id> --tags <a,b>`. Run the generated `duoship join --relay <url> --code <code> --project-root <dir>` privately on that computer. Join saves its credential and installs or replaces startup at sign-in. Use `--no-service` when the user chooses manual startup.
+
+Verify the device is online, can read the shared project and can dispatch or receive a job. Read the device card and `duoship service status` if it stays offline. Use `duoship hub import` to migrate an existing board and match the Hub project ID across checkouts. The explicit `--proxy-bridge` server option keeps the legacy one-host proxy available.

@@ -140,7 +140,7 @@ flowchart TB
 - **本机**（`local`）在当前电脑执行任务和验收。
 - **局域网直连**（`lan`）连接同一可信局域网里的电脑。
 - **Tailscale**（`tailscale`）连接同一私有 Tailscale 网络里的设备，可用 Tailscale Serve 生成私有浏览器链接。
-- **自托管中继**（`relay`）让工作台和验收设备主动连接自己的 HTTPS 服务器。手机或电脑可以用浏览器账号登录工作台。
+- **自托管中继**（`relay`）在自己的 HTTPS 服务器上提供共享工作台。运行 `duoship relay start`，然后从「测试设备 → 添加设备」复制 `duoship join` 命令并在每台电脑上运行。所有设备都能派发与接收任务，并在登录后自动连接。
 
 用 `duoship mode show` 查看当前方式，或用 `duoship mode set <模式>` 保存选择。打开「测试设备」可确认节点是否在线。配置命令和凭据设置见[配置指南](docs/configuration.zh-CN.md)和[自托管指南](docs/self-hosting.zh-CN.md)。
 
@@ -179,7 +179,7 @@ duoship mode set lan
 duoship ui
 ```
 
-使用 Tailscale 时，把命令中的 `lan` 换成 `tailscale`，并把配置保存到 `modes.tailscale.peers`。使用中继时，为每台设备注册独立凭据，再按[自托管指南](docs/self-hosting.zh-CN.md)启动工作台和节点。
+使用 Tailscale 时，把命令中的 `lan` 换成 `tailscale`，并把配置保存到 `modes.tailscale.peers`。启动共享中继或迁移已有看板，参见[自托管指南](docs/self-hosting.zh-CN.md)。
 
 </details>
 

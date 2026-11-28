@@ -140,7 +140,7 @@ Click the local link it gives you (`http://127.0.0.1:4600`) and you're ready to 
 - **Local** (`local`) runs jobs and QA on this computer.
 - **Direct LAN** (`lan`) connects devices on the same trusted local network.
 - **Tailscale** (`tailscale`) connects devices in the same private Tailscale network. Use Tailscale Serve for a private browser link.
-- **Self-hosted relay** (`relay`) connects the Workbench and QA devices outbound to your own HTTPS server. Sign in to the Workbench from a phone or computer using its browser account.
+- **Self-hosted relay** (`relay`) hosts one shared Workbench on your HTTPS server. Start it with `duoship relay start`, then open **Devices → Add device** and run the generated `duoship join` command on each computer. Each device can dispatch and receive jobs and reconnects at sign-in.
 
 Use `duoship mode show` to check your mode and `duoship mode set <mode>` to save a choice. Open **Devices** to confirm your peer is online. For commands and credential setup, see the [configuration guide](docs/configuration.md) and [self-hosting guide](docs/self-hosting.md).
 
@@ -179,7 +179,7 @@ duoship mode set lan
 duoship ui
 ```
 
-For Tailscale, use `tailscale` in place of `lan` and save the entry under `modes.tailscale.peers`. For relay mode, register a dedicated credential for each device and start the Workbench and nodes as described in the [self-hosting guide](docs/self-hosting.md).
+For Tailscale, use `tailscale` in place of `lan` and save the entry under `modes.tailscale.peers`. For the Relay Hub and existing board migration, see the [self-hosting guide](docs/self-hosting.md).
 
 </details>
 

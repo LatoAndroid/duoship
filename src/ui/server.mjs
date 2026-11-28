@@ -30,7 +30,7 @@ import {
   loadMeshConfig,
   loadProjectConfig,
   loadQaMatrixConfig,
-  readJsonIfExists,
+  readJsonIfExists, writeJsonAtomic,
   loadProjectRegistry, registerProject, removeProject, useProject,
   saveAgentSettings,
 } from "../core/config.mjs";
@@ -57,6 +57,7 @@ import {
   registerTaskDeliverables, resolveArtifactDir, resolveContainedPath, verifyDeliverablesIntegrity,
 } from "../core/deliverables.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
+import { readBody } from "../relay/protocol.mjs";
 import { taskBlockers } from "./public/task-state.js";
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "public");
@@ -97,29 +98,10 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on("data", (c) => {
-      size += c.length;
-      if (size > 2 * 1024 * 1024) {
-        reject(new Error("Payload too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      } catch {
-        reject(new Error("Invalid JSON"));
-      }
-    });
-    req.on("error", reject);
-  });
+async function readJsonBody(req) {
+  const value = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a JSON object.");
+  return value;
 }
 
 function isLoopbackHost(host) {
@@ -170,7 +152,10 @@ function isSameOrigin(req, enforceLoopbackHost = false) {
 function serveFile(res, filePath, extraHeaders = {}) {
   const ext = path.extname(filePath).toLowerCase();
   const mime = MIME_MAP[ext] || "application/octet-stream";
-  const buf = fs.readFileSync(filePath);
+  let buf = fs.readFileSync(filePath);
+  if (ext === ".html" && res.hasHeader("X-DuoShip-Relay")) {
+    buf = Buffer.from(buf.toString("utf8").replace("<head>", '<head><meta name="duoship-relay" content="1">'));
+  }
   res.writeHead(200, {
     "Content-Type": mime,
     "Content-Length": buf.length,
@@ -236,10 +221,12 @@ export function createUiServer({
   host = "127.0.0.1",
   demo = false,
   token = "",
-  mode = connectionMode(loadMeshConfig()),
+  mode: modeOverride,
   relayConfig,
-  jobsDir = path.join(getHomeStateDir(), "controller-jobs"),
+  hub,
+  jobsDir: defaultJobsDir = path.join(getHomeStateDir(), "controller-jobs"),
 } = {}) {
+  const mode = hub ? "relay" : modeOverride ?? connectionMode(loadMeshConfig());
   const requireAuth = !isLoopbackHost(host);
   if (mode === "relay" && requireAuth) throw new Error("A Workbench in relay mode must listen on loopback.");
   const resolvedToken =
@@ -255,7 +242,7 @@ export function createUiServer({
     );
   }
 
-  let activeProject = demo ? null : registerProject(projectRoot, { activate: true });
+  let activeProject = demo || hub ? null : registerProject(projectRoot, { activate: true });
   const legacyJobsRoot = activeProject?.path;
   let meshClient = null;
   function getMeshClient() {
@@ -265,11 +252,12 @@ export function createUiServer({
   const sseClients = new Set();
   const watchers = [];
   const pending = new Map();
+  const landingTasks = new Set();
 
-  function broadcastUpdate(type, taskIds = null) {
-    const payload = `event: ${type}\ndata: ${JSON.stringify({ type, taskIds, projectId: activeProject?.id, ts: Date.now() })}\n\n`;
+  function broadcastUpdate(type, taskIds = null, projectId = activeProject?.id) {
+    const payload = `event: ${type}\ndata: ${JSON.stringify({ type, taskIds, projectId, ts: Date.now() })}\n\n`;
     for (const res of sseClients) {
-      if (!res.destroyed && !res.writableEnded) res.write(payload);
+      if (!res.destroyed && !res.writableEnded && !res.writableNeedDrain) res.write(payload);
     }
   }
 
@@ -351,12 +339,12 @@ export function createUiServer({
     };
   }
 
-  const closeJobs = demo ? () => {} : watchDirectory(path.resolve(jobsDir), { onChange(name) {
+  const closeJobs = demo || hub ? () => {} : watchDirectory(path.resolve(defaultJobsDir), { onChange(name) {
     if (name && !name.endsWith(".json")) return;
     let taskId;
     if (name) {
       try {
-        const job = readJsonIfExists(path.join(jobsDir, assertSafeBasename(name)), null);
+        const job = readJsonIfExists(path.join(defaultJobsDir, assertSafeBasename(name)), null);
         if ((job?.projectRoot || legacyJobsRoot) !== activeProject?.path) return;
         taskId = job?.taskId;
       } catch {
@@ -446,16 +434,20 @@ export function createUiServer({
 
   function scheduleBroadcast(type, id) { broadcastForProject(type, id); }
   const fallbackProjectRoot = projectRoot;
-  const server = http.createServer(async (req, res) => {
-    const requestProject = activeProject;
+  async function handle(req, res, context = {}) {
+    const requestProject = context.project || activeProject;
     const projectRoot = requestProject?.path || fallbackProjectRoot;
-    const scheduleBroadcast = (type, id) => broadcastForProject(type, id, requestProject);
-    const jobOptions = { projectRoot, includeLegacyJobs: projectRoot === legacyJobsRoot };
-    const url = new URL(req.url || "/", "http://localhost");
+    const scheduleBroadcast = (type, id) => hub
+      ? broadcastUpdate(type, id ? [id] : null, requestProject.id)
+      : broadcastForProject(type, id, requestProject);
+    const jobsDir = hub ? path.join(projectRoot, ".duoship", "jobs") : defaultJobsDir;
+    const jobOptions = { projectRoot, includeLegacyJobs: projectRoot === legacyJobsRoot, useLocalWorktree: !hub };
+    const timelineOptions = { jobsDir, ...jobOptions };
+    const url = context.url || new URL(req.url || "/", "http://localhost");
     const pathname = url.pathname;
 
     // Protect all API routes: DNS-rebinding Host check on loopback, Origin check on mutations, Bearer token when non-loopback.
-    if (pathname.startsWith("/api/")) {
+    if (!hub && pathname.startsWith("/api/")) {
       if (!requireAuth && !isAllowedLoopbackHeaderHost(req.headers.host, req)) {
         return sendJson(res, 403, { error: "Disallowed Host header for loopback workbench." });
       }
@@ -477,11 +469,33 @@ export function createUiServer({
         return sendJson(res, 404, { error: "Demo workspace runs in the browser." });
       }
       const expectedProject = req.headers["x-duoship-project"] || url.searchParams.get("project");
-      if (expectedProject && expectedProject !== requestProject?.id && !pathname.startsWith("/api/projects")) {
+      if (expectedProject && expectedProject !== requestProject?.id && !pathname.startsWith("/api/projects") && !(hub && pathname === "/api/nodes")) {
         return sendJson(res, 409, { error: "The active project changed. Refresh the workbench and retry." });
       }
+      const projects = () => hub ? hub.projects({ current: requestProject }) : projectList();
+      if (hub && pathname.startsWith("/api/projects") && req.method !== "GET") {
+        if (context.device) return sendJson(res, 405, { error: "Use the Hub project endpoint." });
+        if (pathname === "/api/projects" && req.method === "POST") {
+          const input = await readJsonBody(req);
+          const result = hub.projects({ action: "add", input });
+          if (input.activate === true) broadcastUpdate("board_changed");
+          return sendJson(res, 201, result);
+        }
+        if (pathname === "/api/projects/active" && req.method === "PUT") {
+          const result = hub.projects({ action: "activate", input: await readJsonBody(req) });
+          broadcastUpdate("board_changed");
+          return sendJson(res, 200, result);
+        }
+        const remove = pathname.match(/^\/api\/projects\/([^/]+)$/);
+        if (remove && req.method === "DELETE") {
+          const result = hub.projects({ action: "remove", input: { id: decodeURIComponent(remove[1]) } });
+          broadcastUpdate("board_changed");
+          return sendJson(res, 200, result);
+        }
+        return sendJson(res, 405, { error: "Method not allowed." });
+      }
       if (pathname === "/api/projects") {
-        if (req.method === "GET") return sendJson(res, 200, projectList());
+        if (req.method === "GET") return sendJson(res, 200, projects());
         if (req.method === "POST") {
           const body = await readJsonBody(req);
           const project = registerProject(body.path, {
@@ -504,19 +518,24 @@ export function createUiServer({
         return sendJson(res, 200, projectList());
       }
       if (req.method === "GET" && pathname === "/api/events") {
+        if (context.device) return sendJson(res, 405, { error: "Open the Workbench to subscribe to events." });
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
+          "X-Accel-Buffering": "no",
           Connection: "keep-alive",
         });
         res.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
         sseClients.add(res);
+        const expiration = context.session && setTimeout(() => res.end(), Math.max(0, context.session.expires - Date.now()));
+        res.relaySession = context.session;
         // 空闲工作台也定期写出 SSE 注释，保持代理链路畅通。
         const heartbeat = setInterval(() => {
           if (!res.writableNeedDrain) res.write(": keepalive\n\n");
         }, 15_000);
         res.on("close", () => {
           clearInterval(heartbeat);
+          clearTimeout(expiration);
           sseClients.delete(res);
         });
         return;
@@ -527,15 +546,16 @@ export function createUiServer({
         const qaMatrix = loadQaMatrixConfig(projectRoot);
         const tasks = listBoardTasks(projectRoot);
         const archivedTasks = listArchivedTasks(projectRoot);
-        const worktrees = url.searchParams.get("summary") === "1" ? [] : listTaskWorkspaces(projectRoot);
+        const worktrees = hub || url.searchParams.get("summary") === "1" ? [] : listTaskWorkspaces(projectRoot);
         const qaCases = listQaCases(projectRoot);
-        const mesh = loadMeshConfig();
+        const mesh = hub ? { self: "" } : loadMeshConfig();
         const liveJobs = listPersistedJobs(jobsDir, { ...jobOptions, limit: 25 });
         return sendJson(res, 200, {
           demo,
-          projectRoot,
+          projectRoot: hub ? requestProject.id : projectRoot,
+          hub: Boolean(hub),
           projectId: requestProject.id,
-          projects: projectList(),
+          projects: projects(),
           project: { ...project, deliveryHooks: Object.fromEntries(Object.entries(project.deliveryHooks)
             .map(([id, { label, labelZh }]) => [id, { label, labelZh }])) },
           qaMatrix,
@@ -545,8 +565,8 @@ export function createUiServer({
           worktrees,
           liveJobs,
           meshSelf: mesh.self,
-          connectionMode: mode,
-          detectedDefaults: detectCliDefaultModels(),
+          connectionMode: hub ? "relay" : mode,
+          detectedDefaults: hub ? {} : detectCliDefaultModels(),
           availableAdapters: listBuiltinAdapters(),
         });
       }
@@ -577,7 +597,7 @@ export function createUiServer({
           return sendJson(res, 200, {
             roles: project.agentProfiles,
             modelCatalog: project.modelCatalog,
-            detectedDefaults: detectCliDefaultModels(),
+            detectedDefaults: hub ? {} : detectCliDefaultModels(),
             availableAdapters: listBuiltinAdapters(),
           });
         }
@@ -587,26 +607,53 @@ export function createUiServer({
           scheduleBroadcast("board_changed");
           return sendJson(res, 200, {
             ...saved,
-            detectedDefaults: detectCliDefaultModels(),
+            detectedDefaults: hub ? {} : detectCliDefaultModels(),
             availableAdapters: listBuiltinAdapters(),
           });
         }
       }
 
       if (req.method === "GET" && pathname === "/api/nodes") {
-        const nodes = await getMeshClient().listNodes();
+        const nodes = hub ? await hub.devices() : await getMeshClient().listNodes();
         return sendJson(res, 200, nodes);
+      }
+
+      if (!hub && mode === "relay" && pathname === "/api/nodes/invite" && req.method === "POST") {
+        return sendJson(res, 201, await getMeshClient().createRelayInvite(await readJsonBody(req)));
+      }
+      const nodeMatch = !hub && mode === "relay" && pathname.match(/^\/api\/nodes\/([^/]+)$/);
+      if (nodeMatch && req.method === "DELETE") {
+        return sendJson(res, 200, await getMeshClient().removeRelayPeer(decodeURIComponent(nodeMatch[1])));
+      }
+
+      if (req.method === "GET" && pathname === "/api/tasks") {
+        return sendJson(res, 200, { projectRoot: hub ? requestProject.id : projectRoot, tasks: listBoardTasks(projectRoot) });
+      }
+
+      function taskInput(body, taskId) {
+        if (!hub) return body;
+        if (body.deliveryHook) throw new Error("Delivery hooks run on a device. Use mark_shipped on the Relay Hub.");
+        if (body.artifactDir !== undefined && body.artifactDir !== "" &&
+            body.artifactDir !== `.duoship/artifacts/${taskId}/deliverables`) {
+          throw new Error("Hub artifact tasks use their shared deliverables folder.");
+        }
+        return body;
       }
 
       if (req.method === "POST" && pathname === "/api/tasks") {
         const body = await readJsonBody(req);
-        const mesh = loadMeshConfig();
         const created = createBoardTask(projectRoot, {
-          ...body,
-          createdByNode: mesh.self,
+          ...taskInput(body, body.id),
+          createdByNode: hub ? context.actor || "hub" : loadMeshConfig().self,
         });
         scheduleBroadcast("board_changed");
         return sendJson(res, 201, created);
+      }
+
+      function assertNotLanding(taskId) {
+        if (hub && landingTasks.has(`${requestProject.id}/${taskId}`)) {
+          throw Object.assign(new Error("This task is being landed. Refresh after it finishes."), { status: 409 });
+        }
       }
 
       const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
@@ -619,11 +666,13 @@ export function createUiServer({
         }
         if (req.method === "PATCH") {
           const body = await readJsonBody(req);
-          const updated = updateBoardTask(projectRoot, taskId, body);
+          assertNotLanding(taskId);
+          const updated = updateBoardTask(projectRoot, taskId, taskInput(body, taskId));
           scheduleBroadcast("board_changed");
           return sendJson(res, 200, updated);
         }
         if (req.method === "DELETE") {
+          assertNotLanding(taskId);
           const ok = deleteBoardTask(projectRoot, taskId);
           scheduleBroadcast("board_changed");
           return sendJson(res, ok ? 200 : 404, { deleted: ok });
@@ -666,11 +715,19 @@ export function createUiServer({
       if (req.method === "POST" && deliveryMatch) {
         const taskId = decodeURIComponent(deliveryMatch[1]);
         const body = await readJsonBody(req);
+        if (hub) {
+          const task = getBoardTask(projectRoot, taskId);
+          if (body.mode === "hook" || body.hookId || (body.mode === undefined && task?.deliveryHook)) {
+            return sendJson(res, 403, { error: "Delivery hooks run on a device. Use mark_shipped on the Relay Hub." });
+          }
+          if (body.mode === undefined) body.mode = "mark_shipped";
+          body.skipReviewGate = false;
+        }
         if (body.requireReady) {
           const task = getBoardTask(projectRoot, taskId);
           if (task?.status !== "shipped") {
             const blocked = task && task.status === "needs_human" && taskBlockers(task,
-              buildTaskTimeline(projectRoot, taskId, { jobsDir, includeLegacyJobs: jobOptions.includeLegacyJobs }));
+              buildTaskTimeline(projectRoot, taskId, timelineOptions));
             if (!blocked || blocked.failedQa) {
               return sendJson(res, 409, { error: String(body.lang).startsWith("zh")
                 ? "任务状态或验收结果已变化。请检查最新进展后重试。"
@@ -686,7 +743,7 @@ export function createUiServer({
       const timelineMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/timeline$/);
       if (timelineMatch && ["GET", "POST"].includes(req.method)) {
         const taskId = validateTaskId(assertSafeBasename(decodeURIComponent(timelineMatch[1]), "task ID"));
-        if (req.method === "GET") return sendJson(res, 200, buildTaskTimeline(projectRoot, taskId, { jobsDir, includeLegacyJobs: jobOptions.includeLegacyJobs }));
+        if (req.method === "GET") return sendJson(res, 200, buildTaskTimeline(projectRoot, taskId, timelineOptions));
         const stage = mutateTaskTimeline(projectRoot, taskId, await readJsonBody(req));
         scheduleBroadcast("timeline_delta", taskId);
         return sendJson(res, 200, stage);
@@ -697,9 +754,12 @@ export function createUiServer({
         const taskId = decodeURIComponent(diffMatch[1]);
         const previews = listTimelinePreviews(projectRoot, taskId);
         try {
-          const diff = getTaskWorkspaceDiff(projectRoot, taskId, {
-            full: url.searchParams.get("full") === "1",
-          });
+          const full = url.searchParams.get("full") === "1";
+          const node = hub && getBoardTask(projectRoot, taskId)?.worktreeNode;
+          if (hub && !node) throw new Error("This task has no worktree device.");
+          const diff = hub
+            ? await hub.peerCall(node, "GET", `/worktrees/${validateTaskId(taskId)}/diff${full ? "?full=1" : ""}`, { project: requestProject.id })
+            : getTaskWorkspaceDiff(projectRoot, taskId, { full });
           return sendJson(res, 200, { ...diff, previews });
         } catch (err) {
           return sendJson(res, 200, { taskId, repos: [], previews, note: err.message });
@@ -710,6 +770,7 @@ export function createUiServer({
       if (req.method === "POST" && archMatch) {
         const taskId = decodeURIComponent(archMatch[1]);
         const body = await readJsonBody(req);
+        assertNotLanding(taskId);
         const archived = archiveBoardTask(projectRoot, taskId, { lang: body.lang || "" });
         scheduleBroadcast("board_changed");
         return sendJson(res, 200, archived);
@@ -740,6 +801,30 @@ export function createUiServer({
         );
       }
 
+      const reviewMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/review$/);
+      if (hub && req.method === "POST" && reviewMatch) {
+        const taskId = validateTaskId(decodeURIComponent(reviewMatch[1]));
+        const body = await readJsonBody(req);
+        assertNotLanding(taskId);
+        const record = await hub.review(requestProject, taskId, body);
+        scheduleBroadcast("board_changed");
+        scheduleBroadcast("timeline_delta", taskId);
+        return sendJson(res, 200, record);
+      }
+
+      if (hub && context.device && pathname === "/api/jobs" && req.method === "POST") {
+        const job = await readJsonBody(req);
+        const jobId = assertSafeBasename(job.jobId, "job ID");
+        const taskId = validateTaskId(job.taskId);
+        if (!getBoardTask(projectRoot, taskId)) return sendJson(res, 404, { error: "Task not found." });
+        const safeJob = { ...job, taskId, jobId, projectRoot: fs.realpathSync(projectRoot),
+          target: job.target === "local" ? context.actor : job.target };
+        fs.mkdirSync(jobsDir, { recursive: true });
+        writeJsonAtomic(path.join(jobsDir, `${jobId}.json`), safeJob);
+        scheduleBroadcast("job_delta", taskId);
+        return sendJson(res, 200, { saved: true });
+      }
+
       const landMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/land$/);
       if (req.method === "POST" && landMatch) {
         const taskId = decodeURIComponent(landMatch[1]);
@@ -748,7 +833,7 @@ export function createUiServer({
         const task = getBoardTask(projectRoot, taskId);
         if (task?.taskKind === "artifact") throw new Error("Use /deliver for artifact tasks.");
         if (body.requireReady) {
-          const blockers = task && taskBlockers(task, buildTaskTimeline(projectRoot, taskId, { jobsDir, includeLegacyJobs: jobOptions.includeLegacyJobs }));
+          const blockers = task && taskBlockers(task, buildTaskTimeline(projectRoot, taskId, timelineOptions));
           if (!task || task.status !== "needs_human" || Object.values(blockers).some(Boolean)) {
             return sendJson(res, 409, {
               error: isZh ? "任务状态或验收结果已变化。请检查最新进展后重试。"
@@ -756,18 +841,28 @@ export function createUiServer({
             });
           }
         }
+        if (hub && !task?.worktreeNode) return sendJson(res, 409, { error: "Assign a device to this task's worktree first." });
+        assertNotLanding(taskId);
         const land = appendTimelineStage(projectRoot, taskId, { phase: "land", status: "running" });
+        const key = hub ? `${requestProject.id}/${taskId}` : null;
+        if (hub) landingTasks.add(key);
         let result;
         try {
-          result = landTaskWorkspace(projectRoot, taskId, {
-            push: Boolean(body.push),
-            skipReviewGate: Boolean(body.skipReviewGate),
-          });
+          result = hub
+            ? await hub.peerCall(task.worktreeNode, "POST", `/worktrees/${validateTaskId(taskId)}/land`, {
+              project: requestProject.id, body: { push: body.push === true },
+            })
+            : landTaskWorkspace(projectRoot, taskId, {
+              push: Boolean(body.push),
+              skipReviewGate: Boolean(body.skipReviewGate),
+            });
         } catch (error) {
           appendTimelineStage(projectRoot, taskId, {
             id: land.id, phase: "land", status: "failed", summary: error.message,
           });
           throw error;
+        } finally {
+          if (hub) landingTasks.delete(key);
         }
         if (getBoardTask(projectRoot, taskId)) {
           const summary = result.landed.map((l) => `${l.repoId}@${l.baseBranch} (${l.commit})`).join(", ");
@@ -795,6 +890,7 @@ export function createUiServer({
         const taskId = decodeURIComponent(cleanMatch[1]);
         const body = await readJsonBody(req);
         const isZh = String(body.lang || "").startsWith("zh");
+        if (hub) return sendJson(res, 403, { error: "Clean the worktree on its device." });
         const result = cleanTaskWorkspace(projectRoot, taskId, {
           force: Boolean(body.force),
           deleteRemote: Boolean(body.deleteRemote),
@@ -815,6 +911,7 @@ export function createUiServer({
         const taskId = decodeURIComponent(reworkMatch[1]);
         const body = await readJsonBody(req);
         const isZh = String(body.lang || "").startsWith("zh");
+        assertNotLanding(taskId);
         const existing = getBoardTask(projectRoot, taskId);
         if (!existing) return sendJson(res, 404, { error: "Task not found" });
         if (existing.reviewRound >= existing.maxReviewRounds && body.forceOverride !== true) {
@@ -903,12 +1000,20 @@ export function createUiServer({
       }
       return serveFile(res, path.join(PUBLIC_DIR, "index.html"));
     } catch (err) {
-      return sendJson(res, 400, { error: err.message || String(err) });
+      if (res.destroyed || res.writableEnded) return;
+      return sendJson(res, err.status || 400, { error: err.message || String(err) });
     }
-  });
+  }
 
+  const server = http.createServer(handle);
   return {
     server,
+    handle,
+    broadcast(type, projectId) { broadcastUpdate(type, null, projectId); },
+    endSession(session) {
+      if (!session) return;
+      for (const res of sseClients) if (res.relaySession === session) res.end();
+    },
     async stop() {
       closeJobs();
       closeProjectWatchers();

@@ -112,7 +112,10 @@
             <h1 class="workbench-heading" data-i18n="nav.nodes">Devices</h1>
             <span id="nodes-connection-mode" class="badge-subtle"></span>
           </div>
-          <button id="btn-refresh-nodes" class="btn btn-secondary" data-i18n="action.refresh">Refresh</button>
+          <div class="device-actions">
+            <button id="btn-refresh-nodes" class="btn btn-secondary" data-i18n="action.refresh">Refresh</button>
+            <button id="btn-add-device" class="btn btn-primary" data-i18n="devices.add" hidden>+ Add device</button>
+          </div>
         </div>
         <div id="nodes-grid" class="nodes-grid"></div>
       </section>
@@ -135,6 +138,39 @@
   </dialog>
 
   <!-- COMPACT AUTO-SAVING MODEL SETTINGS MODAL -->
+  <dialog id="device-invite-modal" class="modal modal-compact" aria-labelledby="device-invite-title">
+    <div class="modal-header">
+      <h2 id="device-invite-title" data-i18n="devices.title">Add device</h2>
+      <button id="btn-close-device-invite" type="button" class="icon-btn" data-i18n-label="action.close">✕</button>
+    </div>
+    <form id="device-invite-form" class="modal-body" autocomplete="off">
+      <label class="field">
+        <span data-i18n="devices.id">Device ID</span>
+        <input name="peerId" class="input" required maxlength="64" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]{0,63}" spellcheck="false" autocapitalize="off" />
+      </label>
+      <label class="field">
+        <span data-i18n="devices.tags">Tags (optional)</span>
+        <input name="tags" class="input" data-i18n-placeholder="devices.tagsHint" placeholder="mac, qa" />
+      </label>
+      <label class="chip-check">
+        <input name="rotate" type="checkbox" />
+        <span data-i18n="devices.rotate">Replace an existing device’s credential</span>
+      </label>
+      <p id="device-invite-error" class="inline-feedback error" role="alert" hidden></p>
+      <div class="modal-footer">
+        <button id="btn-generate-device-invite" type="submit" class="btn btn-primary" data-i18n="devices.generate">Generate invite</button>
+      </div>
+      <div id="device-invite-result" class="device-invite-result" hidden>
+        <p id="device-invite-expiry" class="muted" role="status"></p>
+        <code id="device-invite-command"></code>
+        <div class="device-actions">
+          <button id="btn-copy-device-command" type="button" class="btn btn-secondary" data-i18n="devices.copyCommand">Copy join command</button>
+          <button id="btn-copy-device-prompt" type="button" class="btn btn-secondary" data-i18n="devices.copyPrompt">Copy AI prompt</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="models-modal" class="modal modal-compact" aria-labelledby="models-title">
     <div class="modal-header">
       <div>
@@ -248,14 +284,14 @@
     </div>
     <form id="project-add-form" class="modal-body" autocomplete="off">
       <label class="field">
-        <span data-i18n="projects.folder">Folder path</span>
+        <span id="project-path-label" data-i18n="projects.folder">Folder path</span>
         <input class="input" name="path" required spellcheck="false" autocapitalize="off" data-i18n-placeholder="projects.folderPlaceholder" />
       </label>
       <label class="field">
         <span data-i18n="projects.name">Project name (optional)</span>
         <input class="input" name="name" maxlength="120" />
       </label>
-      <label class="chip-check project-init">
+      <label id="project-auto-init" class="chip-check project-init">
         <input type="checkbox" name="autoInit" />
         <span data-i18n="projects.autoInit">Create .duoship/ if needed</span>
       </label>

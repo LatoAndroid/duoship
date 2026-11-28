@@ -15,7 +15,8 @@ const state = {
   activity: new Map(),
   showArchive: false,
   demoMode: false,
-  relay: false,
+  relay: Boolean(document.querySelector('meta[name="duoship-relay"]')),
+  hub: false,
   project: null,
   qaMatrixCfg: null,
   detectedDefaults: {},
@@ -228,6 +229,7 @@ async function loadState(initial = false, requestedProject = null) {
       if (switched) resetProjectView();
       state.projectId = data.projectId;
       state.connectionMode = data.connectionMode;
+      state.hub = Boolean(data.hub);
       projectSwitcher.render(data.projects || requestedProject);
       state.demoMode = false;
       if (!state.modelsModalOpen) state.project = data.project;
@@ -321,6 +323,10 @@ function connectSse() {
       void reconnectRelaySse();
     }
   };
+  source.addEventListener("nodes_changed", () => {
+    if (state.tab === "nodes") void renderNodesView();
+    if (state.hub && sheet && findSheetTask(sheet)?.worktreeNode) void refreshDiff(sheet);
+  });
   source.addEventListener("job_delta", (event) => {
     void refreshJobs();
     const { taskIds, projectId } = JSON.parse(event.data);
@@ -333,11 +339,16 @@ function connectSse() {
     void refreshTimelines(taskIds);
     if (sheet && (!taskIds || taskIds.includes(sheet.id))) void refreshDeliverables(sheet);
   });
-  source.addEventListener("board_changed", async () => {
+  source.addEventListener("board_changed", async (event) => {
+    const { projectId } = JSON.parse(event.data);
+    if (state.hub && projectId && projectId !== state.projectId) return;
     if (state.projectChangePending) return;
     await loadState();
     void refreshTimelines(null);
-    if (sheet) void refreshDeliverables(sheet);
+    if (sheet) {
+      void refreshDeliverables(sheet);
+      if (state.hub && findSheetTask(sheet)?.worktreeNode) void refreshDiff(sheet);
+    }
   });
 }
 
@@ -662,6 +673,7 @@ function bindEvents() {
     });
   }
 
+  bindDeviceControls(() => workbenchUrl("/").href);
   $("btn-refresh-nodes").addEventListener("click", () => renderNodesView());
   $("btn-new-task").addEventListener("click", openNewTaskModal);
   $("btn-close-modal").addEventListener("click", closeNewTaskModal);
@@ -719,8 +731,8 @@ const { renderBoard, renderLiveActivityBanner } = createBoardView({
   state, $, t, isZh, isDevMode, taskTitle, taskPlainSummary, formatStepText, formatShortDate,
   escapeHtml, apiJson, openDrawer, patchTask, showToast, showFeedbackBanner, loadState, renderAll,
 });
-const { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, openNewTaskModal, closeNewTaskModal } =
-  createWorkbenchControls({ state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast });
+const { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal } =
+  createWorkbenchControls({ state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast, copyText });
 
 async function switchLiveProject(url, method, body) {
   state.projectChangePending = true;
@@ -733,7 +745,7 @@ async function switchLiveProject(url, method, body) {
 }
 
 const projectSwitcher = createProjectSwitcher({
-  $, t,
+  $, t, isHub: () => state.hub,
   read: () => state.demoMode ? state.demoWorkspaces : apiJson("/api/projects"),
   select: (id) => state.demoMode ? enableDemoMode(id) : switchLiveProject("/api/projects/active", "PUT", { id }),
   add: (input) => {

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 /**
  * DuoShip configuration, path resolution, and security boundaries.
  *
@@ -163,8 +164,14 @@ export function getDefaultWorkspacesRoot(projectName = "workspace") {
   return path.join(os.homedir(), ".duoship", "workspaces", safeName);
 }
 
+const artifactScope = new AsyncLocalStorage();
+
+export function withProjectArtifacts(projectRoot, operation) {
+  return artifactScope.run(projectRoot, operation);
+}
+
 export function getDefaultArtifactsRoot(projectRoot) {
-  if (process.env.DUOSHIP_ARTIFACTS_ROOT) {
+  if (artifactScope.getStore() !== projectRoot && process.env.DUOSHIP_ARTIFACTS_ROOT) {
     return path.resolve(process.env.DUOSHIP_ARTIFACTS_ROOT);
   }
   return path.join(projectRoot, DUOSHIP_DIRNAME, "artifacts");

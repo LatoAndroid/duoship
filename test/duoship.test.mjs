@@ -2022,8 +2022,11 @@ test("node init 仅探测所选网段，中继初始化和启动只使用回环"
   assert.ok(readMesh().modes.lan.peers["lan-fixture"]);
   assert.ok(readMesh().modes.tailscale.peers["tailscale-fixture"]);
 
-  const launcher = process.platform === "darwin" ? path.join(root, "Library", "LaunchAgents", "io.duoship.node.plist")
-    : path.join(home, "launchers", process.platform === "win32" ? "start-duoship-node.ps1" : "duoship-node.service");
+  const launchers = path.join(home, "launchers");
+  const launcher = path.join(launchers, process.platform === "darwin"
+    ? fs.readdirSync(launchers).find((name) => /^io\.duoship\.node-.*\.plist$/.test(name))
+    : process.platform === "win32" ? "start-duoship-node.ps1" : "duoship-node.service");
+  assert.equal(fs.existsSync(path.join(root, "Library", "LaunchAgents")), false);
   const script = fs.readFileSync(launcher, "utf8");
   assert.match(script, /--mode[\s\S]*relay/);
   assert.match(script, /--port[\s\S]*0/);
@@ -2136,4 +2139,86 @@ test("产物详情复用播放器，插入播放时间并按审查结果显示�
   sheet.patchDeliverables({ manifest, reviewPassed: true, verified: false });
   assert.equal(action("打包并交付"), undefined);
   assert.equal(action(labels("artifact.markShipped")), undefined);
+});
+
+test("共享工作台设备弹窗生成和复制邀请，渲染双语状态并即时移除设备", async (t) => {
+  const dom = setupWorkbenchDom(t);
+  const nodes = new Map();
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, dom.node());
+    return nodes.get(id);
+  };
+  const dialog = $("device-invite-modal");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+  $("device-invite-form").reset = () => {};
+  const code = "a".repeat(43);
+  const clock = new Date(Date.now() - 180_000).toISOString();
+  let peers = ["never_connected", "disconnected", "idle_timeout", "replaced"].map((reason, index) => ({
+    id: "device-" + index, disconnectReason: reason, ...(index > 0 ? { lastSeenAt: clock } : {}), online: false,
+  }));
+  const copied = [];
+  const toasts = [];
+  const state = { lang: "en-US" };
+  const controls = createWorkbenchControls({
+    state, $, t: (key) => DICT[state.lang][key] || key, isZh: () => state.lang === "zh-CN",
+    isDevMode: () => false, escapeHtml: String, showToast: (message) => toasts.push(message),
+    copyText: async (text) => { copied.push(text); },
+    async apiJson(url, options) {
+      if (url === "/api/nodes") return { mode: "relay", hub: true, nodes: peers };
+      if (url === "/api/nodes/invite") {
+        assert.equal(options.method, "POST");
+        assert.deepEqual(JSON.parse(options.body), { peerId: "new-device", tags: ["mac", "qa"], rotate: true });
+        return { inviteCode: code, relay: "https://hub.example.invalid/duoship", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+      }
+      assert.equal(url, "/api/nodes/device-0");
+      assert.equal(options.method, "DELETE");
+      peers = peers.slice(1);
+      return { deleted: true };
+    },
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const click = (id) => $(id).dispatchEvent(new Event("click"));
+  const NativeFormData = globalThis.FormData;
+  t.mock.method(globalThis, "FormData", class extends NativeFormData {
+    constructor() {
+      super();
+      this.append("peerId", "new-device");
+      this.append("tags", " mac , qa ");
+      this.append("rotate", "on");
+    }
+  });
+  controls.bindDeviceControls(() => "https://fallback.example.invalid/", () => true);
+  for (const lang of ["en-US", "zh-CN"]) {
+    state.lang = lang;
+    await controls.renderNodesView();
+    assert.equal($("nodes-connection-mode").textContent, DICT[lang]["devices.hub"]);
+    const html = $("nodes-grid").innerHTML;
+    assert.doesNotMatch(html, /\/ · codex|CONTROLLER|Tailscale/);
+    for (const reason of peers.map((entry) => entry.disconnectReason)) assert.ok(html.includes(DICT[lang][`devices.${reason}`]));
+    assert.match(html, lang === "en-US" ? /Last seen 3 minutes ago/ : /3\s*分钟前/);
+    assert.equal($("btn-add-device").hidden, false);
+  }
+  click("btn-add-device");
+  assert.equal(dialog.open, true);
+  $("device-invite-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await settle();
+  const command = `duoship join --relay "https://hub.example.invalid/duoship" --code ${code}`;
+  assert.equal($("device-invite-result").hidden, false);
+  assert.equal($("device-invite-command").textContent, command);
+  assert.match($("device-invite-expiry").textContent, /一次性邀请/);
+  click("btn-copy-device-command");
+  click("btn-copy-device-prompt");
+  assert.equal(copied[0], command);
+  assert.ok(copied[1].includes(command));
+  assert.match(copied[1], /检查设备是否在线/);
+  click("btn-close-device-invite");
+  assert.equal(dialog.open, false);
+  assert.equal($("device-invite-command").textContent, "");
+  const remove = new Event("click");
+  Object.defineProperty(remove, "target", { value: { closest: () => ({ dataset: { removeDevice: "device-0" } }) } });
+  $("nodes-grid").dispatchEvent(remove);
+  await settle();
+  assert.ok(!($("nodes-grid").innerHTML.includes("device-0")));
+  assert.deepEqual(toasts, [DICT["zh-CN"]["devices.removed"]]);
 });

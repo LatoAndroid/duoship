@@ -554,6 +554,7 @@ export function landTaskWorkspace(
     ffOnly = false,
     keepRemoteBranch = false,
     skipReviewGate = false,
+    requireReview = false,
     workspacesRoot,
   } = {}
 ) {
@@ -564,7 +565,7 @@ export function landTaskWorkspace(
   );
 
   // Enforce commit-bound independent review gate when defaultLandingMode === "review-first".
-  if (projectConfig.defaultLandingMode === "review-first" && !skipReviewGate) {
+  if (requireReview || (projectConfig.defaultLandingMode === "review-first" && !skipReviewGate)) {
     const verdict = readJsonIfExists(
       path.join(manifest.taskDir, ".task-meta", "review-verdict.json"),
       null

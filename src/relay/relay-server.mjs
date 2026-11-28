@@ -1,12 +1,13 @@
 import http from "node:http";
-import { randomBytes } from "node:crypto";
 import { MAX_CAPTURE_FILE_BYTES } from "../core/deliverables.mjs";
 import { MAX_CAPTURE_MANIFEST_BYTES, MAX_REMOTE_ARTIFACT_BYTES } from "../mesh/file-transfer.mjs";
 import { createAccountVerifier } from "./account.mjs";
-import { bearerToken, checkBridgeToken, tokenMatches, validateRelayPeers } from "./config.mjs";
+import { bearerToken, checkBridgeToken, tokenMatches, relayEndpoint } from "./config.mjs";
 import { loginPage, offlinePage, sendPage } from "./pages.mjs";
-import { BodyLimitError, HTTP_METHODS, MUTATIONS, normalizeBasePath, peerRequestPath, readBody, requestUrl } from "./protocol.mjs";
-import { createLoginLimiter, createSessions, isSameOrigin } from "./session.mjs";
+import { BodyLimitError, HTTP_METHODS, MUTATIONS, normalizeBasePath, peerRequestPath, readBody, readRelayJson, requestUrl } from "./protocol.mjs";
+import { createLoginLimiter, createSessions, isSameOrigin, isSecure } from "./session.mjs";
+import { createDeviceRegistry } from "./device-registry.mjs";
+import { callHubPeer, createHub } from "./hub.mjs";
 import { createTunnel, RELAY_SOCKET_TIMEOUT_MS } from "./tunnel.mjs";
 
 function sendJson(res, status, value) {
@@ -28,23 +29,55 @@ const PEER_RESPONSE_LIMITS = {
   artifacts: MAX_REMOTE_ARTIFACT_BYTES, captures: MAX_CAPTURE_FILE_BYTES, manifest: MAX_CAPTURE_MANIFEST_BYTES,
 };
 
-export function createRelayServer({ username, password, passwordHash, bridgeToken, peers, basePath = "", trustProxy = false } = {}) {
-  checkBridgeToken(bridgeToken);
+export function createRelayServer({
+  username, password, passwordHash, bridgeToken, peers, basePath = "", trustProxy = false,
+  proxyMode = false, hubDir, configFile, publicUrl,
+} = {}) {
+  if (bridgeToken !== undefined || proxyMode) checkBridgeToken(bridgeToken);
   const verifyAccount = createAccountVerifier({ username, password, passwordHash, bridgeToken });
-  const registered = validateRelayPeers(peers, bridgeToken, password, passwordHash);
-  const unknownPeerToken = randomBytes(32).toString("base64url");
-  for (const peer of registered.values()) {
-    peer.tunnel = createTunnel({
-      sendJson, label: "Peer node",
-      offline: (_req, res) => sendJson(res, 503, { error: "Peer node is offline" }),
-    });
-  }
   basePath = normalizeBasePath(basePath);
+  if (publicUrl !== undefined && relayEndpoint(publicUrl).basePath !== basePath) {
+    throw new Error("The public relay URL must use the configured base path.");
+  }
   const sessions = createSessions(basePath, trustProxy === true);
   const limiter = createLoginLimiter(trustProxy === true);
-  function isTransportToken(value) {
-    return tokenMatches(value, bridgeToken) ||
-      [...registered.values()].some(({ peerToken }) => tokenMatches(value, peerToken));
+  const joinLimiter = createLoginLimiter(trustProxy === true);
+  const devices = createDeviceRegistry({ bridgeToken, password, passwordHash, peers, configFile, sendJson,
+    onChange: () => hub?.nodesChanged(),
+  });
+  const peerCall = (...args) => callHubPeer(devices, ...args);
+  const hub = proxyMode ? null : createHub({ hubDir, sendJson, peerCall, devices: async () => {
+    const nodes = await Promise.all(devices.list().map(async (device) => {
+      if (!device.online) return device;
+      try {
+        const health = await peerCall(device.id, "GET", "/health", { timeoutMs: 1800 });
+        const platform = ["darwin", "win32", "linux", "freebsd"].includes(health.platform) ? health.platform : "";
+        const arch = ["arm64", "x64", "ia32", "arm", "riscv64"].includes(health.arch) ? health.arch : "";
+        return { ...device, platform, arch, busy: health.busy === true,
+          queueLength: Number.isSafeInteger(health.queueLength) ? health.queueLength : 0 };
+      } catch {
+        return devices.list().find(({ id }) => id === device.id) || null;
+      }
+    }));
+    return { self: "", mode: "relay", hub: true, nodes: nodes.filter(Boolean) };
+  } });
+
+  function inviteUrl(req) {
+    if (publicUrl) return publicUrl;
+    const host = (trustProxy && req.headers["x-forwarded-host"]) || req.headers.host;
+    if (typeof host !== "string" || !/^(?:[a-zA-Z0-9.-]+|\[[a-fA-F\d:.]+\])(?::\d+)?$/.test(host)) return undefined;
+    const candidate = `${isSecure(req, trustProxy) ? "https" : "http"}://${host}${basePath}`;
+    try {
+      relayEndpoint(candidate);
+      return candidate;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function invite(req, res) {
+    const result = devices.invite(await readRelayJson(req, 16 * 1024));
+    return sendJson(res, 201, { ...result, relay: inviteUrl(req) });
   }
 
   const tunnel = createTunnel({ sendJson, offline(req, res, pathname) {
@@ -80,15 +113,17 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
         res.setHeader("Connection", "close");
         return loginError(413, "Payload too large");
       }
+      if (req.headers.authorization) return loginError(401, "Incorrect username or password");
       return loginError(400, "Invalid login request");
     } finally {
       clearTimeout(timeout);
     }
     const { username, password } = credentials ?? {};
     if (typeof username !== "string" || typeof password !== "string") {
-      return loginError(400, "Enter your username and password", username);
+      return req.headers.authorization ? loginError(401, "Incorrect username or password") :
+        loginError(400, "Enter your username and password", username);
     }
-    if (!verifyAccount(username, password) || req.headers.authorization || isTransportToken(password)) {
+    if (!verifyAccount(username, password) || req.headers.authorization || tokenMatches(password, bridgeToken) || devices.identify(password)) {
       return loginError(401, "Incorrect username or password", username);
     }
     limiter.reset(req);
@@ -96,6 +131,7 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
     if (previous) {
       sessions.clear(req, previous);
       tunnel.endSession(previous);
+      hub?.endSession(previous);
     }
     res.setHeader("Set-Cookie", sessions.issue(req));
     if (json) return sendJson(res, 200, { ok: true });
@@ -110,7 +146,7 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
     const url = requestUrl(req.url);
     if (!url) return sendJson(res, 400, { error: "Invalid request path" });
     if (basePath && url.pathname === basePath && req.method === "GET") {
-      if (req.headers.authorization && (!sessions.read(req) || isTransportToken(bearerToken(req)))) {
+      if (req.headers.authorization && (!proxyMode || !sessions.read(req) || tokenMatches(bearerToken(req), bridgeToken) || devices.identify(bearerToken(req)) || devices.isRevoked(bearerToken(req)))) {
         return sendJson(res, 401, { error: "Unauthorized" });
       }
       return redirect(res, 302, basePath + "/" + url.search);
@@ -118,40 +154,58 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
     if (!url.pathname.startsWith(basePath + "/")) return sendJson(res, 404, { error: "Not found" });
     const pathname = url.pathname.slice(basePath.length);
 
+    if (pathname === "/_peer/join" && req.method === "POST") {
+      if (req.headers.authorization || sessions.read(req)) return sendJson(res, 401, { error: "Use the invitation code to join." });
+      const retryAfter = joinLimiter.attempt(req);
+      if (retryAfter) {
+        res.setHeader("Retry-After", String(retryAfter));
+        return sendJson(res, 429, { error: "Too many join attempts. Try again later." });
+      }
+      const result = devices.redeem((await readRelayJson(req, 16 * 1024)).code);
+      joinLimiter.reset(req);
+      return sendJson(res, 200, result);
+    }
     if (pathname === "/_peer" || pathname.startsWith("/_peer/")) {
       const [, , id, ...parts] = pathname.split("/");
-      const peer = registered.get(id);
-      if (!tokenMatches(bearerToken(req), peer?.peerToken ?? unknownPeerToken) || !peer) {
-        return sendJson(res, 401, { error: "Unauthorized" });
-      }
+      const peer = devices.authenticate(id, bearerToken(req));
+      if (!peer) return sendJson(res, 401, { error: "Unauthorized" });
       return peer.tunnel.handle(req, res, "/" + parts.join("/"));
     }
 
-    if (pathname === "/_bridge" || pathname.startsWith("/_bridge/")) {
-      if (!tokenMatches(bearerToken(req), bridgeToken)) return sendJson(res, 401, { error: "Unauthorized" });
-      if (pathname === "/_bridge/peers" && req.method === "GET") {
-        return sendJson(res, 200, { peers: [...registered].map(([id, { tags, tunnel }]) => ({
-          id, tags, online: tunnel.connected,
-        })) });
+    const bridgeRoute = pathname === "/_bridge" || pathname.startsWith("/_bridge/");
+    const hubRoute = pathname === "/_hub" || pathname.startsWith("/_hub/");
+    if (bridgeRoute || hubRoute) {
+      const token = bearerToken(req);
+      const bridge = tokenMatches(token, bridgeToken);
+      const deviceId = hubRoute && devices.identify(token);
+      if (!bridge && !deviceId) return sendJson(res, 401, { error: "Unauthorized" });
+      const scope = bridgeRoute ? "/_bridge" : "/_hub";
+      if (pathname === scope + "/invites" && req.method === "POST") return invite(req, res);
+      if (pathname === scope + "/peers" && req.method === "GET") {
+        return sendJson(res, 200, { peers: devices.list() });
       }
-      if (pathname.startsWith("/_bridge/peers/")) {
+      if (pathname.startsWith(scope + "/peers/")) {
         const [, , , id, ...parts] = pathname.split("/");
-        const peer = registered.get(id);
+        if (!parts.length && req.method === "DELETE") return sendJson(res, 200, devices.remove(id));
+        const peer = devices.get(id);
         const subpath = "/" + parts.join("/");
         const resource = peerRequestPath(req.method, subpath + url.search);
         if (!peer || !resource) return sendJson(res, 404, { error: "Peer or operation not found" });
         return peer.tunnel.forward(req, res, url, subpath, { responseLimit: PEER_RESPONSE_LIMITS[resource] });
       }
-      return tunnel.handle(req, res, pathname.slice("/_bridge".length));
+      if (bridgeRoute && proxyMode) return tunnel.handle(req, res, pathname.slice(scope.length));
+      if (hubRoute && hub) return hub.handle(req, res, { pathname, url, owner: token, actor: deviceId || "bridge" });
+      return sendJson(res, 404, { error: "This operation is unavailable in the current relay mode." });
     }
 
     if (req.method === "GET" && pathname === "/healthz") {
-      return sendJson(res, 200, { ok: true, bridgeConnected: tunnel.connected });
+      return sendJson(res, 200, proxyMode ? { ok: true, bridgeConnected: tunnel.connected } : { ok: true, mode: "hub" });
     }
     const signIn = req.method === "POST" && pathname === "/auth/login";
     const signOut = req.method === "POST" && pathname === "/auth/logout";
     const session = sessions.read(req);
-    if (!signIn && req.headers.authorization && (!session || isTransportToken(bearerToken(req)))) {
+    if (!signIn && req.headers.authorization && (!proxyMode || !session ||
+        tokenMatches(bearerToken(req), bridgeToken) || devices.identify(bearerToken(req)) || devices.isRevoked(bearerToken(req)))) {
       return sendJson(res, 401, { error: "Unauthorized" });
     }
     if (req.method === "GET" && pathname === "/login") return sendPage(res, 200, loginPage(basePath));
@@ -166,6 +220,7 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
     if (signOut) {
       res.setHeader("Set-Cookie", sessions.clear(req, session));
       tunnel.endSession(session);
+      hub?.endSession(session);
       if (req.headers.accept?.includes("application/json")) return sendJson(res, 200, { ok: true });
       return redirect(res, 303, basePath + "/login");
     }
@@ -175,15 +230,21 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
     if (pathname === "/healthz" || pathname === "/login" || pathname === "/auth" || pathname.startsWith("/auth/")) {
       return sendJson(res, 404, { error: "Not found" });
     }
+    if (hub) {
+      if (pathname === "/api/nodes/invite" && req.method === "POST") return invite(req, res);
+      const node = pathname.match(/^\/api\/nodes\/([^/]+)$/);
+      if (node && req.method === "DELETE") return sendJson(res, 200, devices.remove(node[1]));
+      return hub.handle(req, res, { pathname, url, session });
+    }
     return tunnel.forward(req, res, url, pathname, { session });
   }
 
   // 中继的响应上传可以持续数小时。请求头和空闲连接仍有独立超时。
   const server = http.createServer({ requestTimeout: 0, headersTimeout: 15_000 }, (req, res) => {
-    route(req, res).catch(() => {
+    route(req, res).catch((error) => {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) return res.destroy();
-      sendJson(res, 500, { error: "Relay request failed" });
+      sendJson(res, error.status || 500, { error: error.status ? error.message : "Relay request failed" });
     });
   });
   server.timeout = RELAY_SOCKET_TIMEOUT_MS;
@@ -192,7 +253,8 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
     server,
     async stop() {
       tunnel.close();
-      for (const peer of registered.values()) peer.tunnel.close();
+      devices.close();
+      await hub?.stop();
       if (server.listening) {
         await new Promise((resolve) => {
           server.close(resolve);
@@ -205,12 +267,17 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
 
 export async function startRelayServer({ host = "127.0.0.1", port = 4620, ...options } = {}) {
   const relay = createRelayServer(options);
-  await new Promise((resolve, reject) => {
-    relay.server.once("error", reject);
-    relay.server.listen(port, host, () => {
-      relay.server.removeListener("error", reject);
-      resolve();
+  try {
+    await new Promise((resolve, reject) => {
+      relay.server.once("error", reject);
+      relay.server.listen(port, host, () => {
+        relay.server.removeListener("error", reject);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    await relay.stop();
+    throw error;
+  }
   return { ...relay, host, port: relay.server.address().port };
 }

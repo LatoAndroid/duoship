@@ -33,7 +33,8 @@ import {
 import { ingestQaRun, validateRunResult } from "../core/qa.mjs";
 import { createJobRunner, TERMINAL_JOB_STATES } from "../core/runner.mjs";
 import { validateTaskId } from "../core/worktree.mjs";
-import { bridgeOptions, checkBridgeToken, relayEndpoint } from "../relay/config.mjs";
+import { createHubClient, relayRequest as relayJsonRequest } from "../relay/hub-client.mjs";
+import { relayCredentials, relayEndpoint } from "../relay/config.mjs";
 import { exchange } from "../relay/http.mjs";
 import { isPeerId } from "../relay/protocol.mjs";
 import { captureFiles, limitBytes, MAX_CAPTURE_MANIFEST_BYTES, MAX_REMOTE_ARTIFACT_BYTES } from "./file-transfer.mjs";
@@ -102,7 +103,7 @@ function resolvePeerToken(peerCfg) {
   return "";
 }
 
-export function createMeshClient(projectRoot, { mode: override, relayConfig } = {}) {
+export function createMeshClient(projectRoot, { mode: override, relayConfig, hubProject } = {}) {
   const projectCfg = loadProjectConfig(projectRoot);
   const projectIdentity = fs.realpathSync(projectRoot);
   const homeDir = getHomeStateDir();
@@ -152,18 +153,43 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
     if (routeMode !== mode) throw new Error("This job uses a different connection mode. Switch back to resume it.");
   }
 
-  function getRelayTransport() {
-    const { relay, bridgeToken } = relayConfig ?? bridgeOptions({}, true);
-    checkBridgeToken(bridgeToken);
-    return { ...relayEndpoint(relay), bridgeToken };
+  function validateRelayTarget({ mode }, target) {
+    if (mode === "relay" && !isPeerId(target)) throw new Error("Invalid relay peer ID.");
   }
 
-  async function relayRequest({ url, basePath, bridgeToken }, endpoint, { method, headers, payload, signal }) {
-    const res = await exchange(new URL(basePath + "/_bridge/peers" + endpoint, url), {
-      method, signal, headers: { ...headers, Authorization: `Bearer ${bridgeToken}`,
+  function getRelayTransport() {
+    const credentials = relayConfig?.bridgeToken
+      ? { relay: relayConfig.relay, token: relayConfig.bridgeToken, bridge: true, proxyMode: relayConfig.proxyMode }
+      : relayConfig ?? relayCredentials();
+    return { ...relayEndpoint(credentials.relay), ...credentials };
+  }
+
+  function getHub(connection = getConnection()) {
+    if (connection.mode !== "relay" || relayConfig?.proxyMode) return null;
+    const credentials = connection.relay ??= getRelayTransport();
+    return credentials.proxyMode ? null : createHubClient(projectRoot, { project: hubProject, credentials });
+  }
+
+  async function relayRequest({ url, basePath, token, proxyMode }, endpoint, { method, headers, payload, signal }) {
+    const scope = proxyMode ? "/_bridge" : "/_hub";
+    const res = await exchange(new URL(basePath + scope + "/peers" + endpoint, url), {
+      method, signal, headers: { ...headers, Authorization: `Bearer ${token}`,
         ...(payload === undefined ? {} : { "Content-Length": Buffer.byteLength(payload) }) },
     }, payload === undefined ? undefined : Readable.from([payload]));
     return { status: res.statusCode, length: Number(res.headers["content-length"]), stream: res };
+  }
+
+  async function publishSnapshot(snap) {
+    if (!snap?.taskId || getConnection().mode !== "relay" || relayConfig?.proxyMode) return snap;
+    const { jobId, taskId, status, target, stagePhase, stageTitle, stageRound, createdAt, startedAt, finishedAt,
+      adapter, model, reasoningEffort, currentStep, challengeDetected, lastMessage, tailEvents, tailEventSeq, exitCode, error } = snap;
+    await Promise.resolve().then(() => getHub()?.call("/api/jobs", "POST", {
+      jobId, taskId, status, target, stagePhase, stageTitle, stageRound, createdAt, startedAt, finishedAt,
+      adapter, model, reasoningEffort, currentStep, challengeDetected, lastMessage, tailEvents, tailEventSeq, exitCode, error,
+    }, 3500)).catch(() => {
+      // 作业由执行设备持久化。中继暂时不可达时仍返回执行结果，下次查询会重传。
+    });
+    return snap;
   }
 
   async function peerFetch(peerName, endpoint, {
@@ -175,7 +201,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
     if (mode !== "relay" && !cfg?.url) {
       throw new Error(`Peer "${peerName}" is not configured for the active connection mode.`);
     }
-    if (mode === "relay" && !discovery && !isPeerId(peerName)) throw new Error("Invalid relay peer ID.");
+    if (!discovery) validateRelayTarget(connection, peerName);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -259,11 +285,11 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
 
   async function getSnapshot(jobId) {
     const local = localRunner.get(jobId);
-    if (local && !local.target) return { ...local, target: "local" };
+    if (local && !local.target) return publishSnapshot({ ...local, target: "local" });
     const route = remoteRoutes.get(jobId);
     if (route) {
       const snap = await fetchJob(route);
-      return snapshotRemote(route.target, jobId, snap);
+      return publishSnapshot(snapshotRemote(route.target, jobId, snap));
     }
     if (local?.target) return local;
     throw new Error(`Job not found: ${jobId}`);
@@ -281,6 +307,19 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
   }
 
   return {
+    hub: getHub,
+    async createRelayInvite(body) {
+      const connection = getConnection();
+      if (connection.mode !== "relay") throw new Error("Select relay mode to invite a device.");
+      const { relay, token, bridge } = getRelayTransport();
+      return relayJsonRequest(relay, (bridge ? "/_bridge" : "/_hub") + "/invites", { token, method: "POST", body });
+    },
+    async removeRelayPeer(id) {
+      const connection = getConnection();
+      if (connection.mode !== "relay" || !isPeerId(id)) throw new Error("A relay device ID is required.");
+      const { relay, token } = getRelayTransport();
+      return relayJsonRequest(relay, `/_hub/peers/${id}`, { token, method: "DELETE" });
+    },
     async listNodes() {
       const connection = getConnection();
       const { self, mode, peers } = connection;
@@ -295,21 +334,21 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
         try {
           connection.relay = getRelayTransport();
         } catch {
-          return { ...result, transport: { code: "relay_config", error: "Configure relay-client.json to connect to the relay." } };
+          return { ...result, transport: { code: "relay_config", error: "Join a relay or configure relay-client.json for a legacy controller." } };
         }
         try {
           const discovery = await peerFetch(undefined, "", { connection, timeoutMs: 3500, discovery: true });
           if (!Array.isArray(discovery.peers)) throw new Error("Invalid relay peer list.");
           entries = discovery.peers.filter((peer) => isPeerId(peer?.id));
         } catch {
-          return { ...result, transport: { code: "relay_unreachable", error: "Could not reach the relay peer service. Check the relay URL and bridge credentials." } };
+          return { ...result, transport: { code: "relay_unreachable", error: "Could not reach the relay peer service. Check the relay URL and device credential." } };
         }
       } else {
         entries = Object.entries(peers).filter(([id]) => id !== self)
           .map(([id, cfg]) => ({ id, url: publicPeerUrl(cfg?.url), tags: cfg?.tags, vms: cfg?.vms }));
       }
-      const remote = await Promise.all(entries.map(async ({ id, online, url, tags = [], vms = [] }) => {
-        const node = { id, self: false, tags, vms, ...(mode !== "relay" ? { url } : {}) };
+      const remote = await Promise.all(entries.map(async ({ id, online, url, tags = [], vms = [], connectedAt, lastSeenAt, disconnectReason }) => {
+        const node = { id, self: false, tags, vms, ...(mode !== "relay" ? { url } : { connectedAt, lastSeenAt, disconnectReason }) };
         if (online === false) return { ...node, online };
         try {
           const health = await peerFetch(id, "/health", { connection, timeoutMs: 3500 });
@@ -318,7 +357,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
           return { ...node, online: false, error: "Peer did not respond to its health check." };
         }
       }));
-      nodes.push(...remote);
+      nodes.push(...remote.filter((node) => mode !== "relay" || node.id !== self));
       return result;
     },
 
@@ -340,7 +379,10 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
       const connection = getConnection();
       const local = target === "" || target === "local" || target === "self" ||
         (connection.mode !== "relay" && (!target || target === connection.self));
-      if (!local) requireRemote(connection);
+      if (!local) {
+        requireRemote(connection);
+        validateRelayTarget(connection, target);
+      }
       const effectiveRole = role || (local ? "executor" : "qaRunner");
       const roleProfile = getRoleAgentProfile(liveCfg, effectiveRole);
 
@@ -350,7 +392,8 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
       let taskModel = "";
       if (taskId) {
         try {
-          const card = getBoardTask(projectRoot, taskId);
+          const hub = getHub(connection);
+          const card = hub ? await hub.getTask(taskId) : getBoardTask(projectRoot, taskId);
           if (card) {
             stageRound = card.reviewRound + 1;
             if (effectiveRole === "reviewer") {
@@ -410,7 +453,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
       const wrappedId = `${target}__${remoteSnap.jobId}`;
       remoteRoutes.set(wrappedId, { target, remoteJobId: remoteSnap.jobId, projectRoot: projectIdentity, mode: connection.mode });
       persistRoutes();
-      const started = snapshotRemote(target, wrappedId, remoteSnap);
+      const started = await publishSnapshot(snapshotRemote(target, wrappedId, remoteSnap));
       return waitSeconds > 0 ? await waitJob(wrappedId, waitSeconds) : started;
     },
 
@@ -434,17 +477,20 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
 
     async cancelJob(jobId) {
       const local = localRunner.get(jobId);
-      if (local && !local.target) return { ...localRunner.cancel(jobId), target: "local" };
+      if (local && !local.target) return publishSnapshot({ ...localRunner.cancel(jobId), target: "local" });
       const route = remoteRoutes.get(jobId);
       if (!route) throw new Error(`Job not found: ${jobId}`);
       const snap = await fetchJob(route, "/cancel", { method: "POST" });
-      return snapshotRemote(route.target, jobId, snap);
+      return publishSnapshot(snapshotRemote(route.target, jobId, snap));
     },
 
     async pullRemoteCapture(peerName, taskId, destDir) {
       const connection = getConnection();
       requireRemote(connection);
-      const task = requireArtifactTask(projectRoot, taskId);
+      validateRelayTarget(connection, peerName);
+      const hub = getHub(connection);
+      const task = hub ? await hub.getTask(taskId) : requireArtifactTask(projectRoot, taskId);
+      if (task?.taskKind !== "artifact") throw new Error("Artifact task not found.");
       if (task.status === "shipped") throw new Error("This artifact task has already shipped.");
       const dir = resolveArtifactDir(projectRoot, task);
       if (destDir && path.resolve(destDir) !== dir) throw new Error("Destination must be the task artifact folder.");
@@ -460,6 +506,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
         const files = captureFiles(manifest);
         for (const [name, item] of files) await receive(name, item.bytes);
         verifyDeliverablesIntegrity(staging, task.id, manifest);
+        if (hub) return await hub.registerDeliverables(task.id, manifest.items, staging);
         const current = requireArtifactTask(projectRoot, task.id);
         if (current.status === "shipped" || resolveArtifactDir(projectRoot, current) !== dir) {
           throw new Error("Task changed during the capture pull. Retry with the current task.");
@@ -522,7 +569,8 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig } = 
           }
         }
         for (const name of declaredFiles) await receive(name, 30000);
-        return ingestQaRun(projectRoot, runResult, { sourceDir: tmpRoot });
+        const hub = getHub(connection);
+        return hub ? await hub.ingestQa(runResult, tmpRoot) : ingestQaRun(projectRoot, runResult, { sourceDir: tmpRoot });
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }

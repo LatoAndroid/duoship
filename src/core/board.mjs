@@ -38,7 +38,7 @@ function parseFrontmatter(content) {
   if (!match) return { meta: {}, body: content };
   const rawYaml = match[1];
   const body = match[2];
-  const meta = {};
+  const meta = Object.create(null);
   for (const line of rawYaml.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
@@ -55,8 +55,7 @@ function parseFrontmatter(content) {
   return { meta, body };
 }
 
-function serializeFrontmatter(meta) {
-  const orderedKeys = [
+const FRONTMATTER_KEYS = [
     "id",
     "title",
     "taskKind",
@@ -81,10 +80,24 @@ function serializeFrontmatter(meta) {
     "createdByNode",
     "createdAt",
     "updatedAt",
-  ];
+];
+
+const INPUT_KEYS = new Set([...FRONTMATTER_KEYS, "description", "body", "lang", "appendLog",
+  "forceOverride", "filePath", "archived", "task_id", "project_root"]);
+
+function isFrontmatterKey(key) {
+  return key && key.trim() === key && !key.startsWith("#") && !/[:\x00-\x1f\x7f]/.test(key);
+}
+
+function extensionFields(input) {
+  return Object.fromEntries(Object.entries(input).filter(([key, value]) =>
+    isFrontmatterKey(key) && !INPUT_KEYS.has(key) && value !== undefined));
+}
+
+function serializeFrontmatter(meta) {
   const lines = ["---"];
   const seen = new Set();
-  for (const key of orderedKeys) {
+  for (const key of FRONTMATTER_KEYS) {
     if (meta[key] !== undefined) {
       lines.push(`${key}: ${JSON.stringify(meta[key])}`);
       seen.add(key);
@@ -97,6 +110,18 @@ function serializeFrontmatter(meta) {
   }
   lines.push("---");
   return lines.join("\n");
+}
+
+export function normalizeImportedTask(content, id) {
+  validateTaskId(id);
+  const { meta, body } = parseFrontmatter(content);
+  meta.id = id;
+  if (meta.taskKind === "artifact") meta.artifactDir = `.duoship/artifacts/${id}/deliverables`;
+  const safe = Object.fromEntries(Object.entries(meta).filter(([key]) => isFrontmatterKey(key)));
+  return `${serializeFrontmatter(safe)}
+
+${body.trim()}
+`;
 }
 
 export function slugifyTaskId(title) {
@@ -119,12 +144,18 @@ export function getBoardTask(projectRoot, taskId) {
   const fullPath = path.join(getTasksDir(projectRoot), `${id}.md`);
   if (!fs.existsSync(fullPath)) return null;
   const content = fs.readFileSync(fullPath, "utf8");
+  return readTask(fullPath, content);
+}
+
+function readTask(fullPath, content, archived = false, useStoredId = false) {
   const { meta, body } = parseFrontmatter(content);
+  const id = (useStoredId && meta.id) || path.basename(fullPath, ".md");
   return {
+    ...extensionFields(meta),
     id,
     ...readTaskKind(meta),
     title: meta.title || id,
-    status: BOARD_COLUMNS.includes(meta.status) ? meta.status : "backlog",
+    status: BOARD_COLUMNS.includes(meta.status) ? meta.status : archived ? "shipped" : "backlog",
     priority: meta.priority || "medium",
     repos: Array.isArray(meta.repos) ? meta.repos : [],
     qaLevel: meta.qaLevel || "L1",
@@ -142,7 +173,8 @@ export function getBoardTask(projectRoot, taskId) {
     worktreeDir: meta.worktreeDir || "",
     createdByNode: meta.createdByNode || "",
     createdAt: meta.createdAt || "",
-    updatedAt: meta.updatedAt || "",
+    updatedAt: String(meta.updatedAt || ""),
+    ...(archived ? { archived } : {}),
     body: body.trim(),
     filePath: fullPath,
   };
@@ -187,6 +219,7 @@ export function createBoardTask(projectRoot, input) {
   if (artifact && input.status === "shipped") throw new Error("Use the artifact delivery operation to ship.");
   const ts = nowIso();
   const meta = {
+    ...extensionFields(input),
     ...kind,
     id,
     title: input.title || id,
@@ -275,6 +308,8 @@ export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered 
   }
 
   const nextMeta = {
+    ...extensionFields(existing),
+    ...extensionFields(patch),
     ...kind,
     id: existing.id,
     title: patch.title ?? existing.title,
@@ -335,35 +370,7 @@ function readTasksFromDir(dir, archived = false) {
     if (!file.endsWith(".md")) continue;
     const fullPath = path.join(dir, file);
     const content = fs.readFileSync(fullPath, "utf8");
-    const { meta, body } = parseFrontmatter(content);
-    const id = meta.id || file.replace(/\.md$/, "");
-    tasks.push({
-      id,
-      ...readTaskKind(meta),
-      title: meta.title || id,
-      status: BOARD_COLUMNS.includes(meta.status) ? meta.status : archived ? "shipped" : "backlog",
-      priority: meta.priority || "medium",
-      repos: Array.isArray(meta.repos) ? meta.repos : [],
-      qaLevel: meta.qaLevel || "L1",
-      qaTargets: Array.isArray(meta.qaTargets) ? meta.qaTargets : [],
-      qaSuites: Array.isArray(meta.qaSuites) ? meta.qaSuites : [],
-      executorAdapter: meta.executorAdapter || "",
-      executorModel: meta.executorModel || "",
-      reviewerAdapter: meta.reviewerAdapter || "",
-      reviewerModel: meta.reviewerModel || "",
-      qaAdapter: meta.qaAdapter || "",
-      qaModel: meta.qaModel || "",
-      reviewRound: Number(meta.reviewRound || 0),
-      maxReviewRounds: meta.taskKind === "artifact" ? 2 : Number(meta.maxReviewRounds || 2),
-      challengeActive: Boolean(meta.challengeActive),
-      worktreeDir: meta.worktreeDir || "",
-      createdByNode: meta.createdByNode || "",
-      createdAt: meta.createdAt || "",
-      updatedAt: meta.updatedAt || "",
-      ...(archived ? { archived } : {}),
-      body: body.trim(),
-      filePath: fullPath,
-    });
+    tasks.push(readTask(fullPath, content, archived, true));
   }
   return tasks.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
 }

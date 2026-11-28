@@ -12,7 +12,7 @@ export function isSecure(req, trustProxy) {
 }
 
 export function isSameOrigin(req, trustProxy) {
-  if (String(req.headers["sec-fetch-site"]).toLowerCase() === "cross-site") return false;
+  if (["cross-site", "same-site"].includes(String(req.headers["sec-fetch-site"]).toLowerCase())) return false;
   const host = (trustProxy && req.headers["x-forwarded-host"]) || req.headers.host;
   if (typeof host !== "string" || !/^(?:[a-zA-Z0-9.-]+|\[[a-fA-F\d:.]+\])(?::\d+)?$/.test(host)) return false;
   const origin = req.headers.origin;

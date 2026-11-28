@@ -1,6 +1,6 @@
 import { button, element, setText } from "./dom.js";
 
-export function createProjectSwitcher({ $, t, select, add, read }) {
+export function createProjectSwitcher({ $, t, select, add, read, isHub = () => false }) {
   const trigger = $("project-switcher");
   const popover = $("project-options");
   const list = $("project-options-list");
@@ -83,6 +83,11 @@ export function createProjectSwitcher({ $, t, select, add, read }) {
   addButton.addEventListener("click", () => {
     popover.hidePopover();
     form.reset();
+    const hub = isHub();
+    setText($("project-add-title"), t(hub ? "projects.hubTitle" : "projects.addTitle"));
+    setText($("project-path-label"), t(hub ? "projects.hubId" : "projects.folder"));
+    form.elements.path.placeholder = t(hub ? "projects.hubPlaceholder" : "projects.folderPlaceholder");
+    $("project-auto-init").hidden = hub;
     showError(error);
     dialog.showModal();
     form.elements.path.focus({ preventScroll: true });
@@ -100,7 +105,7 @@ export function createProjectSwitcher({ $, t, select, add, read }) {
       await add({
         path: String(data.get("path") || "").trim(),
         name: String(data.get("name") || "").trim(),
-        autoInit: data.has("autoInit"),
+        autoInit: !isHub() && data.has("autoInit"),
         activate: true,
       });
       dialog.close();

@@ -32,7 +32,6 @@ import {
   connectionMode,
   DEFAULT_SENSITIVE_PATTERNS,
   DUOSHIP_DIRNAME,
-  ensurePrivateDir,
   findProjectRoot,
   getHomeStateDir,
   getNodeTokenPath,
@@ -66,7 +65,10 @@ import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
 import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { startBridge, startPeerBridge } from "../src/relay/bridge-client.mjs";
-import { bridgeOptions, editRelayPeer, initRelayConfig, isLoopback, listRelayPeers, relayOptions, relayPeerOptions, setRelayAccount } from "../src/relay/config.mjs";
+import { bridgeOptions, editRelayPeer, initRelayConfig, isLoopback, listRelayPeers, relayOptions, relayPeerOptions, setRelayAccount, relayCredentials, relayEndpoint, checkBridgeToken, saveJoinedPeer } from "../src/relay/config.mjs";
+import { createServiceManager } from "../src/core/service.mjs";
+import { createHubClient, importHubBoard, relayRequest } from "../src/relay/hub-client.mjs";
+import { hubProjectSlug } from "../src/relay/hub-project.mjs";
 import { startRelayServer } from "../src/relay/relay-server.mjs";
 import { startUiServer } from "../src/ui/server.mjs";
 
@@ -188,9 +190,13 @@ Commands:
   duoship relay peer list
   duoship relay peer rotate <peerId> [--token <tok> | --token-stdin]
   duoship relay peer remove <peerId>
-  duoship relay start [--host 127.0.0.1] [--port 4620] [--base-path <path>] [--trust-proxy]
+  duoship relay start [--host 127.0.0.1] [--port 4620] [--base-path <path>] [--trust-proxy] [--proxy-bridge]
                       [--username <name>] [--password <pass> | --password-hash <hash>] [--bridge-token <token>]
-                                              Run the self-hosted relay
+                                              Run the shared Relay Hub
+  duoship relay invite <id> [--tags <a,b>] [--ttl <seconds>] [--rotate] [--relay <url>] [--json]
+  duoship join --relay <url> (--code <code> | --code-stdin) [--project-root <dir>] [--adapter <name>] [--no-service]
+  duoship service <install|restart|stop|status> [--role node|ui] [--mode <mode>] [--port <port>] [--project-root <dir>]
+  duoship hub import [<dir>] [--project <slug>]
                                               Account settings also read DUOSHIP_USERNAME,
                                               DUOSHIP_PASSWORD and DUOSHIP_PASSWORD_HASH
   duoship bridge start [--relay <url>] [--bridge-token <token>] [--target http://127.0.0.1:4610] [--name <label>]
@@ -377,66 +383,128 @@ function cmdInstallSkills(projectRoot, flags) {
   }
 }
 
-function writeNodeLauncher(homeDir, args) {
-  const launchers = path.join(homeDir, "launchers");
-  ensurePrivateDir(launchers);
-  const command = [process.execPath, path.join(PKG_ROOT, "bin", "duoship.mjs"), "node", "start", ...args];
-  if (process.platform === "win32") {
-    const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
-    const runPs1 = path.join(launchers, "start-duoship-node.ps1");
-    fs.writeFileSync(runPs1, "$env:DUOSHIP_HOME = " + quote(homeDir) + "\n& " + command.map(quote).join(" ") + "\n");
-    const regPs1 = path.join(launchers, "register-windows-session1.ps1");
-    fs.writeFileSync(regPs1, [
-      '$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ' +
-        quote('-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File "' + runPs1 + '"'),
-      '$Trigger = New-ScheduledTaskTrigger -AtLogOn',
-      '$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest',
-      '$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)',
-      'Register-ScheduledTask -TaskName "DuoShipPeerNode" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force',
-      'Start-ScheduledTask -TaskName "DuoShipPeerNode"',
-      '',
-    ].join("\n"));
-    console.log("Generated Windows Session 1 startup scripts in " + launchers);
+function serviceCommand(role, args) {
+  return [process.execPath, path.join(PKG_ROOT, "bin", "duoship.mjs"), role, ...(role === "node" ? ["start"] : []), ...args];
+}
+
+function writeNodeLauncher(args) {
+  const file = createServiceManager().writeLauncher(serviceCommand("node", args));
+  console.log("Generated the startup configuration at " + file);
+}
+
+function serviceArgs(role, projectRoot, flags, forcedMode) {
+  const mesh = loadMeshConfig();
+  const mode = forcedMode ?? connectionMode(mesh, flags.mode);
+  validateConnectionMode(mode);
+  const args = ["--mode", mode, "--project-root", fs.realpathSync(projectRoot)];
+  const defaultPort = role === "ui" ? 4600 : mode === "relay" ? 0 : 4590;
+  const port = Number(flags.port ?? defaultPort);
+  if (flags.port === true || !Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid service port.");
+  if (flags.adapter !== undefined && (typeof flags.adapter !== "string" || !/^[\w.-]{1,48}$/.test(flags.adapter))) {
+    throw new Error("Invalid adapter name.");
+  }
+  if (role === "ui" || flags.port !== undefined || !["lan", "tailscale"].includes(mode)) args.push("--port", String(port));
+  if (role === "node" && flags.adapter) args.push("--adapter", flags.adapter);
+  return args;
+}
+
+async function cmdJoin(projectRoot, flags) {
+  relayEndpoint(flags.relay);
+  if (flags["no-service"] !== undefined && flags["no-service"] !== true) throw new Error("Use --no-service as a flag without a value.");
+  const args = serviceArgs("node", projectRoot, flags, "relay");
+  const code = await readSecretOption(flags, "code", 43);
+  if (typeof code !== "string" || !/^[\w-]{43}$/.test(code)) throw new Error("Enter a valid invite code.");
+  let peer;
+  try {
+    peer = await relayRequest(flags.relay, "/_peer/join", { method: "POST", body: { code } });
+  } catch (error) {
+    if (error.status === 401) throw new Error("The invite expired or was already used. Generate a new invite.");
+    if (error.status === 429) throw new Error("Too many join attempts. Wait before trying again.");
+    throw new Error("Could not redeem the invite. Check the relay URL and try again.");
+  }
+  saveJoinedPeer(flags.relay, peer);
+  updateMeshConfig((mesh) => { mesh.self = peer.peerId; mesh.mode = "relay"; });
+  ensureNodeToken();
+  if (flags["no-service"] === true) {
+    console.log("Joined the relay. Run duoship node start --mode relay to go online.");
     return;
   }
-  if (process.platform === "darwin") {
-    const xml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-    const plistDir = path.join(os.homedir(), "Library", "LaunchAgents");
-    fs.mkdirSync(plistDir, { recursive: true });
-    const plistPath = path.join(plistDir, "io.duoship.node.plist");
-    const logsDir = path.join(homeDir, "logs");
-    fs.mkdirSync(logsDir, { recursive: true });
-    fs.writeFileSync(plistPath, [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-      '<plist version="1.0"><dict>',
-      '  <key>Label</key><string>io.duoship.node</string>',
-      '  <key>ProgramArguments</key><array>',
-      ...command.map((arg) => "    <string>" + xml(arg) + "</string>"),
-      '  </array>',
-      '  <key>EnvironmentVariables</key><dict><key>DUOSHIP_HOME</key><string>' + xml(homeDir) + '</string></dict>',
-      '  <key>RunAtLoad</key><true/>',
-      '  <key>KeepAlive</key><true/>',
-      '  <key>StandardOutPath</key><string>' + xml(path.join(logsDir, "node.out.log")) + '</string>',
-      '  <key>StandardErrorPath</key><string>' + xml(path.join(logsDir, "node.err.log")) + '</string>',
-      '</dict></plist>',
-      '',
-    ].join("\n"));
-    console.log("Generated macOS LaunchAgent at " + plistPath);
-    console.log('Activate with launchctl load -w "' + plistPath + '"');
-    return;
+  try {
+    createServiceManager().install(serviceCommand("node", args), { replaceUi: true });
+  } catch (error) {
+    throw new Error(`Device joined, but automatic startup could not be configured. Run duoship service install --mode relay to retry. ${error.message}`);
   }
-  if (process.platform === "linux") {
-    const service = path.join(launchers, "duoship-node.service");
-    const quote = (value) => JSON.stringify(value.replaceAll("%", "%%"));
-    fs.writeFileSync(service, [
-      "[Unit]", "Description=DuoShip Peer Node", "After=network-online.target",
-      "", "[Service]", "Environment=" + quote("DUOSHIP_HOME=" + homeDir),
-      "ExecStart=:" + command.map(quote).join(" "), "Restart=on-failure", "RestartSec=3s",
-      "", "[Install]", "WantedBy=default.target", "",
-    ].join("\n"));
-    console.log("Generated systemd user service at " + service);
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const health = await relayRequest(flags.relay, `/_hub/peers/${peer.peerId}/health`, { token: peer.peerToken, timeoutMs: 1500 }).catch(() => null);
+    if (health?.ok === true) {
+      console.log("Joined the relay. Device is online and will start automatically at sign-in.");
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
+  throw new Error("Device joined, but is still offline. Check duoship service status and the node logs, then restart the service.");
+}
+
+function cmdService(action, projectRoot, flags) {
+  const role = flags.role ?? "node";
+  const service = createServiceManager({ role });
+  if (action === "install") {
+    const args = serviceArgs(role, projectRoot, flags, flags.mode === undefined && connectionMode(loadMeshConfig()) === "legacy" ? "local" : undefined);
+    if (role === "ui" && args[1] === "relay") {
+      try { bridgeOptions({}, true); } catch {
+        throw new Error("The shared Workbench runs on the Relay Hub. Install the node service to connect this device.");
+      }
+    }
+    if (role === "node") ensureNodeToken();
+    service.install(serviceCommand(role, args));
+    console.log(`Installed and started the DuoShip ${role} service.`);
+  } else if (action === "restart" || action === "stop") {
+    service[action]();
+    console.log(action === "restart" ? "Service restarted." : "Service stopped.");
+  } else if (action !== "status") {
+    throw new Error("Use service install, restart, stop, or status.");
+  }
+  if (action === "status") {
+    const { installed, running } = service.status();
+    if (flags.json) console.log(JSON.stringify({ installed, running }));
+    else console.log(running ? "Running" : installed ? "Installed, stopped" : "Service is not installed");
+  }
+}
+
+async function cmdRelayInvite(peerId, flags) {
+  let credentials;
+  try { credentials = relayCredentials(); } catch (error) {
+    // 中继主机可直接使用其私有配置访问正在运行的服务。
+    if (error.code !== "ENOENT" && !/Bridge token/.test(error.message)) throw error;
+  }
+  let relay;
+  let advertised;
+  let token;
+  let scope;
+  if (credentials) {
+    relay = flags.relay ?? credentials.relay;
+    advertised = relay;
+    token = credentials.token;
+    scope = credentials.bridge ? "/_bridge" : "/_hub";
+  } else {
+    const config = relayOptions(flags);
+    checkBridgeToken(config.bridgeToken);
+    const host = isLoopback(config.host) ? config.host : config.host === "::" ? "::1" : "127.0.0.1";
+    relay = `http://${urlHost(host)}:${config.port}${config.basePath}`;
+    advertised = flags.relay ?? config.publicUrl ?? relay;
+    token = config.bridgeToken;
+    scope = "/_bridge";
+  }
+  relayEndpoint(advertised);
+  const result = await relayRequest(relay, scope + "/invites", { method: "POST", token, body: {
+    peerId, ...(flags.tags === undefined ? {} : { tags: asArray(flags.tags) }),
+    ttlSec: flags.ttl === undefined ? undefined : flags.ttl === true ? null : Number(flags.ttl), rotate: flags.rotate === true,
+  } });
+  const { inviteCode, expiresAt } = result;
+  if (typeof inviteCode !== "string" || !/^[\w-]{43}$/.test(inviteCode)) throw new Error("The relay did not return an invite.");
+  const command = `duoship join --relay "${advertised}" --code ${inviteCode}`;
+  if (flags.json) console.log(JSON.stringify({ peerId, expiresAt, inviteCode, relay: advertised, command }));
+  else console.log(`Invite expires at ${expiresAt}\n${command}`);
 }
 
 async function cmdNode(projectRoot, subArgs, flags) {
@@ -484,7 +552,7 @@ async function cmdNode(projectRoot, subArgs, flags) {
       }
     });
 
-    writeNodeLauncher(getHomeStateDir(), [
+    writeNodeLauncher([
       ...(mode === "legacy" ? [] : ["--mode", mode]),
       "--host", bindHost, "--port", String(port), "--adapter", adapter, "--project-root", projectRoot,
       "--token-file", tokenFile,
@@ -581,6 +649,7 @@ async function main() {
 
   if (cmd === "relay") {
     const action = positionals[1];
+    if (action === "invite") return cmdRelayInvite(positionals[2], flags);
     if (action === "peer") {
       const [, , operation, id, ...extra] = positionals;
       if (operation === "list" && !id) {
@@ -602,7 +671,7 @@ async function main() {
       if (action === "init") {
         const file = initRelayConfig({ ...options, force: flags.force === true });
         console.log(`Created private relay config at ${file}.`);
-        console.log("Use the account and password to sign in. Copy only bridgeToken to the Workbench host's private relay-client.json.");
+        console.log("Use the account and password to sign in and add devices.");
         console.log("Run duoship relay start behind an HTTPS reverse proxy. See docs/self-hosting.md for setup.");
       } else {
         const file = setRelayAccount(options);
@@ -610,7 +679,7 @@ async function main() {
       }
       return;
     }
-    if (action !== "start") throw new Error("Use relay init, relay set-account, relay peer or relay start.");
+    if (action !== "start") throw new Error("Use relay init, set-account, invite, peer, or start.");
     const options = relayOptions(flags);
     const relay = await startRelayServer(options);
     console.log(`[duoship-relay] Listening on port ${relay.port} at ${options.basePath || "/"}`);
@@ -658,6 +727,16 @@ async function main() {
     ? path.resolve(String(flags["project-root"]))
     : selectedRoot || discoveredRoot;
 
+  if (cmd === "join") return cmdJoin(flags["project-root"] ? projectRoot : discoveredRoot, flags);
+  if (cmd === "service") return cmdService(positionals[1], projectRoot, flags);
+  if (cmd === "hub" && positionals[1] === "import") {
+    const root = path.resolve(positionals[2] || (flags["project-root"] ? projectRoot : discoveredRoot));
+    const project = hubProjectSlug(root, flags.project ?? process.env.DUOSHIP_HUB_PROJECT);
+    const result = await importHubBoard(root, createHubClient(root, { project }));
+    console.log(JSON.stringify({ project, ...result }, null, 2));
+    return;
+  }
+
   if (cmd === "doctor") {
     const report = detectEnvironment(projectRoot);
     if (flags.json) console.log(JSON.stringify(report, null, 2));
@@ -701,11 +780,15 @@ async function main() {
     if (mode === "relay") {
       if (!isLoopback(host)) throw new Error("A Workbench in relay mode must listen on loopback.");
       try {
-        relayConfig = bridgeOptions(flags, true);
+        relayConfig = { ...bridgeOptions(flags, true), proxyMode: true };
       } catch (error) {
         if (attach) throw error;
+        if (error.code === "ENOENT" && fs.existsSync(path.join(getHomeStateDir(), "relay-peer.json"))) {
+          console.log("Open the shared Workbench at " + relayPeerOptions().relay);
+          return;
+        }
         const details = error.code === "ENOENT" ? "" : ` ${error.message}`;
-        console.warn("[duoship-ui] Configure relay-client.json and restart to connect to the relay." + details);
+        console.warn("[duoship-ui] Join a relay to open its shared Workbench, or configure relay-client.json for legacy proxy mode." + details);
       }
     }
     const srv = await startUiServer({ projectRoot, host, port, demo, token, mode, relayConfig });
@@ -726,8 +809,16 @@ async function main() {
     return;
   }
 
+  const sharedBoard = () => {
+    if (connectionMode(loadMeshConfig(), flags.mode) !== "relay") return null;
+    const credentials = relayCredentials();
+    return credentials.proxyMode ? null : createHubClient(projectRoot, {
+      credentials, project: hubProjectSlug(projectRoot, flags.project ?? process.env.DUOSHIP_HUB_PROJECT),
+    });
+  };
+
   if (cmd === "timeline" && positionals[1] === "append") {
-    const stage = mutateTaskTimeline(projectRoot, flags.task, {
+    const input = {
       stageId: flags["stage-id"],
       phase: flags.phase,
       status: flags.status,
@@ -735,15 +826,18 @@ async function main() {
       summary: flags.summary,
       event: flags.event,
       media: flags.media,
-    });
+    };
+    const hub = sharedBoard();
+    const stage = hub ? await hub.appendTimeline(flags.task, input) : mutateTaskTimeline(projectRoot, flags.task, input);
     console.log(JSON.stringify(stage, null, 2));
     return;
   }
 
   if (cmd === "task") {
     const sub = positionals[1];
+    const hub = sharedBoard();
     if (sub === "list") {
-      const tasks = listBoardTasks(projectRoot);
+      const tasks = hub ? (await hub.call("/api/tasks")).tasks : listBoardTasks(projectRoot);
       if (flags.json) console.log(JSON.stringify(tasks, null, 2));
       else {
         for (const t of tasks) {
@@ -753,7 +847,7 @@ async function main() {
       return;
     }
     if (sub === "create") {
-      const created = createBoardTask(projectRoot, {
+      const input = {
         id: typeof flags.id === "string" ? flags.id : undefined,
         title: String(flags.title || positionals[2] || "New Task"),
         description: String(flags.description || ""),
@@ -771,12 +865,13 @@ async function main() {
         reviewerModel: typeof flags["reviewer-model"] === "string" ? flags["reviewer-model"] : "",
         qaAdapter: typeof flags["qa-adapter"] === "string" ? flags["qa-adapter"] : "",
         qaModel: typeof flags["qa-model"] === "string" ? flags["qa-model"] : "",
-      });
+      };
+      const created = hub ? await hub.createTask(input) : createBoardTask(projectRoot, input);
       console.log(JSON.stringify(created, null, 2));
       return;
     }
     if (sub === "update") {
-      const updated = updateBoardTask(projectRoot, positionals[2], {
+      const input = {
         status: typeof flags.status === "string" ? flags.status : undefined,
         priority: typeof flags.priority === "string" ? flags.priority : undefined,
         qaLevel: typeof flags["qa-level"] === "string" ? flags["qa-level"] : undefined,
@@ -789,12 +884,15 @@ async function main() {
         qaAdapter: typeof flags["qa-adapter"] === "string" ? flags["qa-adapter"] : undefined,
         qaModel: typeof flags["qa-model"] === "string" ? flags["qa-model"] : undefined,
         appendLog: typeof flags.log === "string" ? flags.log : undefined,
-      });
+      };
+      const updated = hub ? await hub.updateTask(positionals[2], input) : updateBoardTask(projectRoot, positionals[2], input);
       console.log(JSON.stringify(updated, null, 2));
       return;
     }
     if (sub === "delete") {
-      const ok = deleteBoardTask(projectRoot, positionals[2]);
+      const ok = hub ? (await hub.call(`/api/tasks/${encodeURIComponent(positionals[2])}`, "DELETE")
+        .catch((error) => { if (error.status === 404) return { deleted: false }; throw error; })).deleted
+        : deleteBoardTask(projectRoot, positionals[2]);
       console.log(ok ? `Deleted task ${positionals[2]}` : `Task not found: ${positionals[2]}`);
       return;
     }
@@ -927,16 +1025,15 @@ async function main() {
       const filePath = path.resolve(positionals[2]);
       const data = readJsonIfExists(filePath, null);
       if (!data) throw new Error(`Cannot read ${filePath}`);
-      const res = ingestQaRun(projectRoot, data, { sourceDir: path.dirname(filePath) });
+      const hub = sharedBoard();
+      const res = hub ? await hub.ingestQa(data, path.dirname(filePath)) : ingestQaRun(projectRoot, data, { sourceDir: path.dirname(filePath) });
       console.log(JSON.stringify(res, null, 2));
       return;
     }
     if (sub === "export") {
-      const res = exportStaticHtmlReport(
-        projectRoot,
-        positionals[2],
-        typeof flags.out === "string" ? flags.out : ""
-      );
+      const hub = sharedBoard();
+      const output = typeof flags.out === "string" ? flags.out : "";
+      const res = hub ? await hub.exportQa(positionals[2], output) : exportStaticHtmlReport(projectRoot, positionals[2], output);
       console.log(JSON.stringify(res, null, 2));
       return;
     }

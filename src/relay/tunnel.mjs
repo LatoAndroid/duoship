@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { validateHeaderName, validateHeaderValue } from "node:http";
+import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { limitBytes } from "../mesh/file-transfer.mjs";
 import {
@@ -25,7 +26,7 @@ function decodeResponse(value) {
   return { status, headers };
 }
 
-export function createTunnel({ sendJson, offline, label = "Workbench" }) {
+export function createTunnel({ sendJson, offline, label = "Workbench", onPresence = () => {} }) {
   let active = null;
   let owner;
   const replaced = new Set();
@@ -56,12 +57,13 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     return sendJson(res, status, { error: errors[status] });
   }
 
-  function disconnect(bridge) {
+  function disconnect(bridge, reason = "disconnected") {
     if (active !== bridge) return;
     active = null;
     clearInterval(bridge.heartbeat);
     bridge.res.destroy();
     for (const job of pending.values()) fail(job, 503);
+    onPresence(reason, Date.now());
   }
 
   function writeControl(bridge, message) {
@@ -76,7 +78,7 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     if (replaced.has(instance) || (owner && owner !== instance && req.headers["x-duoship-bridge-resume"] === "1")) {
       return sendJson(res, 409, { error: "Bridge was replaced" });
     }
-    if (active) disconnect(active);
+    if (active) disconnect(active, "replaced");
     if (owner && owner !== instance) {
       // 旧实例即使漏收首次 ready，也不能再次夺回已接管的连接。
       if (replaced.size >= MAX_PENDING) replaced.delete(replaced.values().next().value);
@@ -86,6 +88,7 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     owner = instance;
     const bridge = { id: randomUUID(), res, lastHeartbeat: Date.now() };
     active = bridge;
+    onPresence("connected", bridge.lastHeartbeat);
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson",
       "Cache-Control": "no-store",
@@ -93,7 +96,7 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     });
     res.once("close", () => disconnect(bridge));
     bridge.heartbeat = setInterval(() => {
-      if (Date.now() - bridge.lastHeartbeat >= IDLE_TIMEOUT_MS) return disconnect(bridge);
+      if (Date.now() - bridge.lastHeartbeat >= IDLE_TIMEOUT_MS) return disconnect(bridge, "idle_timeout");
       writeControl(bridge, { type: "ping" });
     }, HEARTBEAT_MS);
     writeControl(bridge, { type: "ready", session: bridge.id });
@@ -111,6 +114,7 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     if (!active || active.id !== session) return sendJson(res, 404, { error: "Bridge session ended" });
     if (req.method === "POST" && requestId === "ping" && operation === undefined) {
       active.lastHeartbeat = Date.now();
+      onPresence("heartbeat", active.lastHeartbeat);
       return acknowledge(res);
     }
 
@@ -160,7 +164,7 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     }
   }
 
-  async function forward(req, res, url, pathname, { session, responseLimit } = {}) {
+  async function forward(req, res, url, pathname, { session, responseLimit, timeoutMs = RESPONSE_TIMEOUT_MS } = {}) {
     if (!active) return offline(req, res, pathname);
     if (pending.size >= MAX_PENDING) return sendJson(res, 503, { error: `${label} is busy. Try again shortly.` });
 
@@ -168,8 +172,8 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     pending.set(job.id, job);
     res.once("close", () => remove(job, !res.writableFinished));
     // 等待上游响应头时，由请求计时器先返回 504，避免连接空闲超时提前关闭。
-    res.setTimeout(RESPONSE_TIMEOUT_MS + 1000);
-    job.timer = setTimeout(() => fail(job, 504), RESPONSE_TIMEOUT_MS);
+    res.setTimeout(timeoutMs + 1000);
+    job.timer = setTimeout(() => fail(job, 504), timeoutMs);
     let body;
     try {
       body = await readBody(req);
@@ -187,14 +191,50 @@ export function createTunnel({ sendJson, offline, label = "Workbench" }) {
     });
   }
 
+  async function requestJson(method, pathname, { body, project, timeoutMs } = {}) {
+    const url = new URL(pathname, "http://localhost");
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    req.method = method;
+    req.headers = { accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(project ? { "x-duoship-project": project } : {}) };
+    const chunks = [];
+    let bytes = 0;
+    let status;
+    const res = new Writable({ write(chunk, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > 16 * 1024 * 1024) return done(new Error("Peer response exceeds its byte limit."));
+      chunks.push(chunk);
+      done();
+    } });
+    res.setTimeout = () => {};
+    res.setHeader = () => {};
+    res.writeHead = (value) => { status = value; res.headersSent = true; };
+    const response = new Promise((resolve, reject) => {
+      res.once("error", reject);
+      res.once("close", () => reject(new Error(`${label} connection closed.`)));
+      res.once("finish", () => {
+        try {
+          const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if (status >= 400) reject(Object.assign(new Error(data.error || `${label} HTTP ${status}`), { status }));
+          else resolve(data);
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    forward(req, res, url, url.pathname, { timeoutMs }).catch((error) => res.destroy(error));
+    return response;
+  }
+
   return {
     get connected() { return active !== null; },
-    close() { if (active) disconnect(active); },
+    close(reason) { if (active) disconnect(active, reason); },
     endSession(session) {
       if (!session) return;
       for (const job of pending.values()) if (job.session === session) fail(job, 502);
     },
     handle,
     forward,
+    requestJson,
   };
 }

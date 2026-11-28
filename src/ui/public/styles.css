@@ -687,3 +687,32 @@ video.artifact-player { display: block; aspect-ratio: 16 / 9; background: #15232
 .artifact-slide-label { display: block; overflow-wrap: anywhere; padding: 5px 7px; font-size: 12px; text-align: start; }
 .revision-timing { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
 .revision-timing .input { width: 112px; }
+
+.device-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.device-invite-result {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+.device-invite-result[hidden], #btn-add-device[hidden], #project-auto-init[hidden] {
+  display: none;
+}
+.device-invite-result p, .node-diagnostic {
+  margin: 0;
+}
+.device-invite-result code {
+  display: block;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.node-remove {
+  align-self: flex-start;
+}
