@@ -68,6 +68,7 @@ import { createUiServer, startUiServer } from "../src/ui/server.mjs";
 import { DICT } from "../src/ui/public/i18n.js";
 import { createTaskSheet } from "../src/ui/public/task-sheet.js";
 import { createTimelineView } from "../src/ui/public/timeline-view.js";
+import { createWorkbenchControls } from "../src/ui/public/workbench-controls.js";
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BIN = path.join(PKG_ROOT, "bin", "duoship.mjs");
@@ -1832,6 +1833,200 @@ test("node init 优先探测覆盖网络和局域网地址，在监听所有网�
   assert.equal(new URL(advertised).hostname, detectPeerAddress());
   assert.ok(result.stdout.includes(advertised));
   assert.doesNotMatch(result.stdout, /http:\/\/0\.0\.0\.0:/);
+});
+
+test("四种连接模式与旧配置分别使用独立的 peer 列表", async (t) => {
+  const { project, home } = artifactFixture(t);
+  const entries = {
+    self: "controller",
+    peers: { previous: { url: "http://legacy.example.invalid", token: "legacy-private-token" } },
+    modes: {
+      lan: { peers: { lanPeer: { url: "http://192.168.3.2:4590", token: "lan-private-token" } } },
+      tailscale: { peers: { vpnPeer: { url: "http://100.64.1.9:4590", token: "vpn-private-token" } } },
+    },
+  };
+  const meshFile = path.join(home, "mesh.json");
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, { headers, method }) => {
+    calls.push({ url, method, authorization: headers.Authorization });
+    return Response.json(url.endsWith("/health") ? {
+      busy: true, platform: "fixture", token: headers.Authorization, bridgeToken: "private",
+    } : { jobId: "remote", status: "completed" });
+  });
+  const mesh = createMeshClient(project);
+  for (const [mode, id, url, token] of [
+    ["legacy", "previous", "http://legacy.example.invalid", "legacy-private-token"],
+    ["lan", "lanPeer", "http://192.168.3.2:4590", "lan-private-token"],
+    ["tailscale", "vpnPeer", "http://100.64.1.9:4590", "vpn-private-token"],
+    ["local", undefined], ["relay", undefined],
+  ]) {
+    writeJson(meshFile, mode === "legacy" ? entries : { ...entries, mode });
+    const result = await mesh.listNodes();
+    assert.equal(result.mode, mode);
+    assert.deepEqual(result.nodes.map(({ id }) => id), id ? ["controller", id] : ["controller"]);
+    assert.equal(result.nodes[0].online, true);
+    assert.deepEqual(calls.splice(0), id ? [{
+      url: url + "/health", method: "GET", authorization: "Bearer " + token,
+    }] : []);
+    assert.doesNotMatch(JSON.stringify(result), /private-token|bridgeToken/);
+    if (mode === "relay") assert.equal(result.transport.code, "relay_config");
+  }
+
+  writeJson(meshFile, { ...entries, mode: "lan" });
+  const job = await mesh.startJob({ target: "lanPeer", prompt: "QA", waitSeconds: 0 });
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["http://192.168.3.2:4590/jobs"]);
+  await assert.rejects(mesh.startJob({ target: "vpnPeer", prompt: "QA" }), /not configured/);
+  writeJson(meshFile, { ...entries, mode: "tailscale" });
+  await assert.rejects(mesh.getSnapshot(job.jobId), /different connection mode/);
+  writeJson(meshFile, { ...entries, mode: "local" });
+  await assert.rejects(mesh.startJob({ target: "lanPeer", prompt: "QA" }), /Local-only mode/);
+  await assert.rejects(mesh.pullRemoteArtifacts("lanPeer", "sample-task", "remote"), /Local-only mode/);
+  await assert.rejects(mesh.pullRemoteCapture("lanPeer", "sample-task"), /Local-only mode/);
+  assert.deepEqual(calls, []);
+  const originalMode = process.env.DUOSHIP_CONNECTION_MODE;
+  process.env.DUOSHIP_CONNECTION_MODE = "lan";
+  const currentUi = createUiServer({ projectRoot: project });
+  const overrideUi = createUiServer({ projectRoot: project, mode: "local" });
+  try {
+    const discovered = await (await memoryHttp(currentUi.server, "/api/nodes")).json();
+    assert.equal(discovered.mode, "lan");
+    assert.deepEqual(discovered.nodes.map(({ id }) => id), ["controller", "lanPeer"]);
+    assert.equal((await (await memoryHttp(overrideUi.server, "/api/nodes")).json()).mode, "local");
+  } finally {
+    await Promise.all([currentUi.stop(), overrideUi.stop()]);
+    if (originalMode === undefined) delete process.env.DUOSHIP_CONNECTION_MODE;
+    else process.env.DUOSHIP_CONNECTION_MODE = originalMode;
+  }
+});
+
+test("mode show 和 set 保留其余模式设置，并支持环境覆盖", (t) => {
+  const { project, home } = artifactFixture(t);
+  const file = path.join(home, "mesh.json");
+  const saved = { self: "controller", peers: { legacy: { url: "http://legacy.invalid" } },
+    modes: { lan: { peers: { lan: { url: "http://lan.invalid" } } }, tailscale: { peers: {} } } };
+  writeJson(file, saved);
+  const cli = (args, env = {}) => spawnSync(process.execPath, [CLI_BIN, "mode", ...args], {
+    cwd: project, encoding: "utf8", env: { ...process.env, ...env },
+  });
+  assert.equal(cli(["show"]).stdout.trim(), "legacy");
+  for (const mode of ["local", "lan", "tailscale", "relay"]) {
+    assert.equal(cli(["set", mode]).status, 0);
+    assert.equal(cli([]).stdout.trim(), mode);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { ...saved, mode });
+    if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
+  assert.equal(cli(["show"], { DUOSHIP_CONNECTION_MODE: "lan" }).stdout.trim(), "lan");
+  assert.equal(cli(["set", "auto"]).status, 1);
+  assert.equal(cli(["show"]).stdout.trim(), "relay");
+});
+
+test("node init 仅探测所选网段，中继初始化和启动只使用回环", (t) => {
+  const { root, project, home } = artifactFixture(t);
+  const lan = { family: 4, address: "172.31.0.10" };
+  const vpn = { family: "IPv4", address: "100.127.0.2" };
+  const pub = { family: "IPv4", address: "203.0.113.5" };
+  const interfaces = { device: [pub, vpn, lan] };
+  assert.equal(detectPeerAddress(interfaces, "lan"), lan.address);
+  assert.equal(detectPeerAddress(interfaces, "tailscale"), vpn.address);
+  assert.equal(detectPeerAddress(interfaces, "relay"), "127.0.0.1");
+  assert.equal(detectPeerAddress(interfaces, "local"), "127.0.0.1");
+  assert.throws(() => detectPeerAddress({ device: [pub, vpn] }, "lan"), /No private LAN/);
+  assert.throws(() => detectPeerAddress({ device: [pub, lan] }, "tailscale"), /No Tailscale/);
+  assert.throws(() => detectPeerAddress({ device: [{ family: 4, address: "172.32.0.2" }] }, "lan"), /No private LAN/);
+  assert.throws(() => detectPeerAddress({ device: [{ family: 4, address: "100.128.0.2" }] }, "tailscale"), /No Tailscale/);
+  const meshFile = path.join(home, "mesh.json");
+  const readMesh = () => JSON.parse(fs.readFileSync(meshFile, "utf8"));
+  const cli = (args, network, input) => {
+    const probe = network ? `() => (${JSON.stringify(network)})` : '() => { throw new Error("unexpected network probe"); }';
+    const setup = `import os from "node:os"; os.homedir = () => ${JSON.stringify(root)}; os.networkInterfaces = ${probe};`;
+    const preload = `data:text/javascript;base64,${Buffer.from(setup).toString("base64")}`;
+    return spawnSync(process.execPath, ["--import", preload, CLI_BIN, ...args, "--project-root", project], {
+      input, encoding: "utf8",
+    });
+  };
+  for (const [mode, ip] of [["lan", lan.address], ["tailscale", vpn.address]]) {
+    const outcome = cli(["node", "init", "--mode", mode, "--name", mode + "-fixture"], interfaces);
+    assert.equal(outcome.status, 0, outcome.stderr);
+    assert.equal(readMesh().mode, mode);
+    assert.equal(new URL(readMesh().modes[mode].peers[mode + "-fixture"].url).hostname, ip);
+    assert.match(outcome.stdout, new RegExp("modes\\." + mode + "\\.peers"));
+    const mismatch = cli(["node", "init", "--mode", mode], { device: [mode === "lan" ? vpn : lan] });
+    assert.notEqual(mismatch.status, 0);
+    assert.match(mismatch.stderr, mode === "lan" ? /No private LAN/ : /No Tailscale/);
+  }
+  const explicit = cli(["node", "init", "--mode", "lan", "--bind-host", "192.168.100.25", "--name", "lan-explicit"]);
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.equal(new URL(readMesh().modes.lan.peers["lan-explicit"].url).hostname, "192.168.100.25");
+
+  const token = createHash("sha256").update(root).digest("hex");
+  const relayOptions = ["--mode", "relay", "--relay", "https://relay.example.invalid/duoship", "--peer-id", "relay-fixture", "--peer-token-stdin"];
+  const rejected = cli(["node", "init", ...relayOptions, "--bind-host", "0.0.0.0"], null, token + "\n");
+  assert.match(rejected.stderr, /loopback/);
+  const outcome = cli(["node", "init", ...relayOptions], null, token + "\n");
+  assert.equal(outcome.status, 0, outcome.stderr);
+  const file = path.join(home, "relay-peer.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    relay: "https://relay.example.invalid/duoship", peerId: "relay-fixture", peerToken: token,
+  });
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.ok(!(outcome.stdout + outcome.stderr).includes(token));
+  assert.doesNotMatch(outcome.stdout + outcome.stderr, /Tailscale|LAN/i);
+  assert.equal(readMesh().mode, "relay");
+  assert.ok(readMesh().modes.lan.peers["lan-fixture"]);
+  assert.ok(readMesh().modes.tailscale.peers["tailscale-fixture"]);
+
+  const launcher = process.platform === "darwin" ? path.join(root, "Library", "LaunchAgents", "io.duoship.node.plist")
+    : path.join(home, "launchers", process.platform === "win32" ? "start-duoship-node.ps1" : "duoship-node.service");
+  const script = fs.readFileSync(launcher, "utf8");
+  assert.match(script, /--mode[\s\S]*relay/);
+  assert.match(script, /--port[\s\S]*0/);
+  assert.ok(!script.includes(token));
+  assert.match(cli(["node", "start", "--mode", "relay", "--host", "192.168.100.25"]).stderr, /loopback/);
+  assert.throws(() => createPeerNodeServer({ mode: "relay", host: "0.0.0.0", token }), /loopback/);
+  for (const flags of [["--mode", "relay"], ["--relay", "https://relay.example.invalid"], ["--relay-config"]]) {
+    const ui = cli(["ui", "--host", "0.0.0.0", ...flags]);
+    assert.equal(ui.status, 1);
+    assert.match(ui.stderr, /relay mode must listen on loopback/);
+  }
+});
+
+test("Devices 在中英文和两种界面密度下显示独立模式及对应恢复提示", async () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    for (const dev of [false, true]) {
+      for (const mode of ["local", "lan", "tailscale", "relay"]) {
+        const badge = {};
+        const grid = {};
+        const self = { id: "controller", self: true, online: true };
+        let payload = { mode, nodes: [self] };
+        const labels = DICT[locale];
+        const { renderNodesView } = createWorkbenchControls({
+          state: {}, $: (id) => id === "nodes-grid" ? grid : id === "nodes-connection-mode" ? badge : new EventTarget(),
+          t: (key) => labels[key] || key, isDevMode: () => dev, isZh: () => locale === "zh-CN",
+          escapeHtml: String, apiJson: async (url) => {
+            assert.equal(url, "/api/nodes");
+            return payload;
+          },
+        });
+        const render = async (guidance) => {
+          await renderNodesView();
+          assert.equal(badge.textContent, labels[`nodes.mode.${mode}`]);
+          assert.ok(grid.innerHTML.includes(labels[guidance]));
+          if (mode !== "tailscale") assert.doesNotMatch(badge.textContent + grid.innerHTML, /Tailscale/i);
+        };
+        await render(`nodes.empty.${mode}`);
+        if (mode !== "local") {
+          payload = { mode, nodes: [self, { id: "qa", online: false, error: "Tailscale is offline" }] };
+          await render(`nodes.offline.${mode}`);
+        }
+        if (mode === "relay") {
+          for (const [code, key] of [["relay_config", "relayConfig"], ["relay_unreachable", "relayUnreachable"]]) {
+            payload = { mode, nodes: [self], transport: { code } };
+            await render("nodes." + key);
+          }
+        }
+      }
+    }
+  }
 });
 
 test("产物详情复用播放器，插入播放时间并按审查结果显示交付动作", async (t) => {

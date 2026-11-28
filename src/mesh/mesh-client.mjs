@@ -9,32 +9,65 @@
 
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import { Readable, Transform } from "node:stream";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import os from "node:os";
 import path from "node:path";
 import { getBoardTask } from "../core/board.mjs";
 import {
   assertSafeBasename,
+  connectionMode,
   getHomeStateDir,
   getRoleAgentProfile,
   isPathInside,
   loadMeshConfig,
   loadProjectConfig,
+  meshPeers,
   readJsonIfExists,
   writePrivateFile,
 } from "../core/config.mjs";
 import {
-  DELIVERABLES_FILE, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_TOTAL_BYTES, registerTaskDeliverables, requireArtifactTask,
+  DELIVERABLES_FILE, registerTaskDeliverables, requireArtifactTask,
   resolveArtifactDir, resolveContainedPath, validateDeliverablesManifest, verifyDeliverablesIntegrity,
 } from "../core/deliverables.mjs";
 import { ingestQaRun, validateRunResult } from "../core/qa.mjs";
 import { createJobRunner, TERMINAL_JOB_STATES } from "../core/runner.mjs";
 import { validateTaskId } from "../core/worktree.mjs";
+import { bridgeOptions, checkBridgeToken, relayEndpoint } from "../relay/config.mjs";
+import { exchange } from "../relay/http.mjs";
+import { isPeerId } from "../relay/protocol.mjs";
+import { captureFiles, limitBytes, MAX_CAPTURE_MANIFEST_BYTES, MAX_REMOTE_ARTIFACT_BYTES } from "./file-transfer.mjs";
 
 const TARGET_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-const MAX_REMOTE_ARTIFACT_BYTES = 25 * 1024 * 1024;
 const MAX_STORED_ROUTES = 200;
+const HEALTH_FIELDS = [
+  "ok", "hostname", "platform", "arch", "serial", "busy", "activeJobId", "runningJobs", "queueLength",
+  "defaultAdapter", "defaultModel", "defaultReasoningEffort", "workspaceRoot", "aiClis", "vmRuntimes", "tags", "vms",
+];
+
+function publicHealth(health) {
+  if (!health || typeof health !== "object" || Array.isArray(health)) throw new Error("Invalid peer health.");
+  const result = Object.fromEntries(HEALTH_FIELDS.filter((key) => Object.hasOwn(health, key)).map((key) => [key, health[key]]));
+  if (result.aiClis && typeof result.aiClis === "object") {
+    result.aiClis = Object.fromEntries(Object.entries(result.aiClis).filter(([, value]) => value && typeof value === "object")
+      .map(([name, { available, bin, output }]) => [name, { available, bin, output }]));
+  }
+  if (Array.isArray(result.vmRuntimes)) {
+    result.vmRuntimes = result.vmRuntimes.filter((entry) => entry && typeof entry === "object")
+      .map(({ type, bin, available, vms }) => ({ type, bin, available, vms }));
+  }
+  return result;
+}
+
+function publicPeerUrl(value) {
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol)) return "";
+    return url.origin + (url.pathname === "/" ? "" : url.pathname);
+  } catch {
+    return "";
+  }
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -65,7 +98,7 @@ function resolvePeerToken(peerCfg) {
   return "";
 }
 
-export function createMeshClient(projectRoot) {
+export function createMeshClient(projectRoot, { mode: override, relayConfig } = {}) {
   const projectCfg = loadProjectConfig(projectRoot);
   const projectIdentity = fs.realpathSync(projectRoot);
   const homeDir = getHomeStateDir();
@@ -104,69 +137,95 @@ export function createMeshClient(projectRoot) {
     }
   }
 
-  async function peerFetch(peerName, endpoint, { method = "GET", body, timeoutMs = 15000, raw = false, download } = {}) {
+  function getConnection() {
     const mesh = loadMeshConfig();
-    const cfg = mesh.peers?.[peerName];
-    if (!cfg || !cfg.url) {
-      throw new Error(`Peer "${peerName}" is not configured in ~/.duoship/mesh.json.`);
+    const mode = override === "legacy" ? override : connectionMode(mesh, override);
+    return { self: mesh.self, mode, peers: meshPeers(mesh, mode) };
+  }
+
+  function requireRemote({ mode }, routeMode = mode) {
+    if (mode === "local") throw new Error("Local-only mode supports jobs and files on this computer only.");
+    if (routeMode !== mode) throw new Error("This job uses a different connection mode. Switch back to resume it.");
+  }
+
+  function getRelayTransport() {
+    const { relay, bridgeToken } = relayConfig ?? bridgeOptions({}, true);
+    checkBridgeToken(bridgeToken);
+    return { ...relayEndpoint(relay), bridgeToken };
+  }
+
+  async function relayRequest({ url, basePath, bridgeToken }, endpoint, { method, headers, payload, signal }) {
+    const res = await exchange(new URL(basePath + "/_bridge/peers" + endpoint, url), {
+      method, signal, headers: { ...headers, Authorization: `Bearer ${bridgeToken}`,
+        ...(payload === undefined ? {} : { "Content-Length": Buffer.byteLength(payload) }) },
+    }, payload === undefined ? undefined : Readable.from([payload]));
+    return { status: res.statusCode, length: Number(res.headers["content-length"]), stream: res };
+  }
+
+  async function peerFetch(peerName, endpoint, {
+    method = "GET", body, timeoutMs = 15000, download, connection = getConnection(), routeMode,
+  } = {}) {
+    requireRemote(connection, routeMode);
+    const { mode, peers } = connection;
+    const cfg = Object.hasOwn(peers, peerName) ? peers[peerName] : null;
+    if (mode !== "relay" && !cfg?.url) {
+      throw new Error(`Peer "${peerName}" is not configured for the active connection mode.`);
     }
-    const token = resolvePeerToken(cfg);
-    const baseUrl = cfg.url.replace(/\/+$/, "");
+    if (mode === "relay" && peerName !== null && !isPeerId(peerName)) throw new Error("Invalid relay peer ID.");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const headers = {};
-      if (!raw && !download) headers.Accept = "application/json";
-      if (token) headers.Authorization = `Bearer ${token}`;
+      if (!download) headers.Accept = "application/json";
       if (body !== undefined) headers["Content-Type"] = "application/json";
-      const resp = await fetch(`${baseUrl}${endpoint}`, {
-        method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-        ...(download ? { redirect: "error" } : {}),
-      });
-      if (download) {
-        if (!resp.ok || !resp.body) {
-          await resp.body?.cancel();
-          throw new Error(`Peer ${peerName} HTTP ${resp.status}`);
-        }
-        if (Number(resp.headers.get("content-length")) > download.limit) {
-          await resp.body.cancel();
-          throw new Error("Remote capture exceeds its byte limit.");
-        }
-        let bytes = 0;
-        const cap = new Transform({
-          transform(chunk, _encoding, done) {
-            bytes += chunk.length;
-            if (bytes > download.limit) return done(new Error("Remote capture exceeds its byte limit."));
-            done(null, chunk);
-          },
+      const payload = body === undefined ? undefined : JSON.stringify(body);
+      let response;
+      if (mode === "relay") {
+        connection.relay ??= getRelayTransport();
+        response = await relayRequest(connection.relay, peerName === null ? "" : `/${peerName}${endpoint}`, {
+          method, headers, payload, signal: controller.signal,
         });
-        await pipeline(Readable.fromWeb(resp.body), cap, fs.createWriteStream(download.file, { flags: "wx" }));
+      } else {
+        const token = resolvePeerToken(cfg);
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const resp = await fetch(cfg.url.replace(/\/+$/, "") + endpoint, {
+          method, headers, body: payload, signal: controller.signal,
+          ...(download ? { redirect: "error" } : {}),
+        });
+        response = { status: resp.status, length: Number(resp.headers.get("content-length")),
+          stream: resp.body ? Readable.fromWeb(resp.body) : null };
+      }
+      const { status, length, stream } = response;
+      const ok = status >= 200 && status < 300;
+      const source = peerName === null ? "Relay" : `Peer ${peerName}`;
+      if (download) {
+        if (!ok || !stream) {
+          stream?.destroy();
+          throw new Error(`${source} HTTP ${status}`);
+        }
+        const message = `Remote ${download.kind} exceeds its byte limit.`;
+        if (length > download.limit) {
+          stream.destroy();
+          throw new Error(message);
+        }
+        await pipeline(stream, limitBytes(download.limit, message), fs.createWriteStream(download.file, {
+          flags: "wx", mode: 0o600,
+        }), {
+          signal: controller.signal,
+        });
         return;
       }
-      if (raw) {
-        if (!resp.ok) throw new Error(`Peer ${peerName} HTTP ${resp.status}`);
-        const contentLen = Number(resp.headers.get("content-length") || 0);
-        if (contentLen > MAX_REMOTE_ARTIFACT_BYTES) {
-          throw new Error(`Remote artifact exceeds ${MAX_REMOTE_ARTIFACT_BYTES} byte safety cap.`);
-        }
-        const buf = Buffer.from(await resp.arrayBuffer());
-        if (buf.length > MAX_REMOTE_ARTIFACT_BYTES) {
-          throw new Error(`Remote artifact exceeds ${MAX_REMOTE_ARTIFACT_BYTES} byte safety cap.`);
-        }
-        return buf;
-      }
-      const text = await resp.text();
+      const chunks = [];
+      if (stream) for await (const chunk of stream) chunks.push(chunk);
+      const text = Buffer.concat(chunks).toString("utf8");
       let data;
       try {
         data = text ? JSON.parse(text) : {};
       } catch {
         data = { raw: text };
       }
-      if (!resp.ok) {
-        throw new Error(`Peer ${peerName} HTTP ${resp.status}: ${data.error || text}`);
+      if (!ok) {
+        throw new Error(`${source} HTTP ${status}: ${data?.error || text}`);
       }
       return data;
     } finally {
@@ -174,9 +233,10 @@ export function createMeshClient(projectRoot) {
     }
   }
 
-  function isLocalTarget(target) {
-    const mesh = loadMeshConfig();
-    return !target || target === "local" || target === "self" || target === mesh.self;
+  function fetchJob(route, suffix = "", options = {}) {
+    return peerFetch(route.target, `/jobs/${encodeURIComponent(route.remoteJobId)}${suffix}`, {
+      ...options, routeMode: route.mode ?? "legacy",
+    });
   }
 
   function snapshotRemote(target, jobId, snap) {
@@ -198,7 +258,7 @@ export function createMeshClient(projectRoot) {
     if (local && !local.target) return { ...local, target: "local" };
     const route = remoteRoutes.get(jobId);
     if (route) {
-      const snap = await peerFetch(route.target, `/jobs/${encodeURIComponent(route.remoteJobId)}`);
+      const snap = await fetchJob(route);
       return snapshotRemote(route.target, jobId, snap);
     }
     if (local?.target) return local;
@@ -218,44 +278,44 @@ export function createMeshClient(projectRoot) {
 
   return {
     async listNodes() {
-      const mesh = loadMeshConfig();
-      const nodes = [
-        {
-          id: mesh.self,
-          self: true,
-          online: true,
-          tags: mesh.peers?.[mesh.self]?.tags || [process.platform, process.arch],
-          ...localRunner.health(),
-        },
-      ];
-      const remoteEntries = Object.entries(mesh.peers || {}).filter(([id]) => id !== mesh.self);
-      await Promise.all(
-        remoteEntries.map(async ([id, cfg]) => {
-          try {
-            const health = await peerFetch(id, "/health", { timeoutMs: 3500 });
-            nodes.push({
-              id,
-              self: false,
-              online: true,
-              url: cfg.url,
-              tags: cfg.tags || [],
-              vms: cfg.vms || [],
-              ...health,
-            });
-          } catch (err) {
-            nodes.push({
-              id,
-              self: false,
-              online: false,
-              url: cfg.url || "",
-              tags: cfg.tags || [],
-              vms: cfg.vms || [],
-              error: err.message,
-            });
-          }
-        })
-      );
-      return { self: mesh.self, nodes };
+      const connection = getConnection();
+      const { self, mode, peers } = connection;
+      const nodes = [{
+        id: self, self: true, online: true,
+        tags: (Object.hasOwn(peers, self) && peers[self]?.tags) || [process.platform, process.arch],
+        ...localRunner.health(),
+      }];
+      const result = { self, mode, nodes };
+      let entries;
+      if (mode === "relay") {
+        try {
+          connection.relay = getRelayTransport();
+        } catch {
+          return { ...result, transport: { code: "relay_config", error: "Configure relay-client.json to connect to the relay." } };
+        }
+        try {
+          const discovery = await peerFetch(null, "", { connection, timeoutMs: 3500 });
+          if (!Array.isArray(discovery.peers)) throw new Error("Invalid relay peer list.");
+          entries = discovery.peers.filter((peer) => isPeerId(peer?.id));
+        } catch {
+          return { ...result, transport: { code: "relay_unreachable", error: "Could not reach the relay peer service. Check the relay URL and bridge credentials." } };
+        }
+      } else {
+        entries = Object.entries(peers).filter(([id]) => id !== self)
+          .map(([id, cfg]) => ({ id, url: publicPeerUrl(cfg?.url), tags: cfg?.tags, vms: cfg?.vms }));
+      }
+      const remote = await Promise.all(entries.map(async ({ id, online, url, tags = [], vms = [] }) => {
+        const node = { id, self: false, tags, vms, ...(mode !== "relay" ? { url } : {}) };
+        if (online === false) return { ...node, online };
+        try {
+          const health = await peerFetch(id, "/health", { connection, timeoutMs: 3500 });
+          return { ...node, ...publicHealth(health), online: true };
+        } catch {
+          return { ...node, online: false, error: "Peer did not respond to its health check." };
+        }
+      }));
+      nodes.push(...remote);
+      return result;
     },
 
     async startJob({
@@ -273,7 +333,10 @@ export function createMeshClient(projectRoot) {
       waitSeconds = 20,
     }) {
       const liveCfg = loadProjectConfig(projectRoot);
-      const local = isLocalTarget(target);
+      const connection = getConnection();
+      const local = !target || target === "local" || target === "self" ||
+        (connection.mode !== "relay" && target === connection.self);
+      if (!local) requireRemote(connection);
       const effectiveRole = role || (local ? "executor" : "qaRunner");
       const roleProfile = getRoleAgentProfile(liveCfg, effectiveRole);
 
@@ -325,6 +388,7 @@ export function createMeshClient(projectRoot) {
         return await waitJob(snap.jobId, waitSeconds);
       }
       const remoteSnap = await peerFetch(target, "/jobs", {
+        connection,
         method: "POST",
         body: {
           prompt,
@@ -340,7 +404,7 @@ export function createMeshClient(projectRoot) {
         },
       });
       const wrappedId = `${target}__${remoteSnap.jobId}`;
-      remoteRoutes.set(wrappedId, { target, remoteJobId: remoteSnap.jobId, projectRoot: projectIdentity });
+      remoteRoutes.set(wrappedId, { target, remoteJobId: remoteSnap.jobId, projectRoot: projectIdentity, mode: connection.mode });
       persistRoutes();
       const started = snapshotRemote(target, wrappedId, remoteSnap);
       return waitSeconds > 0 ? await waitJob(wrappedId, waitSeconds) : started;
@@ -357,7 +421,7 @@ export function createMeshClient(projectRoot) {
       }
       const route = remoteRoutes.get(jobId);
       if (!route) throw new Error(`Job not found: ${jobId}`);
-      await peerFetch(route.target, `/jobs/${encodeURIComponent(route.remoteJobId)}/reply`, {
+      await fetchJob(route, "/reply", {
         method: "POST",
         body: { prompt },
       });
@@ -369,15 +433,13 @@ export function createMeshClient(projectRoot) {
       if (local && !local.target) return { ...localRunner.cancel(jobId), target: "local" };
       const route = remoteRoutes.get(jobId);
       if (!route) throw new Error(`Job not found: ${jobId}`);
-      const snap = await peerFetch(
-        route.target,
-        `/jobs/${encodeURIComponent(route.remoteJobId)}/cancel`,
-        { method: "POST" }
-      );
+      const snap = await fetchJob(route, "/cancel", { method: "POST" });
       return snapshotRemote(route.target, jobId, snap);
     },
 
     async pullRemoteCapture(peerName, taskId, destDir) {
+      const connection = getConnection();
+      requireRemote(connection);
       const task = requireArtifactTask(projectRoot, taskId);
       if (task.status === "shipped") throw new Error("This artifact task has already shipped.");
       const dir = resolveArtifactDir(projectRoot, task);
@@ -386,26 +448,12 @@ export function createMeshClient(projectRoot) {
       const staging = fs.mkdtempSync(path.join(dir, ".capture-"));
       const prefix = `/captures/${encodeURIComponent(task.id)}`;
       const receive = (name, limit) => peerFetch(peerName, `${prefix}/${encodeURIComponent(name)}`, {
-        timeoutMs: 120000, download: { file: path.join(staging, name), limit },
+        connection, timeoutMs: 120000, download: { file: resolveContainedFile(staging, name), limit, kind: "capture" },
       });
       try {
-        await receive(DELIVERABLES_FILE, 1024 * 1024);
+        await receive(DELIVERABLES_FILE, MAX_CAPTURE_MANIFEST_BYTES);
         const manifest = validateDeliverablesManifest(readJsonIfExists(path.join(staging, DELIVERABLES_FILE)), task.id);
-        const files = new Map();
-        for (const item of manifest.items) {
-          if (!item.path) continue;
-          const name = assertSafeBasename(item.path, "capture filename");
-          const previous = files.get(name);
-          if (previous && (previous.bytes !== item.bytes || previous.sha256 !== item.sha256)) {
-            throw new Error("Conflicting metadata for remote capture file.");
-          }
-          if (name === DELIVERABLES_FILE || name === "review-verdict.json" || item.bytes > MAX_CAPTURE_FILE_BYTES) {
-            throw new Error("Unsafe or oversized remote capture.");
-          }
-          files.set(name, item);
-        }
-        const total = [...files.values()].reduce((sum, { bytes }) => sum + bytes, 0);
-        if (total > MAX_CAPTURE_TOTAL_BYTES) throw new Error("Remote capture exceeds total byte limit.");
+        const files = captureFiles(manifest);
         for (const [name, item] of files) await receive(name, item.bytes);
         verifyDeliverablesIntegrity(staging, task.id, manifest);
         const current = requireArtifactTask(projectRoot, task.id);
@@ -430,58 +478,46 @@ export function createMeshClient(projectRoot) {
     },
 
     async pullRemoteArtifacts(peerName, taskId, targetId) {
+      const connection = getConnection();
+      requireRemote(connection);
       const safeTaskId = validateTaskId(taskId);
-      if (!TARGET_ID_RE.test(String(targetId || ""))) {
+      if (typeof targetId !== "string" || !TARGET_ID_RE.test(targetId)) {
         throw new Error(`Invalid targetId: "${targetId}"`);
       }
+      assertSafeBasename(targetId, "target ID");
 
-      // 1. Fetch and validate run-result.json BEFORE writing any peer-supplied files to disk.
-      const runBuf = await peerFetch(
-        peerName,
-        `/artifacts/${encodeURIComponent(safeTaskId)}/${encodeURIComponent(targetId)}/run-result.json`,
-        { raw: true, timeoutMs: 15000 }
-      );
-      let runResult;
+      const pullRoot = path.join(homeDir, "tmp-pull");
+      fs.mkdirSync(pullRoot, { recursive: true, mode: 0o700 });
+      const tmpRoot = fs.mkdtempSync(path.join(pullRoot, "qa-"));
+      const prefix = `/artifacts/${encodeURIComponent(safeTaskId)}/${encodeURIComponent(targetId)}`;
+      const receive = (name, timeoutMs) => peerFetch(peerName, `${prefix}/${encodeURIComponent(name)}`, {
+        connection, timeoutMs, download: {
+          file: resolveContainedFile(tmpRoot, name), limit: MAX_REMOTE_ARTIFACT_BYTES, kind: "artifact",
+        },
+      });
       try {
-        runResult = JSON.parse(runBuf.toString("utf8"));
-      } catch {
-        throw new Error(`Peer ${peerName} returned invalid JSON in run-result.json.`);
-      }
-      validateRunResult(runResult);
-      if (runResult.taskId !== safeTaskId || runResult.targetId !== targetId) {
-        throw new Error(
-          `Mismatched run-result.json identity: expected ${safeTaskId}/${targetId}, got ${runResult.taskId}/${runResult.targetId}`
-        );
-      }
-
-      // 2. Collect ONLY safe single-segment filenames explicitly declared in run-result.json.
-      const declaredFiles = new Set();
-      for (const c of runResult.cases || []) {
-        for (const list of [c.screenshots || [], c.gifs || [], c.videos || []]) {
-          for (const item of list) {
-            const rawName = typeof item === "string" ? item : item?.path;
-            if (!rawName) continue;
-            declaredFiles.add(assertSafeSingleFileName(rawName));
+        // 先验证暂存清单的身份和文件名，再下载媒体或写入项目。
+        await receive("run-result.json", 15000);
+        let runResult;
+        try {
+          runResult = readJsonIfExists(resolveContainedFile(tmpRoot, "run-result.json"));
+        } catch {
+          throw new Error(`Peer ${peerName} returned invalid JSON in run-result.json.`);
+        }
+        validateRunResult(runResult);
+        if (runResult.taskId !== safeTaskId || runResult.targetId !== targetId) {
+          throw new Error(`Mismatched run-result.json identity: expected ${safeTaskId}/${targetId}.`);
+        }
+        const declaredFiles = new Set();
+        for (const c of runResult.cases) {
+          for (const list of [c.screenshots || [], c.gifs || [], c.videos || []]) {
+            for (const item of list) {
+              const rawName = typeof item === "string" ? item : item?.path;
+              if (rawName) declaredFiles.add(assertSafeSingleFileName(rawName));
+            }
           }
         }
-      }
-
-      // 3. Stage strictly inside an isolated temp directory with path containment checks.
-      const tmpRoot = path.resolve(homeDir, "tmp-pull", safeTaskId, targetId);
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.mkdirSync(tmpRoot, { recursive: true });
-
-      try {
-        fs.writeFileSync(resolveContainedFile(tmpRoot, "run-result.json"), runBuf);
-        for (const safeName of declaredFiles) {
-          const destPath = resolveContainedFile(tmpRoot, safeName);
-          const buf = await peerFetch(
-            peerName,
-            `/artifacts/${encodeURIComponent(safeTaskId)}/${encodeURIComponent(targetId)}/${encodeURIComponent(safeName)}`,
-            { raw: true, timeoutMs: 30000 }
-          );
-          fs.writeFileSync(destPath, buf);
-        }
+        for (const name of declaredFiles) await receive(name, 30000);
         return ingestQaRun(projectRoot, runResult, { sourceDir: tmpRoot });
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });

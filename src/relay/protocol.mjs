@@ -1,9 +1,37 @@
+import { assertSafeBasename } from "../core/config.mjs";
+
 export const REQUEST_LIMIT = 2 * 1024 * 1024;
 export const HEARTBEAT_MS = 15_000;
 export const IDLE_TIMEOUT_MS = 45_000;
 export const TUNNEL_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 export const HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 export const MUTATIONS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export function isPeerId(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value) &&
+    !/\s/.test(value) && !["self", "local"].includes(value.toLowerCase());
+}
+
+export function peerRequestPath(method, raw) {
+  const url = requestUrl(raw);
+  if (!url || url.search) return null;
+  try {
+    const [resource, ...segments] = url.pathname.slice(1).split("/");
+    const names = segments.map((part) => assertSafeBasename(decodeURIComponent(part)));
+    if (resource === "health" && method === "GET" && !names.length) return resource;
+    if (resource === "jobs") {
+      if (method === "GET" && names.length <= 1) return resource;
+      if (method === "POST" && (!names.length || (names.length === 2 && ["reply", "cancel"].includes(segments[1])))) return resource;
+    }
+    if (method === "GET") {
+      if (resource === "artifacts" && (names.length === 2 || names.length === 3)) return resource;
+      if (resource === "captures" && names.length === 2) return names[1] === "deliverables.json" ? "manifest" : resource;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 const REQUEST_HEADERS = [
   "accept", "content-type", "range", "if-range", "last-event-id", "x-duoship-project",

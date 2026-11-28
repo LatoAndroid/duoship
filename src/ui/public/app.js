@@ -24,6 +24,7 @@ const state = {
   archivedTasks: [],
   liveJobs: [],
   nodes: null,
+  connectionMode: "",
   demoBundle: null,
   demoWorkspaces: null,
   projectId: "",
@@ -226,6 +227,7 @@ async function loadState(initial = false, requestedProject = null) {
       const switched = state.projectId && state.projectId !== data.projectId;
       if (switched) resetProjectView();
       state.projectId = data.projectId;
+      state.connectionMode = data.connectionMode;
       projectSwitcher.render(data.projects || requestedProject);
       state.demoMode = false;
       if (!state.modelsModalOpen) state.project = data.project;

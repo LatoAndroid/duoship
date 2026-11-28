@@ -29,23 +29,41 @@ duoship timeline append --task <id> --phase review --status passed --title "独�
 - `suites`：关联 `.duoship/qa-cases/*.md` 中的专项用例卡。
 - `routingRules`：按改动的路径自动推荐 `L0`（快速自检）～`L3`（全设备大验收）及对应专项用例，工作台卡片上随时可手动覆盖。
 
-## 3. 全对等节点网格（`~/.duoship/mesh.json`，绝不入库）
+## 3. 设备连接方式（`~/.duoship/mesh.json`）
 
-每台电脑家目录放一份，只把 `"self"` 改为当前电脑 ID：
+运行 `duoship mode show` 查看当前模式，运行 `duoship mode set <模式>` 保存选择。切换后重启工作台。单次启动时，`duoship ui --mode <模式>` 优先于环境变量 `DUOSHIP_CONNECTION_MODE`，环境变量优先于配置文件。`duoship ui --relay <地址>` 和 `duoship ui --relay-config [<文件>]` 都会选用中继模式。
+
+| 模式 | 设备连接方式 |
+| --- | --- |
+| `local` | 任务和验收都在本机执行。 |
+| `lan` | 直连同一可信局域网里的设备，主控读取 `modes.lan.peers`。 |
+| `tailscale` | 直连同一 Tailscale 网络里的设备，主控读取 `modes.tailscale.peers`。可在主控机运行 `tailscale serve --bg http://127.0.0.1:4600` 生成私有浏览器链接。 |
+| `relay` | 工作台和节点都主动连接自己的 HTTPS 服务器，由中继提供设备列表。参见[自托管步骤](self-hosting.zh-CN.md)。 |
+
+直连时，在节点电脑上运行 `duoship node init --mode lan --name qa-laptop` 或 `duoship node init --mode tailscale --name qa-laptop`。局域网模式只识别 `10/8`、`172.16/12` 和 `192.168/16` 的 IPv4 地址。Tailscale 模式只识别 `100.64/10` 的 IPv4 地址。找不到对应地址时会报错，也可用 `--bind-host <IP>` 手动指定。然后在节点的项目目录运行 `duoship node start --mode <模式>`，或使用生成的启动脚本。
+
+在主控机上将节点配置添加到对应模式。Unix 上请将 `mesh.json` 权限设为 `0600`，通过私密渠道交换配置。切换模式会保留已保存的设备条目。
 
 ```json
 {
   "self": "dev-mac",
-  "peers": {
-    "dev-mac":    { "url": "http://100.x.x.1:4590", "token": "<本地生成的随机令牌>", "defaultAdapter": "codex", "tags": ["macos", "arm64", "utm"] },
-    "qa-mac-x64": { "url": "http://100.x.x.2:4590", "token": "<本地生成的随机令牌>", "defaultAdapter": "codex", "tags": ["macos", "x86_64", "vmware"] },
-    "qa-win":     { "url": "http://100.x.x.3:4590", "token": "<本地生成的随机令牌>", "defaultAdapter": "codex", "tags": ["windows", "x64", "desktop"] }
+  "mode": "lan",
+  "modes": {
+    "lan": {
+      "peers": {
+        "qa-laptop": { "url": "http://192.168.1.40:4590", "token": "<节点令牌>", "tags": ["qa"] }
+      }
+    },
+    "tailscale": {
+      "peers": {
+        "qa-laptop": { "url": "http://100.64.1.40:4590", "token": "<节点令牌>", "tags": ["qa"] }
+      }
+    }
   }
 }
 ```
 
-- 同一局域网可直接填 `192.168.x.x`；跨公司和家里推荐通过 **Tailscale**（私有内网 `100.x.x.x`，切勿用 `funnel`）、EasyTier、ZeroTier 或 SSH 隧道互通。
-- 跨设备实时访问工作台（含手机/平板）：在主力机运行 `duoship ui --port 4600`，配合 `tailscale serve --bg http://127.0.0.1:4600` 即可获得仅本人设备可见的私有 HTTPS 入口。
+没有设置模式或启动覆盖项时，已有顶层 `peers` 配置仍按兼容模式运行。兼容模式下的 `node init --bind-host 0.0.0.0` 仍优先选 Tailscale 网段地址，其次选局域网地址。迁移时，把已有设备条目复制到对应模式，再切换模式。
 
 ## 4. 项目文件夹与内容产物
 
@@ -96,6 +114,6 @@ duoship ui
 duoship deliverables pull --peer <节点> --task <任务 ID>
 ```
 
-命令和 MCP 的 `duoship_capture_pull` 使用节点令牌认证，校验清单和其中声明的媒体，再装入主控机的任务目录。清单上限 1 MiB，单文件上限 100 MiB，单次拉取上限 256 MiB。交付前审阅装入主控机的清单。此流程可独立于 Git 测试分支运行。
+命令和 MCP 的 `duoship_capture_pull` 通过当前模式的连接校验清单和其中声明的媒体，再装入主控机的任务目录。清单上限 1 MiB，单文件上限 100 MiB，单次拉取上限 256 MiB。交付前审阅装入主控机的清单。此流程可独立于 Git 测试分支运行。
 
-使用 `duoship node init --bind-host 0.0.0.0` 时，配置示例优先填入 Tailscale 网段的本机 IPv4 地址，其次选局域网地址。仅有回环地址时，请在分享配置前换成其他节点能访问的地址。
+QA 证据文件通过同一连接流式拉取，每个文件上限为 25 MiB。

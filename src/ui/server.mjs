@@ -22,6 +22,7 @@ import {
 import { listBuiltinAdapters } from "../core/adapters.mjs";
 import {
   assertSafeBasename,
+  connectionMode,
   getDefaultArtifactsRoot,
   getHomeStateDir,
   getNodeTokenPath,
@@ -235,9 +236,12 @@ export function createUiServer({
   host = "127.0.0.1",
   demo = false,
   token = "",
+  mode = connectionMode(loadMeshConfig()),
+  relayConfig,
   jobsDir = path.join(getHomeStateDir(), "controller-jobs"),
 } = {}) {
   const requireAuth = !isLoopbackHost(host);
+  if (mode === "relay" && requireAuth) throw new Error("A Workbench in relay mode must listen on loopback.");
   const resolvedToken =
     (token && token.trim()) ||
     (process.env.DUOSHIP_UI_TOKEN && process.env.DUOSHIP_UI_TOKEN.trim()) ||
@@ -247,7 +251,7 @@ export function createUiServer({
 
   if (requireAuth && resolvedToken.length < 24) {
     throw new Error(
-      `Security block: binding DuoShip UI to non-loopback host "${host}" requires a >= 24 char token (--token or DUOSHIP_UI_TOKEN). Prefer keeping --host 127.0.0.1 behind Tailscale Serve.`
+      `Security block: binding DuoShip UI to non-loopback host "${host}" requires a >= 24 char token (--token or DUOSHIP_UI_TOKEN).`
     );
   }
 
@@ -255,7 +259,7 @@ export function createUiServer({
   const legacyJobsRoot = activeProject?.path;
   let meshClient = null;
   function getMeshClient() {
-    if (!meshClient) meshClient = createMeshClient(activeProject?.path || projectRoot);
+    if (!meshClient) meshClient = createMeshClient(activeProject?.path || projectRoot, { mode, relayConfig });
     return meshClient;
   }
   const sseClients = new Set();
@@ -541,6 +545,7 @@ export function createUiServer({
           worktrees,
           liveJobs,
           meshSelf: mesh.self,
+          connectionMode: mode,
           detectedDefaults: detectCliDefaultModels(),
           availableAdapters: listBuiltinAdapters(),
         });

@@ -2,27 +2,13 @@ import http from "node:http";
 import https from "node:https";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { bridgeEndpoints, checkBridgeToken } from "./config.mjs";
-import { HTTP_METHODS, IDLE_TIMEOUT_MS, REQUEST_LIMIT, TUNNEL_ID, requestHeaders, requestUrl, responseHeaders } from "./protocol.mjs";
+import { bridgeEndpoints, checkBridgeToken, checkPeerToken, tokenMatches } from "./config.mjs";
+import { exchange } from "./http.mjs";
+import { HTTP_METHODS, IDLE_TIMEOUT_MS, REQUEST_LIMIT, TUNNEL_ID, isPeerId, peerRequestPath, requestHeaders, requestUrl, responseHeaders } from "./protocol.mjs";
 
 // 中继结束浏览器响应后，桥接可能仍在等待另一条连接的上传回执。
 const MAX_ACTIVE_JOBS = 128;
-
-function exchange(url, options, input) {
-  const transport = url.protocol === "https:" ? https : http;
-  return new Promise((resolve, reject) => {
-    const req = transport.request(url, options, resolve);
-    req.on("error", reject);
-    if (input) {
-      req.flushHeaders();
-      pipeline(input, req).catch(reject);
-    } else {
-      req.end();
-    }
-  });
-}
 
 async function* controlMessages(stream) {
   let buffer = "";
@@ -44,6 +30,20 @@ export function startBridge({
   relay, bridgeToken, target = "http://127.0.0.1:4610", onStatus = () => {},
 } = {}) {
   checkBridgeToken(bridgeToken);
+  return startOutboundTunnel({ relay, target, onStatus, pathPrefix: "/_bridge", token: bridgeToken });
+}
+
+export function startPeerBridge({ relay, peerId, peerToken, target, nodeToken, onStatus } = {}) {
+  if (!isPeerId(peerId)) throw new Error("Invalid peer ID.");
+  checkPeerToken(peerToken);
+  if (typeof nodeToken !== "string" || !nodeToken || /[^\x21-\x7e]/.test(nodeToken)) {
+    throw new Error("A local node token is required.");
+  }
+  if (tokenMatches(nodeToken, peerToken)) throw new Error("Use a separate local node token.");
+  return startOutboundTunnel({ relay, target, onStatus, pathPrefix: `/_peer/${peerId}`, token: peerToken, nodeToken });
+}
+
+function startOutboundTunnel({ relay, target, onStatus = () => {}, pathPrefix, token, nodeToken }) {
   const { relay: remoteUrl, target: localUrl, basePath } = bridgeEndpoints(relay, target);
   const RelayAgent = remoteUrl.protocol === "https:" ? https.Agent : http.Agent;
   const remoteAgent = new RelayAgent({ keepAlive: true, maxFreeSockets: 4 });
@@ -61,15 +61,16 @@ export function startBridge({
   }
 
   function remote(path, { headers, ...options }, input) {
-    const url = new URL(basePath + "/_bridge/" + path, remoteUrl);
+    const url = new URL(basePath + pathPrefix + "/" + path, remoteUrl);
     return exchange(url, {
-      ...options, agent: remoteAgent, headers: { ...headers, Authorization: `Bearer ${bridgeToken}` },
+      ...options, agent: remoteAgent, headers: { ...headers, Authorization: `Bearer ${token}` },
     }, input);
   }
 
   async function proxy(job, session, signal) {
     const endpoint = `${session}/${job.id}`;
     const headers = requestHeaders(job.headers || {});
+    if (nodeToken) headers.authorization = `Bearer ${nodeToken}`;
     let result;
     let input;
     try {
@@ -89,7 +90,7 @@ export function startBridge({
     } catch {
       input?.destroy();
       if (signal.aborted) return;
-      const body = JSON.stringify({ error: "Local Workbench is unavailable" });
+      const body = JSON.stringify({ error: nodeToken ? "Local peer node is unavailable" : "Local Workbench is unavailable" });
       result = {
         status: 502, headers: { "content-type": "application/json; charset=utf-8", "content-length": String(Buffer.byteLength(body)) },
         stream: Readable.from([body]),
@@ -151,7 +152,9 @@ export function startBridge({
           draining.add(job);
           job.controller.abort();
         } else if (message.type === "request") {
-          if (!TUNNEL_ID.test(message.id) || !requestUrl(message.path) || !HTTP_METHODS.has(message.method) ||
+          const validPath = nodeToken ? peerRequestPath(message.method, message.path)
+            : requestUrl(message.path) && HTTP_METHODS.has(message.method);
+          if (!TUNNEL_ID.test(message.id) || !validPath ||
               !Number.isInteger(message.bodyLength) || message.bodyLength < 0 || message.bodyLength > REQUEST_LIMIT ||
               jobs.size >= MAX_ACTIVE_JOBS || jobs.has(message.id)) {
             throw new Error("Invalid bridge request");

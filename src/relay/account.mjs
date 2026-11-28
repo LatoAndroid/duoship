@@ -15,7 +15,7 @@ export function hashPassword(password, username, bridgeToken) {
       /[^\x20-\x7e]/.test(password)) {
     throw new Error("Password must use printable ASCII, have at least 12 characters after trimming, and be at most 1024 characters.");
   }
-  if (password.toLowerCase() === username.toLowerCase() || password === bridgeToken) {
+  if (tokenMatches(password.toLowerCase(), username.toLowerCase()) || tokenMatches(password, bridgeToken)) {
     throw new Error("Password must be different from the username and bridge token.");
   }
   const salt = randomBytes(SALT_BYTES);
@@ -38,6 +38,16 @@ function parsePasswordHash(value) {
 }
 
 const usernameDigest = (username) => createHash("sha256").update(username).digest();
+
+export function tokenMatches(actual, expected) {
+  if (typeof actual !== "string" || typeof expected !== "string") return false;
+  return timingSafeEqual(usernameDigest(actual), usernameDigest(expected));
+}
+
+export function matchesPasswordHash(password, passwordHash) {
+  const { salt, key } = parsePasswordHash(passwordHash);
+  return timingSafeEqual(scryptSync(password, salt, KEY_BYTES), key);
+}
 
 export function createAccountVerifier({ username, password, passwordHash, bridgeToken }) {
   checkUsername(username);

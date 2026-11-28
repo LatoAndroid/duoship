@@ -29,20 +29,24 @@ import {
 } from "../src/core/board.mjs";
 import {
   AGENT_ROLES,
+  connectionMode,
+  DEFAULT_SENSITIVE_PATTERNS,
   DUOSHIP_DIRNAME,
   ensurePrivateDir,
   findProjectRoot,
   getHomeStateDir,
   getNodeTokenPath,
   loadMeshConfig,
+  meshPeers,
   loadProjectConfig,
   loadProjectRegistry, registerProject, useProject,
   readJsonIfExists,
   saveAgentSettings,
-  saveMeshConfig,
+  updateMeshConfig,
+  validateConnectionMode,
   writeJson,
 } from "../src/core/config.mjs";
-import { detectCliDefaultModels, detectEnvironment, detectPeerAddress } from "../src/core/detect.mjs";
+import { detectCliDefaultModels, detectEnvironment, detectPeerAddress, detectRepositories, detectVmRuntimes } from "../src/core/detect.mjs";
 import {
   exportStaticHtmlReport,
   ingestQaRun,
@@ -61,8 +65,8 @@ import { mutateTaskTimeline } from "../src/core/timeline.mjs";
 import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
 import { createMeshClient } from "../src/mesh/mesh-client.mjs";
-import { startBridge } from "../src/relay/bridge-client.mjs";
-import { bridgeOptions, initRelayConfig, isLoopback, relayOptions, setRelayAccount } from "../src/relay/config.mjs";
+import { startBridge, startPeerBridge } from "../src/relay/bridge-client.mjs";
+import { bridgeOptions, editRelayPeer, initRelayConfig, isLoopback, listRelayPeers, relayOptions, relayPeerOptions, setRelayAccount } from "../src/relay/config.mjs";
 import { startRelayServer } from "../src/relay/relay-server.mjs";
 import { startUiServer } from "../src/ui/server.mjs";
 
@@ -173,12 +177,17 @@ Commands:
   duoship init [--executor codex] [--force]   Generate .duoship/ configs for current repo/polyrepo
   duoship install-skills [--target all] [--with-mcp]
                                               Install built-in Skills (and optional MCP config)
-  duoship ui [--port 4600] [--host 127.0.0.1] [--demo] [--relay <url> | --relay-config [<file>]]
+  duoship ui [--port 4600] [--host 127.0.0.1] [--demo] [--mode <mode>] [--relay <url> | --relay-config [<file>]]
                                               Start bilingual local Web Workbench
+  duoship mode [show | set <local|lan|tailscale|relay>]
   duoship relay init [--username <name>] [--password <pass> | --password-stdin] [--force]
                                               Create private relay credentials
   duoship relay set-account [--username <name>] [--password <pass> | --password-stdin]
                                               Change the browser account and password
+  duoship relay peer add <peerId> [--tags <a,b>] [--token <tok> | --token-stdin]
+  duoship relay peer list
+  duoship relay peer rotate <peerId> [--token <tok> | --token-stdin]
+  duoship relay peer remove <peerId>
   duoship relay start [--host 127.0.0.1] [--port 4620] [--base-path <path>] [--trust-proxy]
                       [--username <name>] [--password <pass> | --password-hash <hash>] [--bridge-token <token>]
                                               Run the self-hosted relay
@@ -189,6 +198,9 @@ Commands:
   duoship mcp                                 Run MCP stdio server (for Antigravity/Claude/Cursor)
   duoship project list|add|use               List, register or select a project folder
   duoship node init|start [...]               Configure or run symmetric Peer Node daemon
+  duoship node init --mode <lan|tailscale> [--bind-host <ip>] [--name <name>]
+  duoship node init --mode relay [--relay <url>] [--peer-id <id>] [--peer-token <tok> | --peer-token-stdin]
+  duoship node start --mode relay
   duoship deliverables pull --peer <peer> --task <id>
                                               Pull a remote capture package
   duoship task list|create|update|delete      Manage file-based Kanban task cards
@@ -202,7 +214,6 @@ Commands:
 }
 
 async function cmdInit(projectRoot, flags) {
-  const env = detectEnvironment(projectRoot);
   const duoshipDir = path.join(projectRoot, DUOSHIP_DIRNAME);
   const projectFile = path.join(duoshipDir, "project.json");
   const matrixFile = path.join(duoshipDir, "qa-matrix.json");
@@ -213,7 +224,8 @@ async function cmdInit(projectRoot, flags) {
   }
 
   const executor = String(flags.executor || "codex");
-  const repos = env.workspace.repos.map((r) => ({
+  const workspace = detectRepositories(projectRoot);
+  const repos = workspace.repos.map((r) => ({
     id: r.id,
     path: r.path,
     aliases: r.path === "." ? ["root", "app"] : [r.id.replace(/^[^-]+-/, "")],
@@ -223,7 +235,7 @@ async function cmdInit(projectRoot, flags) {
   const projectCfg = {
     version: 1,
     name: path.basename(projectRoot),
-    mode: env.workspace.mode,
+    mode: workspace.mode,
     branchStrategy: "trunk-tag",
     protectedBranches: ["main", "master", "develop", "release"],
     maxReviewRounds: 2,
@@ -245,7 +257,7 @@ async function cmdInit(projectRoot, flags) {
     sharedLinks: ["AGENTS.md", "README.md", "docs"].filter((p) =>
       fs.existsSync(path.join(projectRoot, p))
     ),
-    sensitivePatterns: ["auth-state.json", ".env", "node-token", "mesh.json"],
+    sensitivePatterns: DEFAULT_SENSITIVE_PATTERNS,
   };
 
   const targets = [
@@ -260,7 +272,7 @@ async function cmdInit(projectRoot, flags) {
       defaultEnabled: true,
     },
   ];
-  for (const rt of env.vmRuntimes) {
+  for (const rt of detectVmRuntimes()) {
     for (const vmLine of rt.vms.slice(0, 6)) {
       const vmId = `${rt.type}-${vmLine.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24)}`;
       targets.push({
@@ -365,118 +377,192 @@ function cmdInstallSkills(projectRoot, flags) {
   }
 }
 
+function writeNodeLauncher(homeDir, args) {
+  const launchers = path.join(homeDir, "launchers");
+  ensurePrivateDir(launchers);
+  const command = [process.execPath, path.join(PKG_ROOT, "bin", "duoship.mjs"), "node", "start", ...args];
+  if (process.platform === "win32") {
+    const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+    const runPs1 = path.join(launchers, "start-duoship-node.ps1");
+    fs.writeFileSync(runPs1, "$env:DUOSHIP_HOME = " + quote(homeDir) + "\n& " + command.map(quote).join(" ") + "\n");
+    const regPs1 = path.join(launchers, "register-windows-session1.ps1");
+    fs.writeFileSync(regPs1, [
+      '$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ' +
+        quote('-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File "' + runPs1 + '"'),
+      '$Trigger = New-ScheduledTaskTrigger -AtLogOn',
+      '$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest',
+      '$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)',
+      'Register-ScheduledTask -TaskName "DuoShipPeerNode" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force',
+      'Start-ScheduledTask -TaskName "DuoShipPeerNode"',
+      '',
+    ].join("\n"));
+    console.log("Generated Windows Session 1 startup scripts in " + launchers);
+    return;
+  }
+  if (process.platform === "darwin") {
+    const xml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const plistDir = path.join(os.homedir(), "Library", "LaunchAgents");
+    fs.mkdirSync(plistDir, { recursive: true });
+    const plistPath = path.join(plistDir, "io.duoship.node.plist");
+    const logsDir = path.join(homeDir, "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(plistPath, [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0"><dict>',
+      '  <key>Label</key><string>io.duoship.node</string>',
+      '  <key>ProgramArguments</key><array>',
+      ...command.map((arg) => "    <string>" + xml(arg) + "</string>"),
+      '  </array>',
+      '  <key>EnvironmentVariables</key><dict><key>DUOSHIP_HOME</key><string>' + xml(homeDir) + '</string></dict>',
+      '  <key>RunAtLoad</key><true/>',
+      '  <key>KeepAlive</key><true/>',
+      '  <key>StandardOutPath</key><string>' + xml(path.join(logsDir, "node.out.log")) + '</string>',
+      '  <key>StandardErrorPath</key><string>' + xml(path.join(logsDir, "node.err.log")) + '</string>',
+      '</dict></plist>',
+      '',
+    ].join("\n"));
+    console.log("Generated macOS LaunchAgent at " + plistPath);
+    console.log('Activate with launchctl load -w "' + plistPath + '"');
+    return;
+  }
+  if (process.platform === "linux") {
+    const service = path.join(launchers, "duoship-node.service");
+    const quote = (value) => JSON.stringify(value.replaceAll("%", "%%"));
+    fs.writeFileSync(service, [
+      "[Unit]", "Description=DuoShip Peer Node", "After=network-online.target",
+      "", "[Service]", "Environment=" + quote("DUOSHIP_HOME=" + homeDir),
+      "ExecStart=:" + command.map(quote).join(" "), "Restart=on-failure", "RestartSec=3s",
+      "", "[Install]", "WantedBy=default.target", "",
+    ].join("\n"));
+    console.log("Generated systemd user service at " + service);
+  }
+}
+
 async function cmdNode(projectRoot, subArgs, flags) {
   const action = subArgs[0];
+  const mesh = loadMeshConfig();
+  const mode = connectionMode(mesh, flags.mode);
+  const loopbackOnly = mode === "relay" || mode === "local";
+  const adapter = String(flags.adapter || "codex");
+  const port = Number(flags.port ?? (mode === "relay" ? 0 : 4590));
+  if (flags.port === true || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("Invalid node port.");
+  }
   if (action === "init") {
-    const nodeName =
-      String(flags.name || os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
-    const bindHost = String(flags["bind-host"] || "127.0.0.1");
-    const port = Number(flags.port || 4590);
-    const peerHost = bindHost === "0.0.0.0" ? detectPeerAddress() : bindHost;
-    const adapter = String(flags.adapter || "codex");
+    if (flags["bind-host"] !== undefined && typeof flags["bind-host"] !== "string") {
+      throw new Error("Pass one address to --bind-host.");
+    }
+    const bindHost = flags["bind-host"] || (["lan", "tailscale"].includes(mode) ? detectPeerAddress(undefined, mode) : "127.0.0.1");
+    if (loopbackOnly && !isLoopback(bindHost)) throw new Error("This connection mode requires a loopback node address.");
+
+    const relayPeer = mode === "relay" ? relayPeerOptions(flags, {
+      token: await readSecretOption(flags, "peer-token", 4096), initialize: true,
+    }) : null;
+    const nodeName = relayPeer?.peerId || String(flags.name || os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
+    const peerHost = mode === "legacy" && bindHost === "0.0.0.0" ? detectPeerAddress() : bindHost;
     const tokenFile = getNodeTokenPath();
     const token = ensureNodeToken(tokenFile, { rotate: Boolean(flags["rotate-token"]) });
+    let peer;
+    updateMeshConfig((config) => {
+      config.self = nodeName;
+      if (mode !== "legacy") config.mode = mode;
+      if (loopbackOnly) return;
+      peer = {
+        url: "http://" + urlHost(peerHost) + ":" + port,
+        token, defaultAdapter: adapter,
+        tags: asArray(flags.tags).length ? asArray(flags.tags) : [process.platform, process.arch],
+      };
+      const peers = { ...meshPeers(config, mode), [nodeName]: peer };
+      if (mode === "legacy") config.peers = peers;
+      else {
+        config.modes ??= {};
+        config.modes[mode] = { ...config.modes[mode], peers };
+      }
+    });
 
-    const mesh = loadMeshConfig();
-    mesh.self = nodeName;
-    mesh.peers[nodeName] = {
-      url: `http://${peerHost.includes(":") ? `[${peerHost}]` : peerHost}:${port}`,
-      token,
-      defaultAdapter: adapter,
-      tags: asArray(flags.tags).length
-        ? asArray(flags.tags)
-        : [process.platform, process.arch],
-    };
-    saveMeshConfig(mesh);
-
-    const homeDir = getHomeStateDir();
-    ensurePrivateDir(path.join(homeDir, "launchers"));
-    const entryBin = path.join(PKG_ROOT, "bin", "duoship.mjs");
-
-    if (process.platform === "win32") {
-      const runPs1 = path.join(homeDir, "launchers", "start-duoship-node.ps1");
-      fs.writeFileSync(
-        runPs1,
-        `& "${process.execPath}" "${entryBin}" node start --host "${bindHost}" --port ${port} --adapter "${adapter}" --project-root "${projectRoot}"\n`,
-        "utf8"
-      );
-      const regPs1 = path.join(homeDir, "launchers", "register-windows-session1.ps1");
-      fs.writeFileSync(
-        regPs1,
-        `$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File \`"${runPs1}\`""\n` +
-          `$Trigger = New-ScheduledTaskTrigger -AtLogOn\n` +
-          `$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n` +
-          `$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)\n` +
-          `Register-ScheduledTask -TaskName "DuoShipPeerNode" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force\n` +
-          `Start-ScheduledTask -TaskName "DuoShipPeerNode"\n`,
-        "utf8"
-      );
-      console.log(`Generated Windows Session 1 startup scripts:\n  ${runPs1}\n  ${regPs1}`);
-    } else if (process.platform === "darwin") {
-      const plistDir = path.join(os.homedir(), "Library", "LaunchAgents");
-      fs.mkdirSync(plistDir, { recursive: true });
-      const plistPath = path.join(plistDir, "io.duoship.node.plist");
-      const logsDir = path.join(homeDir, "logs");
-      fs.mkdirSync(logsDir, { recursive: true });
-      fs.writeFileSync(
-        plistPath,
-        `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n  <key>Label</key><string>io.duoship.node</string>\n  <key>ProgramArguments</key><array>\n    <string>${process.execPath}</string>\n    <string>${entryBin}</string>\n    <string>node</string><string>start</string>\n    <string>--host</string><string>${bindHost}</string>\n    <string>--port</string><string>${port}</string>\n    <string>--adapter</string><string>${adapter}</string>\n    <string>--project-root</string><string>${projectRoot}</string>\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>StandardOutPath</key><string>${path.join(logsDir, "node.out.log")}</string>\n  <key>StandardErrorPath</key><string>${path.join(logsDir, "node.err.log")}</string>\n</dict></plist>\n`,
-        "utf8"
-      );
-      console.log(`Generated macOS LaunchAgent: ${plistPath}`);
-      console.log(`Activate with: launchctl load -w "${plistPath}"`);
+    writeNodeLauncher(getHomeStateDir(), [
+      ...(mode === "legacy" ? [] : ["--mode", mode]),
+      "--host", bindHost, "--port", String(port), "--adapter", adapter, "--project-root", projectRoot,
+      "--token-file", tokenFile,
+    ]);
+    if (peer) {
+      if (mode === "legacy" && bindHost === "0.0.0.0" && peerHost === "127.0.0.1") {
+        console.warn("No Tailscale or LAN address found. Replace the loopback address before sharing this snippet.");
+      }
+      const location = mode === "legacy" ? "peers" : "modes." + mode + ".peers";
+      console.log("\nPeer snippet for the controller's private mesh.json (" + location + "):");
+      console.log(JSON.stringify({ [nodeName]: peer }, null, 2));
+    } else if (relayPeer) {
+      console.log("Saved private relay peer settings. Run duoship node start --mode relay to connect.");
     }
-
-    if (bindHost === "0.0.0.0" && peerHost === "127.0.0.1") {
-      console.warn("No Tailscale or LAN address found. Replace the loopback address before sharing this snippet.");
-    }
-    console.log(`\nPeer snippet to add to other machines' ~/.duoship/mesh.json -> peers:`);
-    console.log(JSON.stringify({ [nodeName]: mesh.peers[nodeName] }, null, 2));
     return;
   }
 
   if (action === "start") {
-    const host = String(flags.host || "127.0.0.1");
-    const port = Number(flags.port || 4590);
-    const adapter = String(flags.adapter || "codex");
+    const fromMode = meshPeers(mesh, mode);
+    const saved = Object.hasOwn(fromMode, mesh.self) && fromMode[mesh.self]?.url;
+    const host = String(flags.host ?? (mode !== "legacy" && saved ? new URL(saved).hostname : "127.0.0.1"));
+    const boundPort = flags.port === undefined && mode !== "legacy" && saved ? Number(new URL(saved).port || 80) : port;
     const sandbox = String(flags.sandbox || "workspace-write");
-    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-      console.warn(
-        `[duoship-node] Security notice: listening on http://${host}:${port}. Use an encrypted overlay (Tailscale / EasyTier / ZeroTier / SSH tunnel) or HTTPS reverse proxy so Bearer tokens are never sent in plaintext over untrusted LANs.`
-      );
+    if (loopbackOnly && !isLoopback(host)) throw new Error("This connection mode requires a loopback node address.");
+    if (!isLoopback(host)) {
+      console.warn("[duoship-node] The node listens on a network interface. Use it on a trusted network and keep its token private.");
     }
+    const tokenFile = typeof flags["token-file"] === "string" ? flags["token-file"] : getNodeTokenPath();
+    const relayPeer = mode === "relay" ? relayPeerOptions() : null;
+    const nodeToken = relayPeer ? process.env.DUOSHIP_NODE_TOKEN?.trim() || ensureNodeToken(tokenFile) : undefined;
     const srv = createPeerNodeServer({
-      host,
-      port,
-      projectRoot,
-      defaultAdapter: adapter,
-      defaultSandbox: sandbox,
-      tokenFile: typeof flags["token-file"] === "string" ? flags["token-file"] : getNodeTokenPath(),
+      mode, host, port: boundPort, token: nodeToken, tokenFile, projectRoot, defaultAdapter: adapter, defaultSandbox: sandbox,
     });
     const addr = await srv.start();
-    console.log(`[duoship-node] Listening on http://${addr.host}:${addr.port} (adapter=${adapter}, sandbox=${sandbox}, projectRoot=${projectRoot})`);
+    console.log("[duoship-node] Listening on http://" + urlHost(addr.host) + ":" + addr.port +
+      " (adapter=" + adapter + ", sandbox=" + sandbox + ", projectRoot=" + projectRoot + ")");
+    if (relayPeer) {
+      let bridge;
+      try {
+        bridge = startPeerBridge({
+          ...relayPeer, nodeToken, target: "http://" + urlHost(addr.host) + ":" + addr.port,
+          onStatus: (status) => logBridgeStatus("duoship-peer", status),
+        });
+      } catch (error) {
+        await srv.stop();
+        throw error;
+      }
+      stopOnSignal(async () => {
+        await bridge.stop();
+        await srv.stop();
+        for (const { jobId, status } of srv.runner.list()) {
+          if (status === "queued" || status === "running") srv.runner.cancel(jobId);
+        }
+      });
+    }
     return;
   }
 
-  throw new Error(`Unknown node subcommand "${action || ""}". Use "init" or "start".`);
+  throw new Error('Use node init or node start.');
 }
 
-async function readRelayPassword(flags) {
-  const fromStdin = flags["password-stdin"];
-  if (fromStdin === undefined) return flags.password;
-  if (fromStdin !== true || flags.password !== undefined) {
-    throw new Error("Use either --password <pass> or --password-stdin.");
+function urlHost(host) {
+  return host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+}
+
+async function readSecretOption(flags, key, maxLength) {
+  const fromStdin = flags[key + "-stdin"];
+  if (fromStdin === undefined) return flags[key];
+  if (fromStdin !== true || flags[key] !== undefined) {
+    throw new Error("Use either --" + key + " <value> or --" + key + "-stdin.");
   }
 
-  let password = "";
+  let secret = "";
   process.stdin.setEncoding("utf8");
   for await (const chunk of process.stdin) {
     const end = chunk.indexOf("\n");
-    password += end === -1 ? chunk : chunk.slice(0, end);
-    if (end !== -1) return password.replace(/\r$/, "");
-    if (password.length > 1025) throw new Error("Password must be at most 1024 characters.");
+    secret += end === -1 ? chunk : chunk.slice(0, end);
+    if (secret.length > maxLength + 1) throw new Error("Credential is too long.");
+    if (end !== -1) return secret.replace(/\r$/, "");
   }
-  return password;
+  return secret;
 }
 
 async function main() {
@@ -489,8 +575,23 @@ async function main() {
 
   if (cmd === "relay") {
     const action = positionals[1];
+    if (action === "peer") {
+      const [, , operation, id, ...extra] = positionals;
+      if (operation === "list" && !id) {
+        console.log(JSON.stringify(listRelayPeers(), null, 2));
+        return;
+      }
+      if (!["add", "rotate", "remove"].includes(operation) || !id || extra.length ||
+          (operation === "remove" && (flags.token !== undefined || flags["token-stdin"] !== undefined))) {
+        throw new Error("Use relay peer add <id>, list, rotate <id>, or remove <id>.");
+      }
+      const token = await readSecretOption(flags, "token", 4096);
+      editRelayPeer(operation, id, { token, tags: asArray(flags.tags) });
+      console.log("Updated the private relay peer registry. Restart the relay to apply the change.");
+      return;
+    }
     if (action === "init" || action === "set-account") {
-      const password = await readRelayPassword(flags);
+      const password = await readSecretOption(flags, "password", 1024);
       const options = { username: flags.username, password };
       if (action === "init") {
         const file = initRelayConfig({ ...options, force: flags.force === true });
@@ -503,7 +604,7 @@ async function main() {
       }
       return;
     }
-    if (action !== "start") throw new Error("Use relay init, relay set-account or relay start.");
+    if (action !== "start") throw new Error("Use relay init, relay set-account, relay peer or relay start.");
     const options = relayOptions(flags);
     const relay = await startRelayServer(options);
     console.log(`[duoship-relay] Listening on port ${relay.port} at ${options.basePath || "/"}`);
@@ -516,6 +617,21 @@ async function main() {
     const bridge = launchBridge(bridgeOptions(flags));
     stopOnSignal(() => bridge.stop());
     return;
+  }
+
+  if (cmd === "mode") {
+    const [, action = "show", value, ...extra] = positionals;
+    if (action === "set" && !extra.length) {
+      const mode = validateConnectionMode(value);
+      updateMeshConfig((mesh) => { mesh.mode = mode; });
+      console.log(mode);
+      return;
+    }
+    if (action === "show" && value === undefined) {
+      console.log(connectionMode(loadMeshConfig()));
+      return;
+    }
+    throw new Error("Use mode show or mode set <local|lan|tailscale|relay>.");
   }
 
   if (cmd === "project") {
@@ -566,23 +682,29 @@ async function main() {
   }
 
   if (cmd === "ui") {
-    const host = String(flags.host || "127.0.0.1");
-    const port = Number(flags.port || 4600);
+    const host = String(flags.host || "127.0.0.1").replace(/^\[::1\]$/, "::1");
+    const port = Number(flags.port ?? 4600);
     const demo = Boolean(flags.demo);
     const token = typeof flags.token === "string" ? flags.token : "";
     const attach = flags.relay !== undefined || flags["relay-config"] !== undefined || flags["bridge-token"] !== undefined;
-    if (attach && !isLoopback(host)) throw new Error("A Workbench attached to a relay must listen on loopback.");
-    const options = attach ? bridgeOptions(flags, true) : null;
-    const srv = await startUiServer({ projectRoot, host, port, demo, token });
-    if (options) {
-      const targetHost = host === "::1" ? "[::1]" : host;
-      const bridge = launchBridge({ ...options, target: `http://${targetHost}:${srv.port}` });
-      stopOnSignal(async () => {
-        await bridge.stop();
-        await srv.stop();
-      });
+    const mode = attach ? "relay" : connectionMode(loadMeshConfig(), flags.mode);
+    let relayConfig;
+    if (mode === "relay") {
+      if (!isLoopback(host)) throw new Error("A Workbench in relay mode must listen on loopback.");
+      try {
+        relayConfig = bridgeOptions(flags, true);
+      } catch (error) {
+        if (attach) throw error;
+        console.warn("[duoship-ui] Configure relay-client.json and restart to connect to the relay.");
+      }
     }
-    console.log(`[duoship-ui] Workbench running at http://${srv.host}:${srv.port} (project: ${projectRoot}${demo ? ", DEMO mode" : ""})`);
+    const srv = await startUiServer({ projectRoot, host, port, demo, token, mode, relayConfig });
+    const bridge = relayConfig && launchBridge({ ...relayConfig, target: `http://${urlHost(host)}:${srv.port}` });
+    stopOnSignal(async () => {
+      await bridge?.stop();
+      await srv.stop();
+    });
+    console.log(`[duoship-ui] Workbench running at http://${urlHost(srv.host)}:${srv.port} (project: ${projectRoot}${demo ? ", DEMO mode" : ""})`);
     return;
   }
 
@@ -819,14 +941,18 @@ function launchBridge(options) {
   return startBridge({
     ...options,
     onStatus(status) {
-      const messages = {
-        connected: "Connected to relay",
-        reconnecting: "Relay unavailable. Retrying automatically",
-        replaced: "Another bridge took over. Restart this bridge to connect again",
-      };
-      console.log(`[duoship-bridge]${label} ${messages[status]}.`);
+      logBridgeStatus("duoship-bridge", status, label);
     },
   });
+}
+
+function logBridgeStatus(prefix, status, label = "") {
+  const messages = {
+    connected: "Connected to relay",
+    reconnecting: "Relay unavailable. Retrying automatically",
+    replaced: "Another instance took over. Restart this instance to connect again",
+  };
+  console.log(`[${prefix}]${label} ${messages[status]}.`);
 }
 
 function stopOnSignal(stop) {

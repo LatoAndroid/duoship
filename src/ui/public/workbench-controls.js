@@ -201,24 +201,30 @@ export function createWorkbenchControls(options) {
 
   async function renderNodesView() {
     let payload = state.nodes;
+    let failed = false;
     if (!state.demoMode) {
       try {
         payload = await apiJson("/api/nodes");
         state.nodes = payload;
       } catch {
-        payload = { self: "local", nodes: [] };
+        failed = true;
       }
     }
     const nodes = payload?.nodes || [];
     const grid = $("nodes-grid");
-
-    const singleBanner =
-      nodes.length <= 1
-        ? `<div class="panel" style="grid-column:1/-1;"><div class="muted">${escapeHtml(t("nodes.singleTip"))}</div></div>`
-        : "";
+    const mode = payload?.mode || state.connectionMode;
+    $("nodes-connection-mode").textContent = mode ? t(`nodes.mode.${mode}`) : "";
+    const transport = payload?.transport?.code;
+    const peers = nodes.filter((node) => !node.self);
+    const guidance = failed ? "nodes.loadError"
+      : transport === "relay_config" ? "nodes.relayConfig"
+      : transport === "relay_unreachable" ? "nodes.relayUnreachable"
+      : mode && !peers.length ? `nodes.empty.${mode}`
+      : mode && peers.some((peer) => !peer.online) ? `nodes.offline.${mode}`
+      : "";
 
     grid.innerHTML =
-      singleBanner +
+      (guidance ? `<div class="panel muted" style="grid-column:1/-1;" role="status">${escapeHtml(t(guidance))}</div>` : "") +
       nodes
         .map((n) => {
           const vmItems = (n.vms || [])
@@ -250,7 +256,6 @@ export function createWorkbenchControls(options) {
               <div class="mono muted">${escapeHtml(n.platform || "")}/${escapeHtml(n.arch || "")} · ${escapeHtml(modelLine)}</div>
               <div class="tags-row">${(n.tags || []).map((tg) => `<span class="tag">${escapeHtml(tg)}</span>`).join("")}</div>
               ${vmItems ? `<div class="vm-list">${vmItems}</div>` : ""}
-              ${n.error ? `<div class="muted" style="color:var(--fail)">${escapeHtml(n.error)}</div>` : ""}
             </div>
           `;
         })

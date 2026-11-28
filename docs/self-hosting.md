@@ -2,7 +2,7 @@
 
 [简体中文](self-hosting.zh-CN.md)
 
-Run a relay on your HTTPS server and a bridge on the computer that runs DuoShip. The bridge connects outbound, so the Workbench computer can stay behind NAT. Open the relay URL in a phone or desktop browser and sign in with your username and password.
+Relay mode connects the Workbench and remote QA devices through one HTTPS server. Each computer connects outbound and keeps DuoShip on loopback. Open the relay URL in a phone or desktop browser and sign in with your username and password. For single-computer use, direct LAN, or Tailscale, see [connection modes](configuration.md).
 
 ## Start the relay
 
@@ -52,10 +52,11 @@ For systemd, install the [example unit](../deploy/duoship-relay.service) and adj
 In the project directory, run:
 
 ```sh
-duoship ui --relay-config
+duoship ui --mode relay
 ```
 
-You can also specify the URL with `duoship ui --relay https://your-server.example.com/duoship/`. That command can read the bridge token from the private client config or `DUOSHIP_BRIDGE_TOKEN`. The Workbench remains available locally on its usual loopback port.
+You can also select a config file with `duoship ui --relay-config [<file>]` or specify the URL with `duoship ui --relay https://your-server.example.com/duoship/`. The Workbench remains available locally on its usual loopback port.
+Run `duoship mode set relay` on the controller to use the relay for its MCP and CLI commands as well. Both use the default `relay-client.json` or the relay URL and bridge token environment variables.
 
 If the Workbench is already running, attach it with:
 
@@ -66,6 +67,31 @@ duoship bridge start --target http://127.0.0.1:4600
 Set `--target` to match the existing Workbench port. The standalone bridge defaults to port `4610`. Each relay serves one active bridge. The latest new bridge replaces the current one. The bridge reconnects automatically after interrupted connections.
 
 Open your HTTPS URL, sign in and use **Sign out** when finished. The account grants full Workbench access, including operations that write to the host. Sessions expire after 12 hours or on relay restart. Keep credentials out of Git and URLs.
+
+## Connect a peer device
+
+1. On the relay server, register a unique device ID. Restart the relay to load the updated registry.
+
+   ```sh
+   duoship relay peer add qa-win --tags windows,qa
+   duoship relay peer list
+   ```
+
+   The generated token lives at `peers.qa-win.peerToken` in the private `relay-server.json`. Transfer it to that device through a password manager or private file. With Docker Compose, run these commands through `docker compose -f deploy/docker-compose.yml run --rm relay peer ...` and restart the relay service.
+
+2. On the device, import its token from a private file and use the same relay URL as the Workbench. Initialization saves the connection settings in `~/.duoship/relay-peer.json` with mode `0600` on Unix and creates a startup launcher. Start the node in a logged-in desktop session for GUI testing.
+
+   ```sh
+   duoship node init --mode relay --relay https://your-server.example.com/duoship/ \
+     --peer-id qa-win --peer-token-stdin --project-root /path/to/project < /path/to/private-peer-token
+   duoship node start --mode relay --project-root /path/to/project
+   ```
+
+3. Open **Devices** in the Workbench. The device appears online after connecting. Use its ID to dispatch jobs and pull QA evidence or captures. The peer reconnects automatically. Starting a second instance with the same ID and credential takes over that device’s connection.
+
+Each device uses its own peer token. The Workbench uses `bridgeToken`, and browsers sign in with the account. Use `duoship relay peer remove qa-win` to revoke a device or `duoship relay peer rotate qa-win` to change its token, then restart the relay. After rotation, rerun peer initialization with the new token and restart the peer. To provide a specific token when adding or rotating a device, use `--token-stdin`.
+
+The relay streams QA files up to 25 MiB each and capture files up to 100 MiB each, with a 256 MiB capture total. Both root and subpath mounts use the same HTTP streaming proxy settings.
 
 ## Change the sign-in details
 
@@ -88,4 +114,4 @@ CLI arguments take precedence over environment variables, then the private confi
 - The relay also reads `DUOSHIP_RELAY_HOST`, `DUOSHIP_RELAY_PORT`, `DUOSHIP_BASE_PATH` and `DUOSHIP_TRUST_PROXY`. The matching file settings are `host`, `port`, `basePath` and `trustProxy`.
 - The bridge accepts `--relay`, `--bridge-token`, `--target` and `--name`. It also reads `DUOSHIP_RELAY_URL` and `DUOSHIP_BRIDGE_TOKEN`. The client config accepts `relay`, `bridgeToken`, `target` and `name`. Prefer private files over token flags, which can appear in shell history and process listings.
 - Open `https://your-server.example.com/duoship/healthz` (or `/healthz` at the root) to check whether the bridge is connected. If it shows `bridgeConnected: false`, check that the host is awake and that the bridge URL, base path and token match the relay. If live updates stall while connected, check proxy buffering and timeouts.
-- API clients can send `{ "username": "…", "password": "…" }` as JSON to `POST /auth/login` under the relay's base path. Keep the returned `duoship_session` cookie and send it on subsequent requests. The bridge token is only for `/_bridge/**`.
+- API clients can send `{ "username": "…", "password": "…" }` as JSON to `POST /auth/login` under the relay's base path. Keep the returned `duoship_session` cookie and send it on subsequent requests. The bridge token authorizes `/_bridge/**`. Each peer token authorizes the matching `/_peer/<id>/**`.

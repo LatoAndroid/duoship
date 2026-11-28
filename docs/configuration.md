@@ -67,29 +67,41 @@ DuoShip is intentionally file-driven so both humans and AI agents can inspect or
 - **`suites`**: point to concise Markdown case cards in `.duoship/qa-cases/*.md`.
 - **`routingRules`**: map changed file path patterns to recommended QA levels (`L0`, `L1`, `L2`, `L3`), targets, and suites.
 
-## 3. Symmetric Peer Mesh (`~/.duoship/mesh.json`)
+## 3. Connection Modes (`~/.duoship/mesh.json`)
 
-Stored strictly in your home directory (`chmod 600`), never committed to Git:
+Run `duoship mode show` to see the active mode and `duoship mode set <mode>` to save a choice. Restart the Workbench after switching. For one run, `duoship ui --mode <mode>` takes precedence over `DUOSHIP_CONNECTION_MODE`, which takes precedence over the file. `duoship ui --relay <url>` and `duoship ui --relay-config [<file>]` select relay mode.
+
+| Mode | How devices connect |
+| --- | --- |
+| `local` | Run jobs and QA on this computer. |
+| `lan` | Connect directly to devices on a trusted LAN. The controller uses `modes.lan.peers`. |
+| `tailscale` | Connect directly to devices on the same Tailscale network. The controller uses `modes.tailscale.peers`. For a private browser link, run `tailscale serve --bg http://127.0.0.1:4600` on the controller. |
+| `relay` | Connect the Workbench and peers outbound to your HTTPS server. The relay registry supplies the peer list. See the [self-hosting setup](self-hosting.md). |
+
+For a direct connection, run `duoship node init --mode lan --name qa-laptop` or `duoship node init --mode tailscale --name qa-laptop` on the peer. LAN detection uses IPv4 in `10/8`, `172.16/12` or `192.168/16`. Tailscale detection uses IPv4 in `100.64/10`. Initialization reports an error when the selected network has no matching address. Use `--bind-host <ip>` to set an address explicitly. Run `duoship node start --mode <mode>` in the peer’s project folder, or use the generated startup script.
+
+Add the peer entry under its mode on the controller. Keep `mesh.json` private (mode `0600` on Unix) and exchange entries through a private channel. Switching modes preserves saved entries.
 
 ```json
 {
   "self": "dev-mac",
-  "peers": {
-    "dev-mac": {
-      "url": "http://100.x.x.1:4590",
-      "token": "<64-char-random-token>",
-      "defaultAdapter": "codex",
-      "tags": ["macos", "arm64", "utm"]
+  "mode": "lan",
+  "modes": {
+    "lan": {
+      "peers": {
+        "qa-laptop": { "url": "http://192.168.1.40:4590", "token": "<node token>", "tags": ["qa"] }
+      }
     },
-    "qa-win": {
-      "url": "http://100.x.x.2:4590",
-      "token": "<64-char-random-token>",
-      "defaultAdapter": "codex",
-      "tags": ["windows", "x64", "desktop"]
+    "tailscale": {
+      "peers": {
+        "qa-laptop": { "url": "http://100.64.1.40:4590", "token": "<node token>", "tags": ["qa"] }
+      }
     }
   }
 }
 ```
+
+Existing configurations with top-level `peers` stay in legacy mode until you save a mode or apply an override. Legacy `node init --bind-host 0.0.0.0` still prefers a Tailscale-range address, then a LAN address. To migrate, copy each peer entry to the matching mode and select that mode.
 
 ## 4. Project Folders and Artifact Tasks
 
@@ -140,6 +152,6 @@ On the peer, produce and register files for the same task ID and run the Peer No
 duoship deliverables pull --peer <peer> --task <id>
 ```
 
-The command and `duoship_capture_pull` authenticate with the configured peer token, validate the manifest and declared files, and install the capture in the controller's artifact folder. The limits are 1 MiB for the manifest, 100 MiB per file, and 256 MiB per capture. Review the installed manifest before shipping. Capture runs independently of the Git QA branch workflow.
+The command and `duoship_capture_pull` use the active connection mode, verify the manifest and declared files, and install the capture in the controller's artifact folder. The limits are 1 MiB for the manifest, 100 MiB per file, and 256 MiB per capture. Review the installed manifest before shipping. Capture runs independently of the Git QA branch workflow.
 
-When `duoship node init --bind-host 0.0.0.0` configures a peer, the printed snippet prefers a Tailscale-range IPv4 address, then a LAN address. If only loopback is available, replace it with the peer's reachable address before sharing the snippet.
+QA evidence streams over the same connection with a limit of 25 MiB per file.

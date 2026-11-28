@@ -72,7 +72,7 @@ Switch between local or remote test devices in place, drag the **16:10 Before/Af
 - **Simple View + Developer Mode**: ordinary users see plain-language progress and visual evidence; toggling **Dev** reveals real multi-repo Git diffs, commit hashes, worktree status, and ready-to-paste prompts.
 - **Auto-Saving Model Pill**: Codex tracks your `~/.codex/config.toml` latest default model automatically (`xhigh` coding / `high` QA), with instant auto-saving overrides from the topbar pill or `duoship models set`.
 - **Single-Repo & Polyrepo Git Worktree Engine**: isolates target repos on short-lived `task/<id>` branches, symlinks untouched sibling repos with HEAD drift detection, enforces Review-First commit-bound landing, and protects trunk/release branches.
-- **Optional Symmetric Peer Mesh**: works out of the box on one laptop; add Windows, macOS, or Linux peers anytime over LAN or Tailscale—every machine runs the same binary and can act as Controller or FIFO-locked QA Worker.
+- **Optional Symmetric Peer Mesh**: works out of the box on one laptop; add Windows, macOS, or Linux peers anytime over LAN, Tailscale, or a self-hosted HTTPS relay—every machine runs the same binary and can act as Controller or FIFO-locked QA Worker.
 
 ---
 
@@ -101,7 +101,7 @@ flowchart TB
         ExecA["Codex CLI (Coding Executor & Local Playwright QA)"]
     end
 
-    subgraph PeerB["Optional Remote Peer(s) (LAN / Tailscale / SSH)"]
+    subgraph PeerB["Optional Remote Peer(s) (LAN / Tailscale / Relay)"]
         NodeB["DuoShip Peer Node Daemon (Bearer Token + FIFO Queue Lock)"]
         ExecB["Codex CLI + Real Host / VMs (macOS · Windows · Linux)"]
     end
@@ -135,28 +135,14 @@ Install https://github.com/LatoAndroid/duoship.git on my computer, follow its du
 
 Click the local link it gives you (`http://127.0.0.1:4600`) and you're ready to go. **If you only use one computer, you're already done.**
 
-### 2. Connect a Second Computer (Mac Mini, Windows PC, or Linux Machine)
+### 2. Choose How to Connect Your Devices
 
-When two computers are in different places (not on the same Wi-Fi), they cannot see each other by default. Connecting them works just like signing into the same cloud drive:
+- **Local** (`local`) runs jobs and QA on this computer.
+- **Direct LAN** (`lan`) connects devices on the same trusted local network.
+- **Tailscale** (`tailscale`) connects devices in the same private Tailscale network. Use Tailscale Serve for a private browser link.
+- **Self-hosted relay** (`relay`) connects the Workbench and QA devices outbound to your own HTTPS server. Sign in to the Workbench from a phone or computer using its browser account.
 
-1. **Install free Tailscale on both computers** (`https://tailscale.com/download` or your OS App Store) and sign in with the **same account** (Apple, Google, or GitHub).
-2. **Ask your main computer's Antigravity to pair**:
-   ```text
-   Help me connect my second computer to DuoShip and give me a short message I can paste to the AI on that computer.
-   ```
-3. **Pair your devices**: paste that message to the AI on your second computer. Exchange the pairing files between your devices using a private transfer such as Tailscale Taildrop. Keep the files out of the chat. Open **Devices** to confirm the second computer shows up **Online**.
-
-### 3. Get One Unified Link for Your Phone & All Computers
-
-Want one fixed bookmark to check progress, drag comparison sliders, and click **Approve & Ship** from your phone or any computer? Tell your main computer's Antigravity:
-
-```text
-Create a single private link for my DuoShip workbench that only my own devices can open from my phone or other computers.
-```
-
-It sets up a private encrypted link (accessible only to devices signed into your Tailscale account) so you can manage every task and paired machine from one URL.
-
-If you have your own HTTPS server, you can host the DuoShip relay and sign in to the Workbench from any browser with a username and password. The setup guide covers Docker, systemd, Nginx and Caddy for both root and subpath deployments. [Self-hosting guide](docs/self-hosting.md)
+Use `duoship mode show` to check your mode and `duoship mode set <mode>` to save a choice. Open **Devices** to confirm your peer is online. For commands and credential setup, see the [configuration guide](docs/configuration.md) and [self-hosting guide](docs/self-hosting.md).
 
 <details>
 <summary><strong>Developer Reference: Manual CLI & Zero-Config Demo</strong></summary>
@@ -181,16 +167,19 @@ node /path/to/duoship/bin/duoship.mjs init --executor codex
 node /path/to/duoship/bin/duoship.mjs ui --port 4600
 ```
 
-#### Manual Peer Node & Private HTTPS Serve
+#### Manual Peer Setup
 
 ```bash
-# On the second machine (run inside a logged-in desktop session for GUI testing)
-node /path/to/duoship/bin/duoship.mjs node init --name qa-peer --bind-host 0.0.0.0 --port 4590 --tags macos,qa
-node /path/to/duoship/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root /path/to/your-project
+# On the QA device, from its project directory
+duoship node init --mode lan --name qa-peer --tags macos,qa
+duoship node start --mode lan
 
-# On the main machine: private HTTPS link visible only to your Tailscale account (never use public funnel)
-tailscale serve --bg http://127.0.0.1:4600
+# On the controller, save the peer entry under modes.lan.peers before starting
+duoship mode set lan
+duoship ui
 ```
+
+For Tailscale, use `tailscale` in place of `lan` and save the entry under `modes.tailscale.peers`. For relay mode, register a dedicated credential for each device and start the Workbench and nodes as described in the [self-hosting guide](docs/self-hosting.md).
 
 </details>
 

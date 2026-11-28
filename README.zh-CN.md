@@ -101,7 +101,7 @@ flowchart TB
         ExecA["Codex CLI（编码执行与本机 Playwright 实机验收）"]
     end
 
-    subgraph PeerB["可选远端对等节点（局域网 / Tailscale / SSH）"]
+    subgraph PeerB["可选远端对等节点（局域网 / Tailscale / 中继）"]
         NodeB["DuoShip 节点守护进程（Bearer Token + 单机 FIFO 队列锁）"]
         ExecB["Codex CLI + 真机 / 虚拟机（macOS · Windows · Linux）"]
     end
@@ -135,28 +135,14 @@ flowchart TB
 
 等它回复你一个本地网页地址（例如 `http://127.0.0.1:4600`），点开就能直接用了。**如果只有一台电脑，到这里就全部完成了。**
 
-### 2. 想连接第 2 台电脑（比如家里的 Mac Mini 或 Windows 台式机）
+### 2. 选择设备连接方式
 
-两台电脑在不同地方（不在同一个 Wi-Fi）时，它们默认互相找不到对方。只需要像登录同一个云盘一样做一次“设备登录”：
+- **本机**（`local`）在当前电脑执行任务和验收。
+- **局域网直连**（`lan`）连接同一可信局域网里的电脑。
+- **Tailscale**（`tailscale`）连接同一私有 Tailscale 网络里的设备，可用 Tailscale Serve 生成私有浏览器链接。
+- **自托管中继**（`relay`）让工作台和验收设备主动连接自己的 HTTPS 服务器。手机或电脑可以用浏览器账号登录工作台。
 
-1. **两台电脑都装免费版 Tailscale**（官网 `https://tailscale.com/download` 或应用商店直接搜 `Tailscale`），用**同一个账号**（Apple / Google / GitHub 任选）点一下登录。
-2. **让主力电脑生成接入话术**：对主力电脑的 Antigravity 说：
-   ```text
-   帮我连接我的另一台电脑到 DuoShip，请给我一段可以直接复制发给那台电脑 AI 的话。
-   ```
-3. **配对设备**：把主力电脑生成的指令发给另一台电脑的 AI。两台设备用 Tailscale Taildrop 等私密方式交换配对文件，配对文件不要发到聊天里。在工作台的「**测试设备**」页确认新电脑显示在线。
-
-### 3. 生成一个“统一入口链接”（手机、平板、所有电脑点同一个地址）
-
-想在手机上或另一台电脑上随时看进度、拖对比图、点「确认上线」？对主力电脑的 Antigravity 说：
-
-```text
-帮我给 DuoShip 工作台生成一个只有我自己的设备能打开的统一链接，方便我在手机和其他电脑上随时打开。
-```
-
-它会自动帮你配好一个专属加密网址，在手机（装好 Tailscale 登同一个号）和其他电脑的浏览器里收藏这一个链接，就能随时管理所有设备上的任务。
-
-如果已有自己的 HTTPS 服务器，可以自托管 DuoShip 中继，在手机或电脑浏览器用账号和密码登录工作台。指南提供 Docker、systemd、Nginx 和 Caddy 示例，支持根路径和子路径。[自托管指南](docs/self-hosting.zh-CN.md)
+用 `duoship mode show` 查看当前方式，或用 `duoship mode set <模式>` 保存选择。打开「测试设备」可确认节点是否在线。配置命令和凭据设置见[配置指南](docs/configuration.zh-CN.md)和[自托管指南](docs/self-hosting.zh-CN.md)。
 
 <details>
 <summary><strong>开发者参考：命令行手动安装与免配置 Demo 预览</strong></summary>
@@ -181,16 +167,19 @@ node /path/to/duoship/bin/duoship.mjs init --executor codex
 node /path/to/duoship/bin/duoship.mjs ui --port 4600
 ```
 
-#### 手动启动远端节点与统一私有 HTTPS 链接
+#### 手动接入设备
 
 ```bash
-# 在第二台电脑运行（测桌面应用时请在已登录桌面会话运行）
-node /path/to/duoship/bin/duoship.mjs node init --name qa-peer --bind-host 0.0.0.0 --port 4590 --tags macos,qa
-node /path/to/duoship/bin/duoship.mjs node start --host 0.0.0.0 --port 4590 --project-root /path/to/your-project
+# 在验收电脑的项目目录运行
+duoship node init --mode lan --name qa-peer --tags macos,qa
+duoship node start --mode lan
 
-# 在主力电脑通过 Tailscale Serve 暴露仅本人设备可见的私有 HTTPS 入口（切勿使用 funnel）
-tailscale serve --bg http://127.0.0.1:4600
+# 在主控机把设备条目保存到 modes.lan.peers 后启动
+duoship mode set lan
+duoship ui
 ```
+
+使用 Tailscale 时，把命令中的 `lan` 换成 `tailscale`，并把配置保存到 `modes.tailscale.peers`。使用中继时，为每台设备注册独立凭据，再按[自托管指南](docs/self-hosting.zh-CN.md)启动工作台和节点。
 
 </details>
 

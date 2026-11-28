@@ -13,6 +13,10 @@ import os from "node:os";
 import path from "node:path";
 
 export const DUOSHIP_DIRNAME = ".duoship";
+export const DEFAULT_SENSITIVE_PATTERNS = [
+  "auth-state.json", ".env", "node-token", "mesh.json",
+  "relay-server.json", "relay-client.json", "relay-peer.json",
+];
 
 export const AGENT_ROLES = ["orchestrator", "executor", "reviewer", "qaRunner"];
 export const REASONING_EFFORTS = ["", "low", "medium", "high", "xhigh"];
@@ -195,13 +199,22 @@ export function ensurePrivateDir(dirPath) {
 
 export function writePrivateFile(filePath, content) {
   ensurePrivateDir(path.dirname(filePath));
-  fs.writeFileSync(filePath, content, "utf8");
-  if (process.platform !== "win32") {
-    try {
-      fs.chmodSync(filePath, 0o600);
-    } catch {
-      // ignore
-    }
+  const temp = path.join(path.dirname(filePath), `.${randomUUID()}.tmp`);
+  try {
+    writePrivateTemp(temp, content);
+    fs.renameSync(temp, filePath);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function writePrivateTemp(filePath, content) {
+  const fd = fs.openSync(filePath, "wx", 0o600);
+  try {
+    if (process.platform !== "win32") fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -414,14 +427,7 @@ export function loadProjectConfig(projectRoot) {
         ? [{ id: fallbackName, path: ".", aliases: ["root", "app"] }]
         : [],
       sharedLinks: [],
-      sensitivePatterns: [
-        "auth-state.json",
-        ".env",
-        "node-token",
-        "mesh.json",
-        "id_rsa",
-        "id_ed25519",
-      ],
+      sensitivePatterns: [...DEFAULT_SENSITIVE_PATTERNS, "id_rsa", "id_ed25519"],
       _loadedFrom: null,
     };
   }
@@ -469,7 +475,7 @@ export function loadProjectConfig(projectRoot) {
     sharedLinks: Array.isArray(raw.sharedLinks) ? raw.sharedLinks : [],
     sensitivePatterns: Array.isArray(raw.sensitivePatterns)
       ? raw.sensitivePatterns
-      : ["auth-state.json", ".env", "node-token", "mesh.json"],
+      : DEFAULT_SENSITIVE_PATTERNS,
     _loadedFrom: cfgPath,
   };
 }
@@ -601,27 +607,49 @@ export function loadQaMatrixConfig(projectRoot) {
   };
 }
 
+const CONNECTION_MODES = ["local", "lan", "tailscale", "relay"];
+
+export function validateConnectionMode(mode) {
+  if (!CONNECTION_MODES.includes(mode)) {
+    throw new Error("Connection mode must be local, lan, tailscale, or relay.");
+  }
+  return mode;
+}
+
+export function connectionMode(mesh, override) {
+  const mode = override ?? process.env.DUOSHIP_CONNECTION_MODE ?? mesh.mode;
+  return mode === undefined ? "legacy" : validateConnectionMode(mode);
+}
+
+export function meshPeers(mesh, mode) {
+  if (mode === "local" || mode === "relay") return {};
+  const peers = mode === "legacy" ? mesh.peers : mesh.modes?.[mode]?.peers;
+  return peers && typeof peers === "object" && !Array.isArray(peers) ? peers : {};
+}
+
 export function loadMeshConfig() {
   const meshPath = getMeshConfigPath();
-  const raw = readJsonIfExists(meshPath, null);
-  if (!raw) {
-    return {
-      self: os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-      peers: {},
-      _loadedFrom: null,
-    };
+  let raw;
+  try {
+    raw = readJsonIfExists(meshPath, null);
+  } catch {
+    throw new Error(`Could not read the mesh configuration at ${meshPath}. Check the file and its JSON syntax.`);
+  }
+  if (raw !== null && (typeof raw !== "object" || Array.isArray(raw))) {
+    throw new Error("Mesh configuration must be a JSON object.");
   }
   return {
-    self: raw.self || os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-    peers: raw.peers && typeof raw.peers === "object" ? raw.peers : {},
-    _loadedFrom: meshPath,
+    ...raw,
+    self: raw?.self || os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+    _loadedFrom: raw ? meshPath : null,
   };
 }
 
-export function saveMeshConfig(mesh) {
-  const clean = {
-    self: mesh.self,
-    peers: mesh.peers || {},
-  };
-  writePrivateFile(getMeshConfigPath(), JSON.stringify(clean, null, 2) + "\n");
+export function updateMeshConfig(update) {
+  const file = getMeshConfigPath();
+  return withDirectoryLock(path.dirname(file), "mesh", () => {
+    const { _loadedFrom, ...mesh } = loadMeshConfig();
+    update(mesh);
+    writePrivateFile(file, JSON.stringify(mesh, null, 2) + "\n");
+  });
 }

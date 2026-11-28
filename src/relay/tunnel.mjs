@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { validateHeaderName, validateHeaderValue } from "node:http";
 import { pipeline } from "node:stream/promises";
+import { limitBytes } from "../mesh/file-transfer.mjs";
 import {
   BodyLimitError, HEARTBEAT_MS, IDLE_TIMEOUT_MS, TUNNEL_ID, readBody, requestHeaders, responseHeaders,
 } from "./protocol.mjs";
@@ -24,9 +25,10 @@ function decodeResponse(value) {
   return { status, headers };
 }
 
-export function createTunnel({ sendJson, offline }) {
+export function createTunnel({ sendJson, offline, label = "Workbench" }) {
   let active = null;
   let owner;
+  const replaced = new Set();
   const pending = new Map();
 
   function remove(job, cancel) {
@@ -50,7 +52,7 @@ export function createTunnel({ sendJson, offline }) {
       req.resume();
     }
     if (status === 503) return offline(req, res, pathname);
-    const errors = { 413: "Payload too large", 504: "Workbench did not respond", 502: "Workbench response failed" };
+    const errors = { 413: "Payload too large", 504: `${label} did not respond`, 502: `${label} response failed` };
     return sendJson(res, status, { error: errors[status] });
   }
 
@@ -71,10 +73,15 @@ export function createTunnel({ sendJson, offline }) {
   function connect(req, res) {
     const instance = req.headers["x-duoship-bridge-instance"];
     if (!TUNNEL_ID.test(instance)) return sendJson(res, 400, { error: "Invalid bridge instance" });
-    if (owner && owner !== instance && req.headers["x-duoship-bridge-resume"] === "1") {
+    if (replaced.has(instance) || (owner && owner !== instance && req.headers["x-duoship-bridge-resume"] === "1")) {
       return sendJson(res, 409, { error: "Bridge was replaced" });
     }
     if (active) disconnect(active);
+    if (owner && owner !== instance) {
+      // 旧实例即使漏收首次 ready，也不能再次夺回已接管的连接。
+      if (replaced.size >= MAX_PENDING) replaced.delete(replaced.values().next().value);
+      replaced.add(owner);
+    }
     // 控制流可重建，进程身份保持稳定，即使上一次握手响应丢失。
     owner = instance;
     const bridge = { id: randomUUID(), res, lastHeartbeat: Date.now() };
@@ -98,8 +105,8 @@ export function createTunnel({ sendJson, offline }) {
   }
 
   async function handle(req, res, pathname) {
-    if (req.method === "GET" && pathname === "/_bridge/connect") return connect(req, res);
-    const [, , session, requestId, operation, extra] = pathname.split("/");
+    if (req.method === "GET" && pathname === "/connect") return connect(req, res);
+    const [, session, requestId, operation, extra] = pathname.split("/");
     if (extra !== undefined) return sendJson(res, 404, { error: "Unknown bridge operation" });
     if (!active || active.id !== session) return sendJson(res, 404, { error: "Bridge session ended" });
     if (req.method === "POST" && requestId === "ping" && operation === undefined) {
@@ -126,6 +133,13 @@ export function createTunnel({ sendJson, offline }) {
       fail(job, 502);
       return sendJson(res, 400, { error: "Invalid response metadata" });
     }
+    const limit = job.responseLimit;
+    if (limit !== undefined && Number(upstream.headers["content-length"]) > limit) {
+      fail(job, 413);
+      req.resume();
+      res.setHeader("Connection", "close");
+      return sendJson(res, 413, { error: "Payload too large" });
+    }
     job.upload = req;
     clearTimeout(job.timer);
     job.res.setTimeout(RELAY_SOCKET_TIMEOUT_MS);
@@ -135,20 +149,22 @@ export function createTunnel({ sendJson, offline }) {
       upstream.headers["x-accel-buffering"] = "no";
       if (job.session) job.timer = setTimeout(() => fail(job, 502), Math.max(0, job.session.expires - Date.now()));
     }
+    if (limit !== undefined) upstream.headers["x-accel-buffering"] = "no";
     job.res.writeHead(upstream.status, upstream.headers);
     try {
-      await pipeline(req, job.res);
+      if (limit === undefined) await pipeline(req, job.res);
+      else await pipeline(req, limitBytes(limit, "Peer file exceeds byte limit"), job.res);
       acknowledge(res);
     } catch {
       res.destroy();
     }
   }
 
-  async function forward(req, res, url, pathname, session) {
+  async function forward(req, res, url, pathname, { session, responseLimit } = {}) {
     if (!active) return offline(req, res, pathname);
-    if (pending.size >= MAX_PENDING) return sendJson(res, 503, { error: "Workbench is busy. Try again shortly." });
+    if (pending.size >= MAX_PENDING) return sendJson(res, 503, { error: `${label} is busy. Try again shortly.` });
 
-    const job = { id: randomUUID(), bridge: active, req, res, pathname, session, dispatched: false };
+    const job = { id: randomUUID(), bridge: active, req, res, pathname, session, responseLimit, dispatched: false };
     pending.set(job.id, job);
     res.once("close", () => remove(job, !res.writableFinished));
     // 等待上游响应头时，由请求计时器先返回 504，避免连接空闲超时提前关闭。

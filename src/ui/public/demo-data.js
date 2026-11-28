@@ -492,6 +492,7 @@ export function createDemoBundle() {
 
   const nodes = {
     self: "dev-mac",
+    mode: "lan",
     nodes: [
       { id: "dev-mac", self: true, online: true, platform: "darwin", arch: "arm64", busy: false, queueLength: 0, defaultAdapter: "codex", defaultModel: "gpt-5.4", tags: ["controller", "macos", "arm64", "utm"], vms: ["UTM: Ubuntu-24.04-ARM"] },
       { id: "qa-win", self: false, online: true, platform: "win32", arch: "x64", busy: false, queueLength: 0, defaultAdapter: "codex", defaultModel: "gpt-5.4", tags: ["peer", "windows", "x64", "desktop"], vms: [] },

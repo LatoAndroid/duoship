@@ -2,7 +2,7 @@
 
 [English](self-hosting.md)
 
-在自己的 HTTPS 服务器上运行中继，在工作台电脑上运行桥接。桥接主动向外连接，工作台电脑可以留在家用或办公网络内，无需开放入站端口。手机和电脑用浏览器打开中继地址，用账号和密码登录。
+中继模式通过同一个 HTTPS 服务器连接工作台和远程验收设备。每台电脑主动向外连接，DuoShip 在电脑上只监听回环地址。在手机或电脑的浏览器打开中继地址，用账号和密码登录。单机、局域网直连和 Tailscale 的设置见[连接方式](configuration.zh-CN.md)。
 
 ## 启动中继
 
@@ -52,10 +52,11 @@ Compose 将私密配置保存在命名卷中，只在宿主机回环地址映射
 在项目目录运行：
 
 ```sh
-duoship ui --relay-config
+duoship ui --mode relay
 ```
 
-也可以用 `duoship ui --relay https://your-server.example.com/duoship/` 指定中继地址。这个命令可从私密客户端配置或 `DUOSHIP_BRIDGE_TOKEN` 读取桥接令牌。本机仍可用原有回环地址访问工作台。
+也可以用 `duoship ui --relay-config [<文件>]` 选择配置文件，或用 `duoship ui --relay https://your-server.example.com/duoship/` 指定中继地址。本机仍可用原有回环地址访问工作台。
+在主控机运行 `duoship mode set relay` 后，MCP 和命令行也会使用中继。它们读取默认的 `relay-client.json`，也可以通过环境变量指定中继地址和桥接令牌。
 
 若工作台已经在运行，单独启动桥接：
 
@@ -66,6 +67,31 @@ duoship bridge start --target http://127.0.0.1:4600
 将 `--target` 改成实际工作台端口。独立桥接默认连接 `4610`。一个中继同时服务一条桥接，新启动的桥接会替换当前连接。连接中断后，桥接会自动重连。
 
 在浏览器打开 HTTPS 地址并登录，使用完毕后可点「退出登录」。账号拥有完整工作台权限，包括写入工作台电脑的操作。会话在 12 小时后或中继重启时失效。请将凭据文件放在 Git 仓库外，避免把凭据写进 URL。
+
+## 接入验收设备
+
+1. 在中继服务器注册一个唯一的设备 ID，然后重启中继以加载设备列表。
+
+   ```sh
+   duoship relay peer add qa-win --tags windows,qa
+   duoship relay peer list
+   ```
+
+   新令牌在私密配置 `relay-server.json` 的 `peers.qa-win.peerToken` 下。通过密码管理器或私密文件把它传给对应设备。使用 Docker Compose 时，通过 `docker compose -f deploy/docker-compose.yml run --rm relay peer ...` 执行这些命令，然后重启中继服务。
+
+2. 在设备上从私密文件导入令牌，使用与工作台相同的中继地址。初始化会将连接设置写入 `~/.duoship/relay-peer.json`（Unix 权限为 `0600`），并生成启动脚本。验收桌面应用时，请在已登录的桌面会话中启动节点。
+
+   ```sh
+   duoship node init --mode relay --relay https://your-server.example.com/duoship/ \
+     --peer-id qa-win --peer-token-stdin --project-root /path/to/project < /path/to/private-peer-token
+   duoship node start --mode relay --project-root /path/to/project
+   ```
+
+3. 打开工作台的「测试设备」。连接成功后，设备会显示在线。按设备 ID 派发任务、拉取 QA 证据和内容产物。断线后节点会自动重连。用同一设备 ID 和令牌启动的新实例会接管连接。
+
+每台设备使用独立令牌。浏览器登录使用账号和密码，工作台电脑使用 `bridgeToken`。使用 `duoship relay peer remove qa-win` 移除设备，或用 `duoship relay peer rotate qa-win` 更换令牌，然后重启中继。轮换后，在设备上重新导入新令牌并重启节点。注册或轮换时也可用 `--token-stdin` 指定令牌。
+
+QA 证据以流式传输，单文件上限 25 MiB。内容产物单文件上限 100 MiB，单次拉取总量上限 256 MiB。根路径和子路径部署共用同一套 HTTP 流式代理设置。
 
 ## 更换登录账号或密码
 
@@ -88,4 +114,4 @@ duoship relay set-account --username admin --password-stdin < /path/to/private-p
 - 中继还读取 `DUOSHIP_RELAY_HOST`、`DUOSHIP_RELAY_PORT`、`DUOSHIP_BASE_PATH` 和 `DUOSHIP_TRUST_PROXY`。对应的文件字段为 `host`、`port`、`basePath` 和 `trustProxy`。
 - 桥接接受 `--relay`、`--bridge-token`、`--target`、`--name`，也读取 `DUOSHIP_RELAY_URL` 和 `DUOSHIP_BRIDGE_TOKEN`。客户端配置接受 `relay`、`bridgeToken`、`target` 和 `name`。优先使用私密配置文件，命令行令牌可能出现在历史记录或进程列表里。
 - 打开 `https://your-server.example.com/duoship/healthz`（根路径部署时用 `/healthz`）查看桥接状态。如果显示 `bridgeConnected: false`，确认工作台电脑保持唤醒，并核对桥接的地址、子路径和令牌。如果已连接但界面不实时刷新，检查代理的缓冲和超时。
-- API 客户端可向中继挂载路径下的 `POST /auth/login` 发送 JSON `{ "username": "…", "password": "…" }`，保存返回的 `duoship_session` Cookie 并在后续请求中携带。桥接令牌仅用于 `/_bridge/**`。
+- API 客户端可向中继挂载路径下的 `POST /auth/login` 发送 JSON `{ "username": "…", "password": "…" }`，保存返回的 `duoship_session` Cookie 并在后续请求中携带。桥接令牌用于 `/_bridge/**`，节点令牌用于对应设备的 `/_peer/<id>/**`。

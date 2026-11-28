@@ -230,7 +230,9 @@ export function detectEnvironment(rootDir) {
   };
 }
 
-export function detectPeerAddress(interfaces = os.networkInterfaces()) {
+export function detectPeerAddress(interfaces, mode = "legacy") {
+  if (mode === "local" || mode === "relay") return "127.0.0.1";
+  interfaces ??= os.networkInterfaces();
   const addresses = Object.values(interfaces).flat().filter((entry) => entry &&
     (entry.family === "IPv4" || entry.family === 4) && !entry.internal).map((entry) => entry.address);
   const overlay = addresses.find((ip) => {
@@ -241,5 +243,13 @@ export function detectPeerAddress(interfaces = os.networkInterfaces()) {
     const [first, second] = ip.split(".").map(Number);
     return first === 10 || (first === 192 && second === 168) || (first === 172 && second >= 16 && second <= 31);
   });
+  if (mode === "lan") {
+    if (!lan) throw new Error("No private LAN IPv4 address found. Connect to your LAN or pass --bind-host.");
+    return lan;
+  }
+  if (mode === "tailscale") {
+    if (!overlay) throw new Error("No Tailscale IPv4 address found. Connect to Tailscale or pass --bind-host.");
+    return overlay;
+  }
   return overlay || lan || addresses.find((ip) => !/^(?:0\.|169\.254\.)/.test(ip)) || "127.0.0.1";
 }

@@ -157,6 +157,7 @@ html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); 
   gap: 10px; flex-wrap: wrap; margin-bottom: 14px;
 }
 .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#view-nodes .workbench-heading { margin: 0; }
 .section-heading { margin: 0; font-size: 17px; }
 .field-inline { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
 

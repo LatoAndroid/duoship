@@ -5,7 +5,7 @@
  * the logged-in interactive desktop session so real GUI / Office COM / VM QA tests work natively.
  *
  * Network-layer agnostic: plain HTTP + timing-safe Bearer Token.
- * Works over LAN IP, Tailscale, EasyTier, ZeroTier, SSH tunnel, or reverse proxy.
+ * Relay mode keeps the daemon on loopback behind its outbound tunnel.
  */
 
 import crypto from "node:crypto";
@@ -17,7 +17,6 @@ import {
   getDefaultArtifactsRoot,
   getHomeStateDir,
   getNodeTokenPath,
-  isPathInside,
   loadProjectConfig,
   writePrivateFile,
 } from "../core/config.mjs";
@@ -29,6 +28,9 @@ import {
 import { getBoardTask } from "../core/board.mjs";
 import { validateTaskId } from "../core/worktree.mjs";
 import { createJobRunner } from "../core/runner.mjs";
+import { isLoopback } from "../relay/config.mjs";
+import { requestUrl } from "../relay/protocol.mjs";
+import { captureFiles, FileLimitError, MAX_CAPTURE_MANIFEST_BYTES, MAX_REMOTE_ARTIFACT_BYTES } from "./file-transfer.mjs";
 
 const SANDBOX_RANK = {
   "read-only": 1,
@@ -49,10 +51,6 @@ function enforceSandboxCeiling(requested, maxAllowed) {
   }
   return requested;
 }
-function isLoopback(host) {
-  return host === "127.0.0.1" || host === "localhost" || host === "::1";
-}
-
 function safeTokenMatch(actual, expected) {
   const a = Buffer.from(actual || "", "utf8");
   const b = Buffer.from(expected || "", "utf8");
@@ -94,6 +92,30 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
+function sendFile(res, file, limit, expectedBytes) {
+  let fd;
+  try {
+    const entry = file && fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!entry?.isFile()) return sendJson(res, 404, { error: "File not found" });
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return sendJson(res, 404, { error: "File not found" });
+    if (stat.size > limit) return sendJson(res, 413, { error: "File exceeds byte limit" });
+    if (expectedBytes !== undefined && expectedBytes !== stat.size) {
+      return sendJson(res, 409, { error: "Capture size changed. Register the capture again." });
+    }
+    res.writeHead(200, { "Content-Length": stat.size, "X-Content-Type-Options": "nosniff" });
+    if (!stat.size) return res.end();
+    const stream = fs.createReadStream(file, { fd, end: stat.size - 1 });
+    fd = undefined;
+    stream.once("error", () => res.destroy());
+    res.once("close", () => stream.destroy());
+    stream.pipe(res);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 export function ensureNodeToken(tokenFile = getNodeTokenPath(), { rotate = false } = {}) {
   if (!rotate && fs.existsSync(tokenFile)) {
     const existing = fs.readFileSync(tokenFile, "utf8").trim();
@@ -105,8 +127,9 @@ export function ensureNodeToken(tokenFile = getNodeTokenPath(), { rotate = false
 }
 
 export function createPeerNodeServer({
+  mode,
   host = "127.0.0.1",
-  port = 4590,
+  port = mode === "relay" ? 0 : 4590,
   token,
   tokenFile = getNodeTokenPath(),
   projectRoot = "",
@@ -116,6 +139,8 @@ export function createPeerNodeServer({
   defaultSandbox = "workspace-write",
   stateDir = path.join(getHomeStateDir(), "node-jobs"),
 } = {}) {
+  if (mode === "relay" && !isLoopback(host)) throw new Error("A relay peer node must listen on loopback.");
+  if (host === "[::1]") host = "::1";
   const resolvedToken =
     (token && token.trim()) ||
     (process.env.DUOSHIP_NODE_TOKEN && process.env.DUOSHIP_NODE_TOKEN.trim()) ||
@@ -150,6 +175,7 @@ export function createPeerNodeServer({
 
   const cachedClis = detectAiClis();
   const cachedVms = detectVmRuntimes();
+  const vms = cachedVms.flatMap((runtime) => runtime.vms);
 
   const server = http.createServer(async (req, res) => {
     const auth = req.headers.authorization || "";
@@ -158,7 +184,8 @@ export function createPeerNodeServer({
       return sendJson(res, 401, { error: "Unauthorized" });
     }
 
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const url = requestUrl(req.url);
+    if (!url) return sendJson(res, 400, { error: "Invalid request path" });
     const pathname = url.pathname;
 
     try {
@@ -167,6 +194,7 @@ export function createPeerNodeServer({
           ...runner.health(),
           aiClis: cachedClis,
           vmRuntimes: cachedVms,
+          ...(vms.length ? { vms } : {}),
         });
       }
       if (req.method === "GET" && pathname === "/jobs") {
@@ -179,18 +207,18 @@ export function createPeerNodeServer({
       }
       const jobMatch = pathname.match(/^\/jobs\/([^/]+)$/);
       if (req.method === "GET" && jobMatch) {
-        const snap = runner.get(decodeURIComponent(jobMatch[1]));
+        const snap = runner.get(assertSafeBasename(decodeURIComponent(jobMatch[1]), "job ID"));
         if (!snap) return sendJson(res, 404, { error: "Job not found" });
         return sendJson(res, 200, snap);
       }
       const replyMatch = pathname.match(/^\/jobs\/([^/]+)\/reply$/);
       if (req.method === "POST" && replyMatch) {
         const body = await readJsonBody(req);
-        return sendJson(res, 202, runner.reply(decodeURIComponent(replyMatch[1]), body));
+        return sendJson(res, 202, runner.reply(assertSafeBasename(decodeURIComponent(replyMatch[1]), "job ID"), body));
       }
       const cancelMatch = pathname.match(/^\/jobs\/([^/]+)\/cancel$/);
       if (req.method === "POST" && cancelMatch) {
-        return sendJson(res, 200, runner.cancel(decodeURIComponent(cancelMatch[1])));
+        return sendJson(res, 200, runner.cancel(assertSafeBasename(decodeURIComponent(cancelMatch[1]), "job ID")));
       }
 
       const captureMatch = pathname.match(/^\/captures\/([^/]+)\/([^/]+)$/);
@@ -207,31 +235,16 @@ export function createPeerNodeServer({
         }
         if (!fs.existsSync(dir)) return sendJson(res, 404, { error: "Capture not found" });
         const manifestFile = resolveContainedPath(dir, DELIVERABLES_FILE);
-        const cap = name === DELIVERABLES_FILE ? 1024 * 1024 : MAX_CAPTURE_FILE_BYTES;
         const manifestStat = fs.statSync(manifestFile, { throwIfNoEntry: false });
         if (!manifestStat?.isFile()) return sendJson(res, 404, { error: "Capture not found" });
-        if (manifestStat.size > 1024 * 1024) return sendJson(res, 413, { error: "Capture manifest exceeds byte limit" });
+        if (manifestStat.size > MAX_CAPTURE_MANIFEST_BYTES) return sendJson(res, 413, { error: "Capture manifest exceeds byte limit" });
         const manifest = loadDeliverables(dir, taskId);
-        const file = name === DELIVERABLES_FILE ? manifestFile : findDeliverableFile(dir, manifest, name);
-        const stat = file && fs.statSync(file, { throwIfNoEntry: false });
-        if (!stat?.isFile()) return sendJson(res, 404, { error: "Capture file not found" });
-        if (stat.size > cap) return sendJson(res, 413, { error: "Capture exceeds byte limit" });
-        const stream = fs.createReadStream(file, {
-          flags: fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0),
-          ...(stat.size ? { end: stat.size - 1 } : {}),
-        });
-        stream.once("open", () => {
-          if (res.destroyed) return stream.destroy();
-          res.writeHead(200, { "Content-Length": stat.size, "X-Content-Type-Options": "nosniff" });
-          if (stat.size) stream.pipe(res);
-          else {
-            stream.destroy();
-            res.end();
-          }
-        });
-        stream.once("error", () => res.headersSent ? res.destroy() : sendJson(res, 404, { error: "Capture file not found" }));
-        res.once("close", () => stream.destroy());
-        return;
+        if (!manifest) return sendJson(res, 404, { error: "Capture not found" });
+        const files = captureFiles(manifest);
+        if (name === DELIVERABLES_FILE) return sendFile(res, manifestFile, MAX_CAPTURE_MANIFEST_BYTES);
+        const item = files.get(name);
+        const file = item && findDeliverableFile(dir, manifest, name);
+        return sendFile(res, file, MAX_CAPTURE_FILE_BYTES, item?.bytes);
       }
 
       // Artifact listing & file download with cross-platform path.relative containment checks.
@@ -240,14 +253,13 @@ export function createPeerNodeServer({
       if (req.method === "GET" && listMatch) {
         const tId = assertSafeBasename(decodeURIComponent(listMatch[1]), "taskId");
         const targetId = assertSafeBasename(decodeURIComponent(listMatch[2]), "targetId");
-        const dir = path.resolve(resolvedArtifactsRoot, tId, targetId);
-        if (!isPathInside(resolvedArtifactsRoot, dir)) {
-          return sendJson(res, 403, { error: "Forbidden path" });
-        }
-        if (!fs.existsSync(dir)) return sendJson(res, 404, { error: "Artifacts not found" });
+        if (!fs.existsSync(resolvedArtifactsRoot)) return sendJson(res, 404, { error: "Artifacts not found" });
+        const dir = resolveContainedPath(resolvedArtifactsRoot, `${tId}/${targetId}`);
+        if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return sendJson(res, 404, { error: "Artifacts not found" });
         const files = fs
-          .readdirSync(dir)
-          .filter((f) => fs.statSync(path.join(dir, f)).isFile());
+          .readdirSync(dir, { withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map((entry) => entry.name);
         return sendJson(res, 200, { taskId: tId, targetId, files });
       }
 
@@ -256,21 +268,15 @@ export function createPeerNodeServer({
         const tId = assertSafeBasename(decodeURIComponent(fileMatch[1]), "taskId");
         const targetId = assertSafeBasename(decodeURIComponent(fileMatch[2]), "targetId");
         const fileName = assertSafeBasename(decodeURIComponent(fileMatch[3]), "filename");
-        const full = path.resolve(resolvedArtifactsRoot, tId, targetId, fileName);
-        if (!isPathInside(resolvedArtifactsRoot, full)) {
-          return sendJson(res, 403, { error: "Forbidden path" });
-        }
-        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
-          return sendJson(res, 404, { error: "File not found" });
-        }
-        const buf = fs.readFileSync(full);
-        res.writeHead(200, { "Content-Length": buf.length });
-        return res.end(buf);
+        if (!fs.existsSync(resolvedArtifactsRoot)) return sendJson(res, 404, { error: "File not found" });
+        const full = resolveContainedPath(resolvedArtifactsRoot, `${tId}/${targetId}/${fileName}`);
+        return sendFile(res, full, MAX_REMOTE_ARTIFACT_BYTES);
       }
 
       return sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      return sendJson(res, 400, { error: err.message || String(err) });
+      if (res.headersSent) return res.destroy();
+      return sendJson(res, err instanceof FileLimitError ? 413 : 400, { error: err.message || String(err) });
     }
   });
 
@@ -278,15 +284,25 @@ export function createPeerNodeServer({
     server,
     runner,
     start() {
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
         server.listen(port, host, () => {
+          server.removeListener("error", reject);
           const addr = server.address();
           resolve({ host, port: typeof addr === "object" && addr ? addr.port : port });
         });
       });
     },
     stop() {
-      return new Promise((resolve) => server.close(() => resolve()));
+      return new Promise((resolve) => {
+        server.close(() => resolve());
+        if (mode === "relay") server.closeAllConnections();
+      });
     },
   };
+}
+
+export async function startPeerNodeServer(options) {
+  const service = createPeerNodeServer(options);
+  return { ...service, ...await service.start() };
 }

@@ -12,9 +12,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-import { getBoardTask } from "../src/core/board.mjs";
-import { registerDeliverables, resolveArtifactDir } from "../src/core/deliverables.mjs";
-import { startBridge } from "../src/relay/bridge-client.mjs";
+import { createBoardTask, getBoardTask } from "../src/core/board.mjs";
+import { writeJson } from "../src/core/config.mjs";
+import { computeManifestDigest, loadDeliverables, MAX_CAPTURE_FILE_BYTES, registerDeliverables, resolveArtifactDir, verifyDeliverablesIntegrity } from "../src/core/deliverables.mjs";
+import { MAX_REMOTE_ARTIFACT_BYTES } from "../src/mesh/file-transfer.mjs";
+import { createMeshClient } from "../src/mesh/mesh-client.mjs";
+import { createPeerNodeServer, startPeerNodeServer } from "../src/mesh/node-server.mjs";
+import { startBridge, startPeerBridge } from "../src/relay/bridge-client.mjs";
 import { relayOptions } from "../src/relay/config.mjs";
 import { normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
 import { createRelayServer, startRelayServer } from "../src/relay/relay-server.mjs";
@@ -229,6 +233,56 @@ function relayConfigFixture(t) {
 function assertSecretFree(result, ...secrets) {
   for (const secret of secrets) assert.ok(!(result.stdout + result.stderr).includes(secret));
 }
+
+test("relay peer CLI 私密注册、更新及轮换凭据，删除最后一项后保留原配置形状", (t) => {
+  const { cli, read, write, assertPrivate } = relayConfigFixture(t);
+  const config = { host: "127.0.0.1", basePath: prefix, trustProxy: true, ...account, bridgeToken };
+  write(config);
+  const peer = (action, args = [], options) => cli("peer", [action, ...args], options);
+  const firstToken = randomBytes(32).toString("hex");
+  const secondToken = randomBytes(32).toString("hex");
+  const verify = (result, status, ...tokens) => {
+    assert.equal(result.status, status, result.stderr);
+    assertSecretFree(result, bridgeToken, password, firstToken, secondToken, ...tokens);
+    assertPrivate();
+    return result;
+  };
+  assert.deepEqual(JSON.parse(verify(peer("list"), 0).stdout), []);
+  assert.deepEqual(read(), config);
+  verify(peer("add", ["qa-mac", "--tags", "qa,macOS", "--token-stdin"], { input: firstToken + "\r\n" }), 0);
+  verify(peer("add", ["qa-win"]), 0);
+  const generated = read().peers["qa-win"].peerToken;
+  assert.match(generated, /^[\x21-\x7e]{24,}$/);
+  assert.notEqual(generated, firstToken);
+  const snapshot = read();
+  for (const id of ["self", "LOCAL", "..", "qa/else", "qa\\else", "qa\n", "qa peer", "a".repeat(65)]) {
+    verify(peer("add", [id, "--token", secondToken]), 1, generated);
+  }
+  for (const token of ["short", "x".repeat(32) + " ", "x".repeat(32) + "\n", firstToken, generated, password, bridgeToken]) {
+    verify(peer("add", ["another", "--token", token]), 1, generated);
+  }
+  verify(peer("add", ["qa-mac", "--token", secondToken]), 1, generated);
+  verify(peer("add", [secondToken, "--token", secondToken]), 1, generated);
+  verify(peer("add", ["another", "--tags", bridgeToken, "--token", secondToken]), 1, generated);
+  verify(peer("rotate", ["missing", "--token", secondToken]), 1, generated);
+  verify(peer("remove", ["missing"]), 1, generated);
+  verify(peer("add", ["another", "--token", secondToken, "--token-stdin"], { input: firstToken + "\n" }), 1, generated);
+  assert.deepEqual(read(), snapshot);
+  verify(peer("rotate", ["qa-mac", "--token", secondToken]), 0, generated);
+  assert.deepEqual(read().peers["qa-mac"], { peerToken: secondToken, tags: ["qa", "macOS"] });
+  assert.deepEqual(JSON.parse(verify(peer("list"), 0, generated).stdout), [
+    { id: "qa-mac", tags: ["qa", "macOS"] }, { id: "qa-win", tags: [] },
+  ]);
+  verify(cli("set-account", ["--password-stdin"], { input: secondToken }), 1, generated);
+  verify(cli("set-account", ["--password-stdin"], { input: password }), 0, generated);
+  const { passwordHash } = read();
+  assertPasswordHash(passwordHash, password);
+  verify(peer("add", ["another", "--token", password]), 1, generated, passwordHash);
+  verify(peer("remove", ["qa-mac"]), 0, generated, passwordHash);
+  verify(peer("remove", ["qa-win"]), 0, generated, passwordHash);
+  const { password: _old, ...rest } = config;
+  assert.deepEqual(read(), { ...rest, passwordHash });
+});
 
 const serverSettings = { host: "127.0.0.1", port: 4621, basePath: prefix, trustProxy: true };
 
@@ -854,3 +908,291 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
   await until(async () => !await connected());
   assert.equal(localSseCount, sseClosed);
 });
+
+for (const basePath of ["", prefix]) {
+  test(`中继 peer 端到端 · ${basePath || "/"} · 凭据、作业、证据、取消和重连`, { timeout: 25_000 }, async (t) => {
+    const root = tempDir(t);
+    const controllerRoot = path.join(root, "controller");
+    const peerRoot = path.join(root, "peer");
+    const savedHome = process.env.DUOSHIP_HOME;
+    const home = path.join(root, "home");
+    process.env.DUOSHIP_HOME = home;
+    t.after(() => {
+      if (savedHome === undefined) delete process.env.DUOSHIP_HOME;
+      else process.env.DUOSHIP_HOME = savedHome;
+    });
+    fs.mkdirSync(controllerRoot);
+    fs.mkdirSync(peerRoot);
+    const a = randomBytes(32).toString("base64url");
+    const b = randomBytes(32).toString("base64url");
+    const nodeToken = randomBytes(32).toString("base64url");
+    const bearer = (value) => ({ Authorization: "Bearer " + value });
+    const peers = { "peer-a": { peerToken: a, tags: ["qa", "desk"] }, "peer-b": { peerToken: b } };
+    const net = testNetwork(t);
+    const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken, peers, basePath });
+    const relayConfig = { relay: relay.url + basePath + "/", bridgeToken };
+    const base = relay.url + basePath;
+    let primary, replacement, bridge, node, ui, openFile;
+    t.after(async () => {
+      openFile?.req.destroy();
+      await primary?.stop();
+      await replacement?.stop();
+      await bridge?.stop();
+      net.close();
+      await Promise.all([relay.stop(), node?.stop(), ui?.stop()]);
+    });
+    writeJson(path.join(home, "mesh.json"), {
+      self: "controller", mode: "lan",
+      peers: { disallowedLegacy: { url: "http://legacy.invalid" } },
+      modes: {
+        lan: { peers: { "peer-a": { url: "http://lan.invalid", token: nodeToken } } },
+        tailscale: { peers: { "peer-a": { url: "http://tailscale.invalid", token: nodeToken } } },
+      },
+    });
+    t.mock.method(globalThis, "fetch", () => assert.fail("Relay mode used direct peer transport"));
+
+    const req = (route, options) => net.request(base + route, options);
+    const discovery = async () => (await req("/_bridge/peers", { headers: bridgeAuth })).json().peers;
+    const browser = sessionHeaders(await req("/auth/login", postJson(account)));
+    assert.deepEqual(await discovery(), [
+      { id: "peer-a", tags: ["qa", "desk"], online: false }, { id: "peer-b", tags: [], online: false },
+    ]);
+    const routes = [
+      ["/_bridge/connect", bridgeAuth], ["/_bridge/" + randomUUID() + "/ping", bridgeAuth],
+      ["/_bridge/peers", bridgeAuth], ["/_bridge/peers/peer-a/health", bridgeAuth],
+      ["/_peer/peer-a/connect", bearer(a)], ["/_peer/peer-a/" + randomUUID() + "/ping", bearer(a)],
+      ["/_peer/peer-b/connect", bearer(b)], ["/_peer/peer-b/" + randomUUID() + "/ping", bearer(b)],
+      ["/api/nodes", browser], ["/", browser], ["/login", browser], ["/auth/logout", browser],
+    ];
+    for (const [route, good] of routes) {
+      for (const supplied of [browser, bridgeAuth, bearer(a), bearer(b)]) {
+        if (JSON.stringify(supplied) === JSON.stringify(good)) continue;
+        const method = route.endsWith("/ping") || route === "/auth/logout" ? "POST" : "GET";
+        assert.equal((await req(route, { method, headers: supplied })).status, 401, route);
+      }
+    }
+    for (const headers of [{}, browser, bridgeAuth, bearer(a), bearer(b)]) {
+      assert.deepEqual((await req("/healthz", { headers })).json(), { ok: true, bridgeConnected: false });
+    }
+    assert.equal((await req("/api/nodes", { headers: { ...browser, ...bridgeAuth } })).status, 401);
+    const peerB = net.open(base + "/_peer/peer-b/connect", { headers: {
+      ...bearer(b), "X-DuoShip-Bridge-Instance": randomUUID(),
+    } });
+    try {
+      const control = await peerB.incoming;
+      assert.equal(control.statusCode, 200);
+      let text = "";
+      for await (const chunk of control.iterator({ destroyOnReturn: false })) {
+        text += chunk;
+        if (text.includes("\n")) break;
+      }
+      const { session } = JSON.parse(text.split("\n", 1)[0]);
+      const ping = "/_peer/peer-b/" + session + "/ping";
+      assert.equal((await req(ping, { method: "POST", headers: bearer(b) })).status, 204);
+      for (const headers of [browser, bridgeAuth, bearer(a)]) {
+        assert.equal((await req(ping, { method: "POST", headers })).status, 401);
+      }
+      assert.equal((await discovery())[1].online, true);
+    } finally {
+      peerB.req.destroy();
+      await until(async () => !(await discovery())[1].online);
+    }
+
+    const worker = path.join(root, "qa-worker.mjs");
+    fs.writeFileSync(worker, [
+      'import fs from "node:fs";',
+      'const prompt = fs.readFileSync(0, "utf8").trim();',
+      'console.log(JSON.stringify({ type: "thread.started", thread_id: process.argv[2] || "fixture-session" }));',
+      'if (prompt === "hold") setInterval(() => {}, 1000);',
+      'else console.log(JSON.stringify({ type: "turn.completed", message: prompt + ":" + (process.argv[2] || "initial") }));',
+    ].join("\n"));
+    writeJson(path.join(peerRoot, ".duoship", "project.json"), {
+      adapters: { worker: { command: process.execPath, args: [worker], resumeArgs: [worker, "{session_id}"] } },
+    });
+    node = await net.listen(startPeerNodeServer, createPeerNodeServer, {
+      mode: "relay", token: nodeToken, projectRoot: peerRoot, defaultAdapter: "worker",
+      defaultModel: "health-fixture", stateDir: path.join(root, "node-jobs"),
+    });
+    // 保留实际节点处理器，单独放一个可控制的流来验证首块到达和取消传播。
+    const handler = node.server.listeners("request")[0];
+    node.server.removeListener("request", handler);
+    const seen = [];
+    let fileClosed = false;
+    const stalledFile = "/artifacts/peer-qa/target/stalled.bin";
+    const tooLarge = "/artifacts/peer-qa/target/chunked.bin";
+    node.server.on("request", (request, res) => {
+      seen.push({ url: request.url, headers: request.headers });
+      if (request.url === stalledFile) {
+        res.once("close", () => { fileClosed = true; });
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        return res.write("first chunk");
+      }
+      if (request.url === tooLarge) {
+        return Readable.from(function* () {
+          for (let i = 0; i < 26; i += 1) yield Buffer.alloc(1024 * 1024);
+        }()).pipe(res);
+      }
+      return handler(request, res);
+    });
+    const controlStreams = [];
+    relay.server.prependListener("request", (request, res) => {
+      if (request.url === basePath + "/_peer/peer-a/connect") controlStreams.push(res);
+    });
+    const connect = (onStatus) => startPeerBridge({
+      relay: relayConfig.relay, peerId: "peer-a", peerToken: a, target: node.url, nodeToken, onStatus,
+    });
+    const statuses = [];
+    primary = connect((status) => statuses.push(status));
+    await until(() => statuses.includes("connected"));
+    const client = createMeshClient(controllerRoot, { mode: "relay", relayConfig });
+    let listing = await client.listNodes();
+    assert.equal(listing.mode, "relay");
+    assert.deepEqual(listing.nodes.map(({ id, online }) => [id, online]), [["controller", true], ["peer-a", true], ["peer-b", false]]);
+    const live = listing.nodes[1];
+    assert.deepEqual(live.tags, ["qa", "desk"]);
+    assert.equal(live.platform, process.platform);
+    assert.equal(live.arch, process.arch);
+    assert.equal(live.defaultAdapter, "worker");
+    assert.equal(live.defaultModel, "health-fixture");
+    assert.equal(live.busy, false);
+    assert.equal(live.queueLength, 0);
+    assert.ok(live.aiClis.codex);
+    assert.ok(Array.isArray(live.vmRuntimes));
+    assert.ok(Array.isArray(live.vms));
+
+    ui = await net.listen(startUiServer, createUiServer, { mode: "relay", relayConfig, projectRoot: controllerRoot });
+    bridge = startBridge({ ...relayConfig, target: ui.url });
+    await until(async () => (await req("/healthz")).json().bridgeConnected);
+    const uiNodes = (await req("/api/nodes", { headers: browser })).json();
+    assert.equal(uiNodes.mode, "relay");
+    assert.deepEqual(uiNodes.nodes.map(({ id, online }) => [id, online]), listing.nodes.map(({ id, online }) => [id, online]));
+    for (const value of [password, bridgeToken, a, b, nodeToken]) {
+      assert.ok(!JSON.stringify(uiNodes).includes(value));
+    }
+
+    const peerEndpoint = "/_bridge/peers/peer-a";
+    const getPeer = (route, options = {}) => req(peerEndpoint + route, { ...options, headers: { ...bridgeAuth, ...options.headers } });
+    const callsBefore = seen.length;
+    for (const [route, method] of [["/health", "POST"], ["/api/state", "GET"], ["/jobs/%2Felse", "GET"],
+      ["/artifacts/x/y/file%5cname", "GET"], ["/captures/x/%2e%2e%2Fhidden", "GET"], ["/health?token=bad", "GET"]]) {
+      assert.equal((await getPeer(route, { method })).status, 404, route);
+    }
+    assert.equal(seen.length, callsBefore);
+    assert.equal((await getPeer("/health", { headers: {
+      Cookie: browser.Cookie, Connection: "range,x-duoship-project", Range: "bytes=0-7", "X-DuoShip-Project": "irrelevant",
+    } })).status, 200);
+    const local = seen.at(-1).headers;
+    assert.equal(local.authorization, bearer(nodeToken).Authorization);
+    for (const field of ["cookie", "range", "x-duoship-project"]) assert.equal(local[field], undefined);
+
+    const work = (prompt) => client.startJob({ target: "peer-a", adapter: "worker", prompt, waitSeconds: 0 });
+    const job = await work("first");
+    assert.equal((await client.waitJob(job.jobId, 5)).lastMessage, "first:initial");
+    const reply = await client.replyJob(job.jobId, { prompt: "second", waitSeconds: 5 });
+    assert.equal(reply.lastMessage, "second:fixture-session");
+    assert.equal(reply.status, "completed");
+    const hold = await work("hold");
+    try {
+      const queued = await work("queued");
+      listing = await client.listNodes();
+      assert.equal(listing.nodes[1].busy, true);
+      assert.equal(listing.nodes[1].queueLength, 1);
+      assert.equal((await client.cancelJob(queued.jobId)).status, "canceled");
+      await client.cancelJob(hold.jobId);
+      assert.equal((await client.waitJob(hold.jobId, 5)).status, "canceled");
+    } finally {
+      const current = node.runner.list().find(({ jobId }) => hold.jobId.endsWith("__" + jobId));
+      if (current && ["running", "queued"].includes(current.status)) node.runner.cancel(current.jobId);
+    }
+
+    const qa = path.join(peerRoot, ".duoship", "artifacts", "peer-qa", "target");
+    fs.mkdirSync(qa, { recursive: true });
+    const run = { taskId: "peer-qa", targetId: "target", cases: [
+      { id: "live", title: "Relay QA", status: "pass", screenshots: ["shot.png"] },
+    ] };
+    const runFile = path.join(qa, "run-result.json");
+    writeJson(runFile, run);
+    fs.writeFileSync(path.join(qa, "shot.png"), "QA screenshot payload");
+    const oversized = path.join(qa, "oversized.bin");
+    fs.closeSync(fs.openSync(oversized, "w"));
+    fs.truncateSync(oversized, MAX_REMOTE_ARTIFACT_BYTES + 1);
+    assert.equal((await net.request(node.url + "/artifacts/peer-qa/target/oversized.bin", { headers: bearer(nodeToken) })).status, 413);
+    assert.equal((await getPeer("/artifacts/peer-qa/target/oversized.bin")).status, 413);
+    assert.ok((await getPeer("/artifacts/peer-qa/target")).json().files.includes("shot.png"));
+    await client.pullRemoteArtifacts("peer-a", "peer-qa", "target");
+    const installed = path.join(controllerRoot, ".duoship", "artifacts", "peer-qa", "target");
+    assert.equal(fs.readFileSync(path.join(installed, "shot.png"), "utf8"), "QA screenshot payload");
+    writeJson(runFile, { ...run, cases: [{ ...run.cases[0], screenshots: ["chunked.bin"] }] });
+    await assert.rejects(client.pullRemoteArtifacts("peer-a", "peer-qa", "target"));
+    assert.deepEqual(fs.readdirSync(path.join(home, "tmp-pull")), []);
+    assert.equal(fs.readFileSync(path.join(installed, "shot.png"), "utf8"), "QA screenshot payload");
+
+    const captureId = "peer-capture";
+    createBoardTask(controllerRoot, { id: captureId, title: "Relay capture", taskKind: "artifact" });
+    const source = resolveArtifactDir(peerRoot, captureId);
+    const dest = resolveArtifactDir(controllerRoot, captureId);
+    fs.mkdirSync(source, { recursive: true });
+    const media = path.join(source, "capture.wav");
+    fs.writeFileSync(media, "relay capture");
+    if (basePath) fs.truncateSync(media, MAX_REMOTE_ARTIFACT_BYTES + 1024);
+    const manifest = registerDeliverables(source, captureId, [{ id: "audio", kind: "audio", path: "capture.wav" }]);
+    const received = await client.pullRemoteCapture("peer-a", captureId);
+    assert.equal(received.items[0].bytes, manifest.items[0].bytes);
+    assert.equal(received.items[0].sha256, manifest.items[0].sha256);
+    assert.equal(verifyDeliverablesIntegrity(dest, captureId).manifestSha256, received.manifestSha256);
+    const fd = fs.openSync(media, "r+");
+    try {
+      fs.writeSync(fd, Buffer.from("X"), 0, 1, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    await assert.rejects(client.pullRemoteCapture("peer-a", captureId), /SHA-256 mismatch/);
+    assert.equal(loadDeliverables(dest, captureId).manifestSha256, received.manifestSha256);
+    assert.ok(!fs.readdirSync(dest).some((name) => name.startsWith(".capture-")));
+
+    if (basePath) {
+      fs.truncateSync(media, MAX_CAPTURE_FILE_BYTES + 1);
+      const capPath = "/captures/" + captureId + "/";
+      assert.equal((await getPeer(capPath + "capture.wav")).status, 413);
+      const overTotal = { ...manifest, items: Array.from({ length: 3 }, (_, i) => ({
+        ...manifest.items[0], id: "audio-" + i, path: "audio-" + i + ".wav", bytes: MAX_CAPTURE_FILE_BYTES,
+      })) };
+      overTotal.manifestSha256 = computeManifestDigest(overTotal);
+      writeJson(path.join(source, "deliverables.json"), overTotal);
+      assert.equal((await getPeer(capPath + "deliverables.json")).status, 413);
+    }
+
+    openFile = net.open(base + peerEndpoint + stalledFile, { headers: bridgeAuth });
+    const incoming = await openFile.incoming;
+    incoming.on("error", () => {});
+    const firstChunk = await new Promise((resolve) => incoming.once("data", resolve));
+    assert.equal(firstChunk.toString(), "first chunk");
+    assert.equal(fileClosed, false);
+    openFile.req.destroy();
+    await until(() => fileClosed);
+
+    const currentControl = controlStreams.at(-1);
+    currentControl.destroy();
+    await until(async () => !(await discovery())[0].online, 200);
+    const count = seen.length;
+    const offline = await client.listNodes();
+    assert.equal(offline.nodes[1].online, false);
+    assert.equal(seen.length, count);
+    await until(() => statuses.filter((status) => status === "connected").length === 2);
+    assert.equal((await client.listNodes()).nodes[1].online, true);
+
+    const replacementStatuses = [];
+    replacement = connect((status) => replacementStatuses.push(status));
+    await until(() => replacementStatuses.includes("connected"));
+    await until(() => statuses.includes("replaced"));
+    assert.equal((await client.listNodes()).nodes[1].online, true);
+    await replacement.stop();
+    await until(async () => !(await discovery())[0].online);
+    assert.equal((await client.listNodes()).nodes[1].online, false);
+    assert.deepEqual((await req("/healthz")).json(), { ok: true, bridgeConnected: true });
+    const unavailable = createMeshClient(controllerRoot, { mode: "relay", relayConfig: { ...relayConfig, bridgeToken: a } });
+    const isolated = await unavailable.listNodes();
+    assert.deepEqual(isolated.nodes.map(({ id }) => id), ["controller"]);
+    assert.equal(isolated.transport.code, "relay_unreachable");
+  });
+}
