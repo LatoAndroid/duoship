@@ -40,7 +40,7 @@ import {
   saveAgentSettings,
   writeJson,
 } from "../src/core/config.mjs";
-import { detectPeerAddress } from "../src/core/detect.mjs";
+import { detectPeerAddress, detectVmRuntimes } from "../src/core/detect.mjs";
 import {
   computeManifestDigest, deliverArtifact, loadDeliverables, registerDeliverables,
   resolveArtifactDir, verifyDeliverablesIntegrity,
@@ -2279,4 +2279,68 @@ test("共享工作台设备弹窗生成和复制邀请，渲染双语状态并�
   await settle();
   assert.ok(!($("nodes-grid").innerHTML.includes("device-0")));
   assert.deepEqual(toasts, [DICT["zh-CN"]["devices.removed"]]);
+});
+
+test("loadProjectConfig 识别带根 .git 的多仓工作区为 polyrepo", () => {
+  const root = fs.mkdtempSync(path.join(testRoot, "polyrepo-fallback-"));
+  fs.mkdirSync(path.join(root, ".git"));
+  fs.mkdirSync(path.join(root, "repo-b", ".git"), { recursive: true });
+  fs.mkdirSync(path.join(root, "repo-a", ".git"), { recursive: true });
+  fs.mkdirSync(path.join(root, "node_modules", "ignored-pkg", ".git"), { recursive: true });
+  const cfg = loadProjectConfig(root);
+  assert.equal(cfg.mode, "polyrepo");
+  assert.deepEqual(
+    cfg.repos.map((r) => ({ id: r.id, path: r.path })),
+    [
+      { id: "repo-a", path: "repo-a" },
+      { id: "repo-b", path: "repo-b" },
+    ]
+  );
+
+  const singleRoot = fs.mkdtempSync(path.join(testRoot, "single-fallback-"));
+  fs.mkdirSync(path.join(singleRoot, ".git"));
+  const singleCfg = loadProjectConfig(singleRoot);
+  assert.equal(singleCfg.mode, "single");
+  assert.equal(singleCfg.repos.length, 1);
+  assert.equal(singleCfg.repos[0].path, ".");
+});
+
+test("detectVmRuntimes 在 utmctl 报 -1743 权限错误时仍上报 UTM 并回退扫描 .utm 目录", () => {
+  const fakeHome = fs.mkdtempSync(path.join(testRoot, "utm-home-"));
+  const utmDocs = path.join(fakeHome, "Library", "Containers", "com.utmapp.UTM", "Data", "Documents");
+  fs.mkdirSync(path.join(utmDocs, "Win11-ARM.utm"), { recursive: true });
+  fs.mkdirSync(path.join(utmDocs, "Kylin-V10.utm"), { recursive: true });
+  fs.writeFileSync(path.join(utmDocs, "notes.txt"), "ignore");
+
+  const runtimes = detectVmRuntimes({
+    homeDir: fakeHome,
+    utmBins: ["utmctl", "/fake/utmctl"],
+    resolveExecutableOnPath: (bin) => bin,
+    existsSync: (p) => p === "/fake/utmctl" || fs.existsSync(p),
+    spawn: (bin) => {
+      if (bin === "/fake/utmctl") {
+        return {
+          status: 1,
+          stdout: "",
+          stderr: "Error from event: OSStatus错误-1743\nNOTE: utmctl does not work from SSH sessions",
+        };
+      }
+      return { status: 1, error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) };
+    },
+  });
+  const utm = runtimes.find((r) => r.type === "utm");
+  assert.ok(utm, "即使 utmctl 受 TCC -1743 限制也应识别 UTM 运行时");
+  assert.equal(utm.bin, "/fake/utmctl");
+  assert.equal(utm.available, true);
+  assert.deepEqual(utm.vms, ["Kylin-V10", "Win11-ARM"]);
+  assert.match(utm.warning, /-1743|自动化权限/);
+
+  const absent = detectVmRuntimes({
+    homeDir: fakeHome,
+    utmBins: ["utmctl", "/missing/utmctl"],
+    resolveExecutableOnPath: (bin) => bin,
+    existsSync: () => false,
+    spawn: () => ({ status: 1, error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) }),
+  });
+  assert.equal(absent.some((r) => r.type === "utm"), false, "未安装 UTM 时不得误报");
 });

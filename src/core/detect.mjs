@@ -116,14 +116,21 @@ export function detectAiClis() {
   };
 }
 
-export function detectVmRuntimes() {
+export function detectVmRuntimes(options = {}) {
+  const spawn = options.spawn || spawnSync;
+  const exists = options.existsSync || fs.existsSync;
+  const readdir = options.readdirSync || fs.readdirSync;
+  const homeDir = options.homeDir || os.homedir();
   const runtimes = [];
 
   // 1. UTM (macOS Apple Silicon / QEMU)
-  const utmBins = ["utmctl", "/Applications/UTM.app/Contents/MacOS/utmctl"];
-  for (const bin of utmBins) {
-    if (bin.startsWith("/") && !fs.existsSync(bin)) continue;
-    const res = spawnSync(bin, ["list"], { encoding: "utf8", timeout: 4000 });
+  const resolveBin = options.resolveExecutableOnPath || resolveExecutableOnPath;
+  const utmBins = options.utmBins || ["utmctl", "/Applications/UTM.app/Contents/MacOS/utmctl"];
+  for (const rawBin of utmBins) {
+    const bin = path.isAbsolute(rawBin) ? rawBin : resolveBin(rawBin);
+    if (!path.isAbsolute(bin) || !exists(bin)) continue;
+    const res = spawn(bin, ["list"], { encoding: "utf8", timeout: 4000 });
+    if (res.error?.code === "ENOENT") continue;
     if (res.status === 0) {
       const vms = (res.stdout || "")
         .split(/\r?\n/)
@@ -133,6 +140,28 @@ export function detectVmRuntimes() {
       runtimes.push({ type: "utm", bin, available: true, vms });
       break;
     }
+    // UTM 已安装但 utmctl 受 macOS 自动化权限（-1743）或非图形会话限制时，
+    // 仍标记已安装、尽力扫描标准 .utm 目录，并返回明确诊断提示。
+    const bundleVms = [];
+    const utmDocsDir = path.join(homeDir, "Library", "Containers", "com.utmapp.UTM", "Data", "Documents");
+    try {
+      if (exists(utmDocsDir)) {
+        for (const entry of readdir(utmDocsDir, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.endsWith(".utm")) {
+            bundleVms.push(entry.name.replace(/\.utm$/, ""));
+          }
+        }
+      }
+    } catch {
+      // 忽略沙箱或系统目录权限限制
+    }
+    const detail = `${res.stderr || ""}\n${res.stdout || ""}`.trim();
+    const warning = /-1743|SSH sessions|before logging in/i.test(detail)
+      ? "UTM 已安装，但 utmctl 缺少 macOS 自动化权限（OSStatus -1743）或处于非图形会话；请在“系统设置 → 隐私与安全性 → 自动化”授权，或在桌面会话中运行。"
+      : (detail.split(/\r?\n/).find(Boolean)
+        || (res.signal ? `utmctl list terminated by signal ${res.signal}` : `utmctl list exited with status ${res.status ?? "unknown"}`));
+    runtimes.push({ type: "utm", bin, available: true, vms: bundleVms.sort(), warning });
+    break;
   }
 
   // 2. VMware Fusion / Workstation (vmrun)

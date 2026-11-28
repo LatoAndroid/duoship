@@ -55,7 +55,10 @@ function publicHealth(health) {
   }
   if (Array.isArray(result.vmRuntimes)) {
     result.vmRuntimes = result.vmRuntimes.filter((entry) => entry && typeof entry === "object")
-      .map(({ type, bin, available, vms }) => ({ type, bin, available, vms }));
+      .map(({ type, bin, available, vms, warning }) => ({
+        type, bin, available, vms,
+        ...(typeof warning === "string" && warning ? { warning } : {}),
+      }));
   }
   for (const key of ["tags", "vms"]) {
     if (Array.isArray(result[key])) result[key] = result[key].filter((entry) => typeof entry === "string");

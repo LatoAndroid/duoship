@@ -385,11 +385,37 @@ function loadDeliveryHooks(value) {
   }));
 }
 
+function detectFallbackWorkspace(projectRoot, fallbackName) {
+  const childRepos = [];
+  try {
+    for (const entry of fs.readdirSync(projectRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      if (fs.existsSync(path.join(projectRoot, entry.name, ".git"))) {
+        childRepos.push({ id: entry.name, path: entry.name, aliases: [] });
+      }
+    }
+  } catch {
+    // 忽略不可读目录
+  }
+  childRepos.sort((a, b) => a.id.localeCompare(b.id));
+  if (childRepos.length > 0) {
+    return { mode: "polyrepo", repos: childRepos };
+  }
+  if (fs.existsSync(path.join(projectRoot, ".git"))) {
+    return {
+      mode: "single",
+      repos: [{ id: fallbackName, path: ".", aliases: ["root", "app"] }],
+    };
+  }
+  return { mode: "polyrepo", repos: [] };
+}
+
 export function loadProjectConfig(projectRoot) {
   const cfgPath = path.join(projectRoot, DUOSHIP_DIRNAME, "project.json");
   const raw = readJsonIfExists(cfgPath, null);
   if (!raw) {
     const fallbackName = path.basename(projectRoot) || "project";
+    const detected = detectFallbackWorkspace(projectRoot, fallbackName);
     const defaultProfiles = {
       orchestrator: normalizeRoleProfile({ adapter: "antigravity", model: "", reasoningEffort: "" }, "antigravity"),
       executor: normalizeRoleProfile({ adapter: "codex", model: "", reasoningEffort: "xhigh" }, "codex"),
@@ -399,7 +425,7 @@ export function loadProjectConfig(projectRoot) {
     return {
       version: 1,
       name: fallbackName,
-      mode: fs.existsSync(path.join(projectRoot, ".git")) ? "single" : "polyrepo",
+      mode: detected.mode,
       branchStrategy: "trunk-tag",
       protectedBranches: ["main", "master", "develop", "release"],
       maxReviewRounds: 2,
@@ -414,9 +440,7 @@ export function loadProjectConfig(projectRoot) {
       modelCatalog: mergeModelCatalog(),
       adapters: {},
       deliveryHooks: {},
-      repos: fs.existsSync(path.join(projectRoot, ".git"))
-        ? [{ id: fallbackName, path: ".", aliases: ["root", "app"] }]
-        : [],
+      repos: detected.repos,
       sharedLinks: [],
       sensitivePatterns: [...DEFAULT_SENSITIVE_PATTERNS, "id_rsa", "id_ed25519"],
       _loadedFrom: null,
