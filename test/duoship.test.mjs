@@ -447,7 +447,11 @@ test("polyrepo worktree create, sibling drift detection, sensitive history guard
     assert.equal(m1.slot, 1);
     assert.ok(fs.existsSync(path.join(m1.taskDir, "app-desktop", ".git")));
     assert.equal(fs.lstatSync(path.join(m1.taskDir, "app-server")).isSymbolicLink(), true);
-    assert.equal(fs.lstatSync(path.join(m1.taskDir, "AGENTS.md")).isSymbolicLink(), true);
+    const sharedRules = path.join(m1.taskDir, "AGENTS.md");
+    assert.equal(fs.readFileSync(sharedRules, "utf8"), fs.readFileSync(path.join(root, "AGENTS.md"), "utf8"));
+    if (process.platform !== "win32") {
+      assert.equal(fs.lstatSync(sharedRules).isSymbolicLink(), true);
+    }
 
     // Codex adapter automatically adds external worktree git metadata dir under workspace-write sandbox
     const wtCodex = resolveAdapterCommand({
@@ -850,13 +854,20 @@ console.log(JSON.stringify({ type: "turn.completed", message: msg }));
 `,
     "utf8"
   );
-  fs.chmodSync(mockCodex, 0o755);
+  let mockCodexBin = mockCodex;
+  if (process.platform === "win32") {
+    // Windows 不能直接启动带 shebang 的脚本，使用与 Codex CLI 相同的 cmd 入口。
+    mockCodexBin = path.join(tmp, "mock codex.cmd");
+    fs.writeFileSync(mockCodexBin, `@echo off\r\n"${process.execPath}" "%~dp0mock-codex.mjs" %*\r\n`, "utf8");
+  } else {
+    fs.chmodSync(mockCodex, 0o755);
+  }
 
   const child = spawn(process.execPath, [CLI_BIN, "mcp", "--project-root", root], {
     env: {
       ...process.env,
       DUOSHIP_HOME: fakeHome,
-      DUOSHIP_CODEX_BIN: mockCodex,
+      DUOSHIP_CODEX_BIN: mockCodexBin,
       DUOSHIP_PROJECT_ROOT: root,
     },
     stdio: ["pipe", "pipe", "pipe"],
