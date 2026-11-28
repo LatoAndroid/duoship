@@ -1,0 +1,179 @@
+import { randomUUID } from "node:crypto";
+import { validateHeaderName, validateHeaderValue } from "node:http";
+import { pipeline } from "node:stream/promises";
+import {
+  BodyLimitError, HEARTBEAT_MS, IDLE_TIMEOUT_MS, TUNNEL_ID, readBody, requestHeaders, responseHeaders,
+} from "./protocol.mjs";
+
+const MAX_PENDING = 64;
+const MAX_CONTROL_BACKLOG = 256 * 1024;
+const RESPONSE_TIMEOUT_MS = 30_000;
+
+function decodeResponse(value) {
+  if (typeof value !== "string" || value.length > 8192) throw new Error("Invalid response metadata");
+  const [status, rawHeaders] = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+  if (!Number.isInteger(status) || status < 200 || status > 599 || !rawHeaders || typeof rawHeaders !== "object") {
+    throw new Error("Invalid response metadata");
+  }
+  const headers = responseHeaders(rawHeaders);
+  for (const [name, header] of Object.entries(headers)) {
+    validateHeaderName(name);
+    validateHeaderValue(name, header);
+  }
+  return { status, headers };
+}
+
+export function createTunnel({ sendJson, offline }) {
+  let active = null;
+  let owner;
+  const pending = new Map();
+
+  function remove(job, cancel) {
+    if (!pending.delete(job.id)) return;
+    clearTimeout(job.timer);
+    job.body = undefined;
+    if (cancel) {
+      job.upload?.destroy();
+      if (job.dispatched) writeControl(job.bridge, { type: "cancel", id: job.id });
+    }
+  }
+
+  function fail(job, status) {
+    remove(job, true);
+    const { res, req, pathname } = job;
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) return res.destroy();
+    if (!req.complete) {
+      res.setHeader("Connection", "close");
+      req.resume();
+    }
+    if (status === 503) return offline(req, res, pathname);
+    const errors = { 413: "Payload too large", 504: "Workbench did not respond", 502: "Workbench response failed" };
+    return sendJson(res, status, { error: errors[status] });
+  }
+
+  function disconnect(bridge) {
+    if (active !== bridge) return;
+    active = null;
+    clearInterval(bridge.heartbeat);
+    bridge.res.destroy();
+    for (const job of pending.values()) fail(job, 503);
+  }
+
+  function writeControl(bridge, message) {
+    if (active !== bridge) return;
+    if (bridge.res.destroyed || bridge.res.writableLength > MAX_CONTROL_BACKLOG) return disconnect(bridge);
+    bridge.res.write(JSON.stringify(message) + "\n");
+  }
+
+  function connect(req, res) {
+    const instance = req.headers["x-duoship-bridge-instance"];
+    if (!TUNNEL_ID.test(instance)) return sendJson(res, 400, { error: "Invalid bridge instance" });
+    if (owner && owner !== instance && req.headers["x-duoship-bridge-resume"] === "1") {
+      return sendJson(res, 409, { error: "Bridge was replaced" });
+    }
+    if (active) disconnect(active);
+    // 控制流可重建，进程身份保持稳定，即使上一次握手响应丢失。
+    owner = instance;
+    const bridge = { id: randomUUID(), res, lastHeartbeat: Date.now() };
+    active = bridge;
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+    });
+    res.once("close", () => disconnect(bridge));
+    bridge.heartbeat = setInterval(() => {
+      if (Date.now() - bridge.lastHeartbeat >= IDLE_TIMEOUT_MS) return disconnect(bridge);
+      writeControl(bridge, { type: "ping" });
+    }, HEARTBEAT_MS);
+    writeControl(bridge, { type: "ready", session: bridge.id });
+  }
+
+  function acknowledge(res) {
+    res.writeHead(204);
+    res.end();
+  }
+
+  async function handle(req, res, pathname) {
+    if (req.method === "GET" && pathname === "/_bridge/connect") return connect(req, res);
+    const [, , session, requestId, operation, extra] = pathname.split("/");
+    if (extra !== undefined) return sendJson(res, 404, { error: "Unknown bridge operation" });
+    if (!active || active.id !== session) return sendJson(res, 404, { error: "Bridge session ended" });
+    if (req.method === "POST" && requestId === "ping" && operation === undefined) {
+      active.lastHeartbeat = Date.now();
+      return acknowledge(res);
+    }
+
+    const job = pending.get(requestId);
+    if (!job || !job.dispatched || job.bridge !== active) return sendJson(res, 404, { error: "Request ended" });
+    if (req.method === "GET" && operation === "body" && job.body) {
+      const body = job.body;
+      job.body = undefined;
+      res.writeHead(200, { "Content-Length": body.length, "Content-Type": "application/octet-stream" });
+      return res.end(body);
+    }
+    if (req.method !== "POST" || operation !== "response" || job.upload) {
+      return sendJson(res, 404, { error: "Unknown bridge operation" });
+    }
+
+    let upstream;
+    try {
+      upstream = decodeResponse(req.headers["x-duoship-response"]);
+    } catch {
+      fail(job, 502);
+      return sendJson(res, 400, { error: "Invalid response metadata" });
+    }
+    job.upload = req;
+    clearTimeout(job.timer);
+    const streaming = upstream.headers["content-type"]?.startsWith("text/event-stream");
+    if (streaming) {
+      upstream.headers["cache-control"] = "no-cache";
+      upstream.headers["x-accel-buffering"] = "no";
+      if (job.session) job.timer = setTimeout(() => fail(job, 502), Math.max(0, job.session.expires - Date.now()));
+    }
+    job.res.writeHead(upstream.status, upstream.headers);
+    try {
+      await pipeline(req, job.res);
+      acknowledge(res);
+    } catch {
+      res.destroy();
+    }
+  }
+
+  async function forward(req, res, url, pathname, session) {
+    if (!active) return offline(req, res, pathname);
+    if (pending.size >= MAX_PENDING) return sendJson(res, 503, { error: "Workbench is busy. Try again shortly." });
+
+    const job = { id: randomUUID(), bridge: active, req, res, pathname, session, dispatched: false };
+    pending.set(job.id, job);
+    res.once("close", () => remove(job, !res.writableFinished));
+    job.timer = setTimeout(() => fail(job, 504), RESPONSE_TIMEOUT_MS);
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return fail(job, error instanceof BodyLimitError ? 413 : 502);
+    }
+    if (!pending.has(job.id)) return;
+
+    const headers = requestHeaders(req.headers);
+    if (body.length) job.body = body;
+    if (url.searchParams.has("token")) url.searchParams.delete("token");
+    job.dispatched = true;
+    writeControl(job.bridge, {
+      type: "request", id: job.id, path: pathname + url.search, method: req.method, headers, bodyLength: body.length,
+    });
+  }
+
+  return {
+    get connected() { return active !== null; },
+    close() { if (active) disconnect(active); },
+    endSession(session) {
+      if (!session) return;
+      for (const job of pending.values()) if (job.session === session) fail(job, 502);
+    },
+    handle,
+    forward,
+  };
+}

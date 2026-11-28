@@ -20,6 +20,7 @@
     "src/",
     "skills/",
     "docs/",
+    "deploy/",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"

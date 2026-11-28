@@ -20,19 +20,30 @@ export function translated(item, key, lang) {
   return (lang === "zh-CN" ? item?.[`${key}Zh`] : item?.[`${key}En`]) || item?.[key] || "";
 }
 
+const workbenchBase = new URL("./", import.meta.url);
+
+export function workbenchUrl(pathname) {
+  return new URL("." + pathname, workbenchBase);
+}
+
 export function artifactUrl(raw, { demo, token, projectId } = {}) {
   if (typeof raw !== "string" || !raw) return "";
   if (demo && /^data:(?:image\/(?:svg\+xml|png|gif|webp|jpeg)|video\/(?:webm|mp4)|audio\/wav)[;,]/i.test(raw)) return raw;
   try {
-    const url = new URL(raw, location.href);
     const isLocalMedia = (value) => value.startsWith("/api/artifacts/") ||
       /^\/api\/tasks\/[^/]+\/deliverables\/file\//.test(value);
-    if (isLocalMedia(raw) && url.origin === location.origin && isLocalMedia(url.pathname)) {
+    if (isLocalMedia(raw)) {
+      const url = workbenchUrl(raw);
+      if (!url.pathname.startsWith(workbenchBase.pathname) ||
+          !isLocalMedia(url.pathname.slice(workbenchBase.pathname.length - 1))) return "";
       if (token) url.searchParams.set("token", token);
       if (projectId) url.searchParams.set("project", projectId);
       return url.href;
     }
-    if (/^https?:\/\//i.test(raw) && !url.username && !url.password) return url.href;
+    if (/^https?:\/\//i.test(raw)) {
+      const url = new URL(raw);
+      if (!url.username && !url.password) return url.href;
+    }
   } catch {
     // 无效地址不显示媒体。
   }

@@ -1,0 +1,26 @@
+[Unit]
+Description=DuoShip self-hosted relay
+After=network.target
+
+[Service]
+Type=simple
+User=duoship
+Group=duoship
+StateDirectory=duoship-relay
+StateDirectoryMode=0700
+Environment=DUOSHIP_HOME=/var/lib/duoship-relay
+Environment=DUOSHIP_RELAY_HOST=127.0.0.1
+Environment=DUOSHIP_TRUST_PROXY=true
+# 子路径部署时取消下一行注释。
+# Environment=DUOSHIP_BASE_PATH=/duoship
+ExecStart=/usr/local/bin/duoship relay start
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

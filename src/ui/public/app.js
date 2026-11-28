@@ -1,7 +1,7 @@
 import { createDemoWorkspaces } from "./demo-data.js";
 import { DICT } from "./i18n.js";
 
-import { artifactUrl, setText } from "./dom.js";
+import { artifactUrl, setText, workbenchUrl } from "./dom.js";
 import { ACTIVE_STATUSES, createBoardView } from "./board-view.js";
 import { createLightbox } from "./lightbox.js";
 import { createWorkbenchControls } from "./workbench-controls.js";
@@ -15,6 +15,7 @@ const state = {
   activity: new Map(),
   showArchive: false,
   demoMode: false,
+  relay: false,
   project: null,
   qaMatrixCfg: null,
   detectedDefaults: {},
@@ -159,12 +160,20 @@ function applyI18n() {
 }
 
 function getUiToken() {
+  if (state.relay) return "";
   const urlToken = new URLSearchParams(window.location.search).get("token");
   if (urlToken) {
     localStorage.setItem("duoship_ui_token", urlToken);
     return urlToken;
   }
   return localStorage.getItem("duoship_ui_token") || "";
+}
+
+function detectRelay(response) {
+  if (response.headers.get("X-DuoShip-Relay") !== "1") return;
+  state.relay = true;
+  $("relay-sign-out").hidden = false;
+  if (response.status === 401) location.replace(workbenchUrl("/login"));
 }
 
 async function apiJson(url, opts = {}) {
@@ -174,8 +183,12 @@ async function apiJson(url, opts = {}) {
   if (state.projectId && !url.startsWith("/api/state") && !url.startsWith("/api/projects")) {
     headers["X-DuoShip-Project"] = state.projectId;
   }
-  const resp = await fetch(url, { ...opts, headers });
+  const resp = await fetch(workbenchUrl(url), { ...opts, headers });
+  detectRelay(resp);
   const data = await resp.json();
+  if (state.relay && resp.status === 503 && data.bridgeConnected === false && !state.project) {
+    location.replace(workbenchUrl("/"));
+  }
   if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
   return data;
 }
@@ -230,7 +243,13 @@ async function loadState(initial = false, requestedProject = null) {
         showToast(error.message);
         return;
       }
+      if (state.relay) showToast(error.message);
     }
+  }
+  if (state.relay && !forceDemo) return;
+  if (forceDemo && location.protocol !== "file:") {
+    // 演示模式无需读取工作台数据，仍保留中继登录态的退出入口。
+    void fetch(workbenchUrl("/"), { method: "HEAD" }).then(detectRelay).catch(() => {});
   }
   enableDemoMode();
 }
@@ -261,24 +280,28 @@ function enableDemoMode(id) {
   renderAll();
 }
 
+let hasConnectedSse = false;
 function connectSse() {
   if (state.demoMode) return;
   const token = getUiToken();
-  const source = new EventSource(token ? `/api/events?token=${encodeURIComponent(token)}` : "/api/events");
-  let connected = false;
+  const url = workbenchUrl("/api/events");
+  if (token) url.searchParams.set("token", token);
+  const source = new EventSource(url);
   source.onopen = () => {
     $("live-indicator").classList.remove("is-offline");
     setText($("live-sync-label"), t("status.live"));
-    if (connected) {
+    if (hasConnectedSse || (state.relay && !state.project)) {
       void loadState();
       void refreshJobs();
       void refreshTimelines(null);
     }
-    connected = true;
+    hasConnectedSse = true;
   };
   source.onerror = () => {
     $("live-indicator").classList.add("is-offline");
     setText($("live-sync-label"), t("live.offline"));
+    // EventSource 遇到离线期间的 503 会停止自动重连。
+    if (state.relay && source.readyState === EventSource.CLOSED) setTimeout(connectSse, 3000);
   };
   source.addEventListener("job_delta", (event) => {
     void refreshJobs();

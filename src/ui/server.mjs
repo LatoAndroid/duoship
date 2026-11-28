@@ -507,7 +507,14 @@ export function createUiServer({
         });
         res.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
         sseClients.add(res);
-        res.on("close", () => sseClients.delete(res));
+        // 空闲工作台也定期写出 SSE 注释，保持代理链路畅通。
+        const heartbeat = setInterval(() => {
+          if (!res.writableNeedDrain) res.write(": keepalive\n\n");
+        }, 15_000);
+        res.on("close", () => {
+          clearInterval(heartbeat);
+          sseClients.delete(res);
+        });
         return;
       }
 

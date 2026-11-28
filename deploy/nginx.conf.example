@@ -1,0 +1,58 @@
+# 将此文件放在 nginx 的 http 配置范围内。任选一种路径配置。
+# Install this file in the http context. Pick one of the two mounts below.
+# 选项 A：独立域名根路径。Option A: dedicated hostname, mounted at /.
+server {
+    listen 443 ssl;
+    server_name your-server.example.com;
+    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+    gzip off;
+
+    location / {
+        proxy_pass http://127.0.0.1:4620;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_intercept_errors off;
+        proxy_ignore_client_abort off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        send_timeout 1h;
+        proxy_next_upstream off;
+        client_max_body_size 0;
+    }
+}
+
+# 选项 B：合并到现有 HTTPS server 块，relay 配置 DUOSHIP_BASE_PATH=/duoship。
+# Option B: merge the locations into an existing HTTPS server and set DUOSHIP_BASE_PATH=/duoship.
+# location = /duoship {
+#     return 302 /duoship/$is_args$args;
+# }
+# location ^~ /duoship/ {
+#     # 保留 /duoship 前缀：proxy_pass 上游地址后不加斜杠。
+#     # Preserve the /duoship prefix by omitting a URI in proxy_pass.
+#     proxy_pass http://127.0.0.1:4620;
+#     proxy_http_version 1.1;
+#     proxy_set_header Connection "";
+#     proxy_set_header Host $http_host;
+#     proxy_set_header X-Forwarded-Host $http_host;
+#     proxy_set_header X-Forwarded-Proto $scheme;
+#     proxy_set_header X-Forwarded-For $remote_addr;
+#     proxy_buffering off;
+#     proxy_request_buffering off;
+#     proxy_intercept_errors off;
+#     proxy_ignore_client_abort off;
+#     proxy_cache off;
+#     proxy_read_timeout 1h;
+#     proxy_send_timeout 1h;
+#     send_timeout 1h;
+#     proxy_next_upstream off;
+#     client_max_body_size 0;
+#     gzip off;
+# }

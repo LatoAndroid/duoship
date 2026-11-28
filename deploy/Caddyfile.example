@@ -1,0 +1,25 @@
+# Caddy 为域名自动配置 TLS。Caddy manages TLS for the hostname.
+# 任选一种挂载方式。Pick one mount.
+
+# 选项 A：独立域名根路径。Option A: dedicated hostname, mounted at /.
+your-server.example.com {
+    reverse_proxy 127.0.0.1:4620 {
+        transport http {
+            keepalive 4s
+        }
+    }
+}
+
+# 选项 B：子路径，relay 配置 DUOSHIP_BASE_PATH=/duoship。
+# Option B: subpath, with DUOSHIP_BASE_PATH=/duoship on the relay.
+# your-server.example.com {
+#     @duoship path /duoship /duoship/*
+#     handle @duoship {
+#         # handle 保留路径前缀。Use handle to preserve the prefix.
+#         reverse_proxy 127.0.0.1:4620 {
+#             transport http {
+#                 keepalive 4s
+#             }
+#         }
+#     }
+# }

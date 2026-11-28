@@ -1,0 +1,77 @@
+# 自托管 DuoShip 工作台
+
+[English](self-hosting.md)
+
+在自己的 HTTPS 服务器上运行中继，在工作台电脑上运行桥接。桥接主动向外连接，工作台电脑可以留在家用或办公网络内，无需开放入站端口。手机和电脑用浏览器打开中继地址，输入访问令牌即可登录。
+
+## 启动中继
+
+在服务器和工作台电脑上安装 DuoShip 及 Node.js 20 或更高版本。在服务器上运行：
+
+```sh
+duoship relay init
+duoship relay start --trust-proxy --base-path /duoship
+```
+
+中继默认监听 `127.0.0.1:4620`。将 HTTPS 反向代理指向这个地址。任选一种挂载方式，并让中继、反向代理和桥接使用同一个路径。
+
+| 挂载方式 | 中继设置 | 浏览器和桥接地址 |
+| --- | --- | --- |
+| 独立域名根路径 | 省略 `--base-path` | `https://your-server.example.com/` |
+| 子路径 | `--base-path /duoship` | `https://your-server.example.com/duoship/` |
+
+参照 [Nginx 示例](../deploy/nginx.conf.example) 或 [Caddy 示例](../deploy/Caddyfile.example)。使用子路径时，代理须保留 `/duoship` 前缀。中继端口仅供本机或反向代理访问。仅当代理负责设置 `X-Forwarded-Host`、`X-Forwarded-Proto` 和 `X-Forwarded-For` 时启用 `--trust-proxy`。中继用这些头部检查同源、设置 Secure Cookie，以及按客户端 IP 限制登录次数。
+
+Nginx 连接中继时需使用 HTTP/1.1，关闭请求和响应缓冲，并为流式请求留出较长的超时。桥接使用 HTTP POST 回传响应流，代理的请求体限制需允许较大的媒体文件。中继会另行限制浏览器请求体为 2 MiB。Caddy 默认支持 SSE 和桥接控制流，无需配置额外缓冲，保留客户端断开时的取消传播。 [Nginx 代理文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)、[Caddy 反向代理文档](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming)
+
+### 使用 Docker 或 systemd
+
+在 DuoShip 安装包或源码目录运行：
+
+```sh
+export DUOSHIP_BASE_PATH=/duoship   # 挂载在根路径时留空。
+docker compose -f deploy/docker-compose.yml run --rm relay init
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+Compose 将私密配置保存在命名卷中，只在宿主机回环地址映射中继端口。在宿主机按前述方式配置 Nginx 或 Caddy。管理员可在容器内查看位于 `/home/node/.duoship/relay-server.json` 的私密配置。通过密码管理器等安全渠道把桥接令牌传给工作台电脑。
+
+使用 systemd 时，安装 [示例服务单元](../deploy/duoship-relay.service)，按实际安装位置调整 `ExecStart`。创建 `duoship` 系统用户及同名组，并创建归该用户所有、权限为 `0700` 的 `/var/lib/duoship-relay`。运行 `sudo -u duoship env DUOSHIP_HOME=/var/lib/duoship-relay /usr/local/bin/duoship relay init` 初始化令牌。按需在单元中设置挂载路径，然后运行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now duoship-relay`。
+
+## 连接工作台
+
+`relay init` 在 `~/.duoship/relay-server.json`（权限 `0600`）中生成两枚独立令牌。把用于浏览器登录的 `accessToken` 存入密码管理器，把 `bridgeToken` 单独传到工作台电脑。在工作台电脑上创建权限为 `0600` 的 `~/.duoship/relay-client.json`，填入以下配置：
+
+```json
+{
+  "relay": "https://your-server.example.com/duoship/",
+  "bridgeToken": "<从 relay-server.json 复制 bridgeToken>"
+}
+```
+
+在项目目录运行：
+
+```sh
+duoship ui --relay-config
+```
+
+也可以用 `duoship ui --relay https://your-server.example.com/duoship/` 指定中继地址。这个命令可从私密客户端配置或 `DUOSHIP_BRIDGE_TOKEN` 读取桥接令牌。本机仍可用原有回环地址访问工作台。
+
+若工作台已经在运行，单独启动桥接：
+
+```sh
+duoship bridge start --target http://127.0.0.1:4600
+```
+
+将 `--target` 改成实际工作台端口。独立桥接默认连接 `4610`。一个中继同时服务一条桥接，新启动的桥接会替换当前连接。连接中断后，桥接会自动重连。
+
+在浏览器打开 HTTPS 地址并输入访问令牌，使用完毕后可点「退出登录」。访问令牌拥有完整工作台权限，包括写入工作台电脑的操作。如需更换凭据，执行 `duoship relay init --force` 轮换两枚令牌，重启中继，再更新桥接配置。请将令牌文件放在 Git 仓库外，并避免把令牌写进 URL。会话在 12 小时后或中继重启时失效。
+
+## 配置与排查
+
+命令行参数优先于环境变量，随后依次读取私密配置文件和默认值。
+
+- 中继读取 `DUOSHIP_RELAY_HOST`、`DUOSHIP_RELAY_PORT`、`DUOSHIP_BASE_PATH`、`DUOSHIP_ACCESS_TOKEN`、`DUOSHIP_BRIDGE_TOKEN` 和 `DUOSHIP_TRUST_PROXY`。服务端配置接受 `host`、`port`、`basePath`、`accessToken`、`bridgeToken` 和 `trustProxy`。
+- 桥接接受 `--relay`、`--bridge-token`、`--target`、`--name`，也读取 `DUOSHIP_RELAY_URL` 和 `DUOSHIP_BRIDGE_TOKEN`。客户端配置接受 `relay`、`bridgeToken`、`target` 和 `name`。优先使用私密配置文件，命令行令牌可能出现在历史记录或进程列表里。
+- 打开 `https://your-server.example.com/duoship/healthz`（根路径部署时用 `/healthz`）查看桥接状态。如果显示 `bridgeConnected: false`，确认工作台电脑保持唤醒，并核对桥接的地址、子路径和令牌。如果已连接但界面不实时刷新，检查代理的缓冲和超时。
+- 命令行 API 客户端可用 `Authorization: Bearer <accessToken>`。桥接令牌专用于建立隧道。

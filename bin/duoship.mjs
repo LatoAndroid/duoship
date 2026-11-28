@@ -6,7 +6,9 @@
  *   duoship doctor [--json]
  *   duoship init [--executor codex] [--force]
  *   duoship install-skills [--target all|antigravity|codex|claude] [--with-mcp]
- *   duoship ui [--port 4600] [--host 127.0.0.1] [--demo]
+ *   duoship ui [--port 4600] [--host 127.0.0.1] [--demo] [--relay <url>]
+ *   duoship relay init|start [...]
+ *   duoship bridge start [...]
  *   duoship mcp [--project-root <dir>]
  *   duoship node init|start [...]
  *   duoship task list|create|update|delete [...]
@@ -59,6 +61,9 @@ import { mutateTaskTimeline } from "../src/core/timeline.mjs";
 import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
 import { createMeshClient } from "../src/mesh/mesh-client.mjs";
+import { startBridge } from "../src/relay/bridge-client.mjs";
+import { bridgeOptions, initRelayConfig, isLoopback, relayOptions } from "../src/relay/config.mjs";
+import { startRelayServer } from "../src/relay/relay-server.mjs";
 import { startUiServer } from "../src/ui/server.mjs";
 
 const nodeMajor = Number((process.versions?.node || "0").split(".")[0]);
@@ -168,8 +173,14 @@ Commands:
   duoship init [--executor codex] [--force]   Generate .duoship/ configs for current repo/polyrepo
   duoship install-skills [--target all] [--with-mcp]
                                               Install built-in Skills (and optional MCP config)
-  duoship ui [--port 4600] [--host 127.0.0.1] [--demo]
+  duoship ui [--port 4600] [--host 127.0.0.1] [--demo] [--relay <url> | --relay-config [<file>]]
                                               Start bilingual local Web Workbench
+  duoship relay init [--force]                 Create or rotate private relay tokens
+  duoship relay start [--host 127.0.0.1] [--port 4620] [--base-path <path>] [--trust-proxy]
+                      [--access-token <token>] [--bridge-token <token>]
+                                              Run the self-hosted relay
+  duoship bridge start [--relay <url>] [--bridge-token <token>] [--target http://127.0.0.1:4610] [--name <label>]
+                                              Connect a local Workbench to the relay
   duoship mcp                                 Run MCP stdio server (for Antigravity/Claude/Cursor)
   duoship project list|add|use               List, register or select a project folder
   duoship node init|start [...]               Configure or run symmetric Peer Node daemon
@@ -453,6 +464,29 @@ async function main() {
     return;
   }
 
+  if (cmd === "relay") {
+    if (positionals[1] === "init") {
+      const file = initRelayConfig({ force: flags.force === true });
+      console.log(`Created private relay config at ${file}. Tokens are omitted from this output.`);
+      console.log("Use accessToken to sign in. Copy only bridgeToken to the Workbench host's private relay-client.json.");
+      console.log("Run duoship relay start behind an HTTPS reverse proxy. See docs/self-hosting.md for setup.");
+      return;
+    }
+    if (positionals[1] !== "start") throw new Error("Use relay init or relay start.");
+    const options = relayOptions(flags);
+    const relay = await startRelayServer(options);
+    console.log(`[duoship-relay] Listening on port ${relay.port} at ${options.basePath || "/"}`);
+    stopOnSignal(() => relay.stop());
+    return;
+  }
+
+  if (cmd === "bridge") {
+    if (positionals[1] !== "start") throw new Error("Use bridge start.");
+    const bridge = launchBridge(bridgeOptions(flags));
+    stopOnSignal(() => bridge.stop());
+    return;
+  }
+
   if (cmd === "project") {
     const [action, target] = positionals.slice(1);
     if (!["list", "add", "use"].includes(action)) throw new Error("Use project list, add <dir>, or use <id-or-path>.");
@@ -505,7 +539,18 @@ async function main() {
     const port = Number(flags.port || 4600);
     const demo = Boolean(flags.demo);
     const token = typeof flags.token === "string" ? flags.token : "";
+    const attach = flags.relay !== undefined || flags["relay-config"] !== undefined || flags["bridge-token"] !== undefined;
+    if (attach && !isLoopback(host)) throw new Error("A Workbench attached to a relay must listen on loopback.");
+    const options = attach ? bridgeOptions(flags, true) : null;
     const srv = await startUiServer({ projectRoot, host, port, demo, token });
+    if (options) {
+      const targetHost = host === "::1" ? "[::1]" : host;
+      const bridge = launchBridge({ ...options, target: `http://${targetHost}:${srv.port}` });
+      stopOnSignal(async () => {
+        await bridge.stop();
+        await srv.stop();
+      });
+    }
     console.log(`[duoship-ui] Workbench running at http://${srv.host}:${srv.port} (project: ${projectRoot}${demo ? ", DEMO mode" : ""})`);
     return;
   }
@@ -736,6 +781,32 @@ async function main() {
   }
 
   throw new Error(`Unknown command "${cmd}". Run \`duoship --help\`.`);
+}
+
+function launchBridge(options) {
+  const label = options.name ? ` (${options.name})` : "";
+  return startBridge({
+    ...options,
+    onStatus(status) {
+      const messages = {
+        connected: "Connected to relay",
+        reconnecting: "Relay unavailable. Retrying automatically",
+        replaced: "Another bridge took over. Restart this bridge to connect again",
+      };
+      console.log(`[duoship-bridge]${label} ${messages[status]}.`);
+    },
+  });
+}
+
+function stopOnSignal(stop) {
+  let stopping = false;
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    stop().catch(() => { process.exitCode = 1; });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
 main().catch((err) => {
