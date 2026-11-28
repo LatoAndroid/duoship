@@ -1,7 +1,7 @@
 import { createDemoWorkspaces } from "./demo-data.js";
 import { DICT } from "./i18n.js";
 import { createFlowEditor } from "./flow-editor.js";
-import { BUILTIN_FLOWS, flowPrompt, resolveTaskFlow, stepStatus } from "./flow-state.js";
+import { BUILTIN_FLOWS, flowPrompt, needsShipGate, resolveTaskFlow, stepStatus } from "./flow-state.js";
 
 import { artifactUrl, setText, workbenchUrl } from "./dom.js";
 import { ACTIVE_STATUSES, createBoardView } from "./board-view.js";
@@ -568,7 +568,7 @@ async function sheetAction(action, task, value) {
     if (action === "flow") {
       const { flow, index, step } = resolveTaskFlow(task, state.flows);
       const following = flow.steps[index + 1];
-      if (!following && (task.taskKind === "artifact" || flow.steps.some(({ action }) => ["git_land", "artifact_deliver"].includes(action)))) {
+      if (!following && needsShipGate(task, flow)) {
         throw new Error(t("flows.useShippingGate"));
       }
       const stages = state.demoBundle.timelines[task.id] ||= [];

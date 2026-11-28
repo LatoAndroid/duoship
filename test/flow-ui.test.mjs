@@ -132,7 +132,10 @@ test("流程编辑器复制预设、双向同步、保留无效 JSON、调整步
   const raw = $("flow-json-editor");
   const visualNode = $("flow-visual-editor");
   const input = (key, node = visualNode) => node.querySelectorAll("input, select, textarea").find(({ name }) => name === key);
+  const control = (index, key) => input(key, visualNode.querySelector(".flow-builder").children[index]);
   assert.deepEqual(visualNode.querySelector("#flow-target-options").options.map(({ value }) => value), ["any", "local", "auto", "test-device"]);
+  assert.equal(control(0, "target").getAttribute("list"), "flow-target-options");
+  assert.equal(control(1, "target").getAttribute("list"), "flow-target-options");
   input("name").value = "Visual draft";
   await input("name").dispatch("input");
   assert.equal(JSON.parse(raw.value).name, "Visual draft");

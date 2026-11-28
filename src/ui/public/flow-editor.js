@@ -223,8 +223,8 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
       }
       header.append(title, actions);
       const values = element("div", "flow-fields");
-      const targets = draft.steps.slice(0, index).filter((earlier) => typeof earlier.id === "string" && earlier.id);
-      const targetIndex = targets.indexOf(failureTargets.get(step));
+      const earlierSteps = draft.steps.slice(0, index).filter((earlier) => typeof earlier.id === "string" && earlier.id);
+      const targetIndex = earlierSteps.indexOf(failureTargets.get(step));
       values.append(
         field(step, "id", "flows.stepId", { required: true, limit: 32, refresh: true, step, changed: syncFailureLinks }),
         field(step, "kind", "flows.kind", { options: Object.keys(FLOW_PHASE_BY_KIND)
@@ -237,10 +237,10 @@ export function createFlowEditor({ state, $, t, isZh, apiJson, loadState, render
         field(step, "actor", "flows.actor", { list: actors.id, limit: 48 }),
         field(step, "target", "flows.target", { list: targets.id, hint: "flows.target.hint" }),
         field(step, "onFail", "flows.onFail", { options: [["", t("flows.none")],
-          ...targets.map((earlier) => [earlier.id, primitive(flowLabel(earlier, "title", isZh())) || earlier.id])],
+          ...earlierSteps.map((earlier) => [earlier.id, primitive(flowLabel(earlier, "title", isZh())) || earlier.id])],
           selectedIndex: targetIndex < 0 ? undefined : targetIndex + 1,
           refresh: true, step, changed(value, input) {
-            const target = targets[input.selectedIndex - 1];
+            const target = earlierSteps[input.selectedIndex - 1];
             if (target) {
               failureTargets.set(step, target);
               syncFailureLinks();
