@@ -105,7 +105,7 @@ export function createRelayServer({ username, password, passwordHash, bridgeToke
   async function route(req, res) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Referrer-Policy", "same-origin");
     res.setHeader("X-DuoShip-Relay", "1");
     const url = requestUrl(req.url);
     if (!url) return sendJson(res, 400, { error: "Invalid request path" });

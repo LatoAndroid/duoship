@@ -685,12 +685,14 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
   const unauthenticated = await req("/api/state?summary=1");
   assert.equal(unauthenticated.status, 401);
   assert.equal(unauthenticated.headers["x-duoship-relay"], "1");
+  assert.equal(unauthenticated.headers["referrer-policy"], "same-origin");
   assert.equal((await req("/app.js")).status, 401);
   assert.equal((await net.request(relay.url + "/duoship-other/healthz")).status, 404);
   assert.equal((await net.request(relay.url + "/duoship/%2e%2e/healthz")).status, 404);
 
   const page = await req("/login");
   assert.equal(page.status, 200);
+  assert.equal(page.headers["referrer-policy"], "same-origin");
   assert.equal(page.headers["content-security-policy"],
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
   assert.match(page.text(), /<title>Sign in · DuoShip<\/title>/);
@@ -761,10 +763,15 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
     Origin: "https://other.example.invalid", "X-Forwarded-For": "203.0.113.43",
   }))).status, 403);
 
-  const loginHeaders = { Origin: "https://workbench.example.invalid", "X-Forwarded-For": "203.0.113.43" };
+  const loginHeaders = {
+    Origin: "https://workbench.example.invalid", "Sec-Fetch-Site": "same-origin", "X-Forwarded-For": "203.0.113.43",
+  };
+  const nullOrigin = { Origin: "null", "Sec-Fetch-Site": "same-origin" };
+  assert.equal((await req("/auth/login", postForm(account, { ...loginHeaders, ...nullOrigin }))).status, 403);
   const login = await req("/auth/login", postForm(account, loginHeaders));
   const session = sessionHeaders(login, 303);
   assert.equal(login.headers.location, prefix + "/");
+  assert.equal(login.headers["referrer-policy"], "same-origin");
   const [cookieHeader] = login.headers["set-cookie"];
   for (const attr of ["HttpOnly", "SameSite=Lax", "Path=/duoship", "Secure"]) assert.ok(cookieHeader.includes(attr), attr);
   const cookie = session.Cookie;
@@ -776,19 +783,22 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
     { "Sec-Fetch-Site": "cross-site" },
     { Origin: "https://other.example.invalid" },
     { Origin: "http://workbench.example.invalid" },
+    nullOrigin,
   ]) {
     assert.equal((await req("/api/tasks", postJson({ title: "Blocked" }, { Cookie: cookie, ...metadata }))).status, 403);
   }
   assert.equal((await req("/auth/logout", { method: "POST", headers: { Cookie: cookie, "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  assert.equal((await req("/auth/logout", { method: "POST", headers: { ...session, ...nullOrigin } })).status, 403);
   const renewed = await req("/auth/login", postJson(account, { ...loginHeaders, ...session }));
   const options = { headers: sessionHeaders(renewed) };
   assert.deepEqual(renewed.json(), { ok: true });
   assert.match(renewed.headers["set-cookie"][0], /; Secure$/);
   assert.equal((await req("/api/state?summary=1", { headers: session })).status, 401);
   assert.equal((await req("/api/state?summary=1", options)).status, 503);
-  const logout = await req("/auth/logout", { method: "POST", ...options });
+  const logout = await req("/auth/logout", { method: "POST", headers: { ...options.headers, ...loginHeaders } });
   assert.equal(logout.status, 303);
   assert.equal(logout.headers.location, prefix + "/login");
+  assert.equal(logout.headers["referrer-policy"], "same-origin");
   assert.match(logout.headers["set-cookie"][0], /duoship_session=; Max-Age=0; Path=\/duoship/);
   assert.equal((await req("/api/state?summary=1", options)).status, 401);
 });
