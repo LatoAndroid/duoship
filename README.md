@@ -204,7 +204,13 @@ DuoShip keeps its skill footprint minimal and unopinionated—only the 3 workflo
 
 ---
 
+## Task flows
+
+Open **Flows** in the Workbench to customize an ordered set of agent, review, verification, and human approval steps. Choose a flow when creating a task, then follow its live progress in the four-lane board. Local projects and the shared Relay Hub support the Visual and JSON editor, built-in presets, and the same CLI and MCP flow tools.
+
 ## Documentation & Runnable Demo
+
+- [Task flows and API reference](./docs/flows.md) ([简体中文](./docs/flows.zh-CN.md))
 
 - [NoteCraft Studio Demo App](./examples/notecraft-demo/README.md) — standalone zero-dependency app with a reproducible Dark Mode PDF contrast bug to test DuoShip end-to-end
 - [Configuration & Model Reference](./docs/configuration.md) ([简体中文](./docs/configuration.zh-CN.md))

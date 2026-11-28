@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { listFlows, resolveTaskFlow } from "./flows.mjs";
+import { stepStatus } from "../ui/public/flow-state.js";
 import { getBoardTask, updateBoardTask } from "./board.mjs";
 import { assertSafeBasename, isPathInside, loadProjectConfig, nowIso, readJsonIfExists, withDirectoryLock, writeJsonAtomic } from "./config.mjs";
 import { appendTimelineStage, reviewTimelineStage } from "./timeline.mjs";
@@ -261,9 +263,16 @@ function recordArtifactVerdict(projectRoot, task, dir, { verdict, reviewer, summ
   };
   resolveContainedPath(dir, REVIEW_FILE);
   writeJsonAtomic(path.join(dir, REVIEW_FILE), record);
-  appendTimelineStage(projectRoot, task.id, reviewTimelineStage(record));
+  const active = task.currentStepId ? resolveTaskFlow(task, listFlows(projectRoot)) : null;
+  const reviewing = active?.step.kind === "review_gate" && task.currentStepId === active.step.id;
+  const hasFollowingStep = reviewing && active.index < active.flow.steps.length - 1;
+  const status = reviewing ? stepStatus(active.step) : "review";
+  appendTimelineStage(projectRoot, task.id, {
+    ...reviewTimelineStage(record), stepId: reviewing ? active.step.id : undefined,
+  });
   updateBoardTask(projectRoot, task.id, {
-    status: ["PASS", "ESCALATE"].includes(finalVerdict) ? "needs_human" : "review",
+    status: finalVerdict === "ESCALATE" || (finalVerdict === "PASS" && !hasFollowingStep) ? "needs_human" : status,
+    currentStepId: reviewing ? active.step.id : undefined,
     appendLog: `盲审 / Review: ${finalVerdict} (${reviewer}) ${summary}`.trim(),
   });
   return record;

@@ -7,10 +7,7 @@ export const TUNNEL_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 export const HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 export const MUTATIONS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
-export function isPeerId(value) {
-  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value) &&
-    !/\s/.test(value) && !["self", "local"].includes(value.toLowerCase());
-}
+export { isPeerId } from "../ui/public/identifiers.js";
 
 export function peerRequestPath(method, raw) {
   const url = requestUrl(raw);

@@ -90,6 +90,18 @@ export function createHubClient(projectRoot, { project = hubProjectSlug(projectR
     project, credentials, call,
     projects: () => request("/_hub/projects?project=" + encodeURIComponent(project)),
     getTask,
+    listFlows: () => call("/api/flows"),
+    async saveFlow(flow, { mode = "upsert" } = {}) {
+      if (mode === "create") return call("/api/flows", "POST", flow);
+      try {
+        return await call(`/api/flows/${encodeURIComponent(flow?.id)}`, "PUT", flow);
+      } catch (error) {
+        if (mode !== "upsert" || error.status !== 404) throw error;
+        return call("/api/flows", "POST", flow);
+      }
+    },
+    deleteFlow: (id) => call(`/api/flows/${encodeURIComponent(id)}`, "DELETE"),
+    stepFlow: (id, body) => call(taskRoute(id) + "/flow", "POST", body),
     createTask: (body) => call("/api/tasks", "POST", body),
     updateTask: (id, body) => call(taskRoute(id), "PATCH", body),
     recordReview: (id, body) => call(taskRoute(id) + "/review", "POST", body),
@@ -159,6 +171,17 @@ export function importHubBoard(projectRoot, client) {
   const files = new Map();
   for (const relative of ["project.json", "qa-matrix.json", "qa-cases", "board/tasks", "board/archive"]) {
     collectFiles(files, path.join(source, relative), relative);
+  }
+  const flowDir = resolveContainedPath(projectRoot, ".duoship/flows");
+  if (fs.lstatSync(flowDir, { throwIfNoEntry: false })?.isDirectory()) {
+    for (const name of fs.readdirSync(flowDir)) {
+      if (!name.startsWith(".") && name.endsWith(".json")) {
+        const file = path.join(flowDir, name);
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile()) throw new Error(`Expected a regular flow file: ${name}`);
+        files.set(`flows/${name}`, file);
+      }
+    }
   }
   collectFiles(files, getDefaultArtifactsRoot(projectRoot), "artifacts");
   for (const task of [...listBoardTasks(projectRoot), ...listArchivedTasks(projectRoot)]) {

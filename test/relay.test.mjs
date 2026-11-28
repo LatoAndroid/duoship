@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
 import { createTaskWorkspace } from "../src/core/worktree.mjs";
+import { saveFlow } from "../src/core/flows.mjs";
 import { createHubClient } from "../src/relay/hub-client.mjs";
 import { createServiceManager } from "../src/core/service.mjs";
 import { createBoardTask, getBoardTask, normalizeImportedTask } from "../src/core/board.mjs";
@@ -1625,14 +1626,14 @@ test("对等设备共用任务、实时事件、QA、作业和 commit 绑定的�
   let changes = "";
   (await events.incoming).on("data", (chunk) => { changes += chunk; });
   const taskId = "shared-task";
-  const task = await hubA.createTask({ id: taskId, title: "Shared board", flowId: { name: "fixture" }, worktreeNode: "device-a" });
+  const task = await hubA.createTask({ id: taskId, title: "Shared board", flowId: "duoship-standard", worktreeNode: "device-a" });
   assert.equal(task.createdByNode, "device-a");
   await until(() => changes.includes("event: board_changed") && changes.includes('"projectId":"same-project"'));
   const list = await hubB.call("/api/tasks");
   assert.equal(list.tasks[0].id, taskId);
   await hubB.updateTask(taskId, { priority: "high", anotherExtension: ["a"] });
   const shared = (await req("/api/state", { headers: browser })).json().tasks[0];
-  assert.deepEqual(shared.flowId, { name: "fixture" });
+  assert.equal(shared.flowId, "duoship-standard");
   assert.equal(shared.worktreeNode, "device-a");
   assert.deepEqual(shared.anotherExtension, ["a"]);
   await hubB.appendTimeline(taskId, { stageId: "phase-note", phase: "coding", status: "passed", summary: "共享进度" });
@@ -1926,12 +1927,15 @@ test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运
     local: { command: process.execPath, args: ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`] },
   }, adapters: { injected: { command: process.execPath, args: ["-v"] } } });
   writeJson(path.join(meta, "qa-matrix.json"), { version: 1, targets: [], suites: [] });
+  saveFlow(project, { id: "migration-flow", name: "Migration", steps: [{ id: "code", title: "Code", kind: "agent" }] });
+  saveFlow(project, { id: "migration-artifact", name: "Migration artifact", taskKind: "artifact",
+    steps: [{ id: "deliver", title: "Deliver", kind: "human_gate", action: "artifact_deliver" }] });
   const importedTask = createBoardTask(project, { id: "archived-code", title: "History", flowId: "migration-flow", worktreeNode: "cli-device" });
   const archive = path.join(meta, "board", "archive", "archived-code.md");
   fs.mkdirSync(path.dirname(archive));
   fs.renameSync(importedTask.filePath, archive);
   const legacy = createBoardTask(project, { id: "legacy-artifact", title: "Legacy artifact", taskKind: "artifact",
-    artifactDir: "custom-output", deliveryHook: "local", flowId: "migration-flow" });
+    artifactDir: "custom-output", deliveryHook: "local", flowId: "migration-artifact" });
   const dir = resolveArtifactDir(project, legacy);
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "deliverable.txt"), "migrated content");
@@ -1943,6 +1947,15 @@ test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运
   writeJson(path.join(qaDir, "run-result.json"), { taskId: "archived-code", targetId: "qa-mac", status: "pass",
     cases: [{ id: "smoke", title: "Smoke", status: "pass", screenshots: [{ path: "shot.png" }], gifs: [{ path: "motion.gif" }] }] });
 
+  const invalidFlow = path.join(meta, "flows", "invalid.json");
+  writeJson(invalidFlow, { id: "invalid", name: "Invalid", steps: [{ id: "only", title: "Only", kind: "agent", onFail: "only" }] });
+  const rejected = await run(["hub", "import", project]);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /earlier step/);
+  const deviceCred = { relay: base, token: device.peerToken, peerId: device.peerId };
+  const hub = createHubClient(project, { credentials: deviceCred });
+  assert.deepEqual((await hub.call("/api/tasks")).tasks, []);
+  fs.unlinkSync(invalidFlow);
   const migration = await run(["hub", "import", project]);
   assert.equal(migration.status, 0, migration.stderr);
   assert.ok(JSON.parse(migration.stdout).imported >= 8);
@@ -1951,12 +1964,10 @@ test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运
   assert.equal(JSON.parse(replay.stdout).imported, 0);
   assert.ok(fs.existsSync(archive));
   assert.ok(fs.existsSync(path.join(dir, "deliverable.txt")));
-  const deviceCred = { relay: base, token: device.peerToken, peerId: device.peerId };
-  const hub = createHubClient(project, { credentials: deviceCred });
   const state = await hub.call("/api/state");
   assert.equal(state.archivedTasks[0].flowId, "migration-flow");
   assert.equal(state.archivedTasks[0].worktreeNode, "cli-device");
-  assert.equal(state.tasks[0].flowId, "migration-flow");
+  assert.equal(state.tasks[0].flowId, "migration-artifact");
   assert.deepEqual(state.project.deliveryHooks, {});
   assert.deepEqual(state.project.adapters, {});
   const configs = fs.readdirSync(path.join(hubDir, "projects")).map((name) => path.join(hubDir, "projects", name, ".duoship", "project.json"));
@@ -1977,16 +1988,20 @@ test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运
   assert.equal(delivered.json().task.status, "shipped");
   assert.equal(fs.existsSync(marker), false);
 
-  const create = await run(["task", "create", "--id", "cli-task", "--title", "From CLI"]);
+  const show = await run(["flow", "show", "migration-flow"]);
+  assert.equal(show.status, 0, show.stderr);
+  assert.equal(JSON.parse(show.stdout).steps[0].id, "code");
+  const create = await run(["task", "create", "--id", "cli-task", "--title", "From CLI", "--flow", "migration-flow"]);
   assert.equal(create.status, 0, create.stderr);
   assert.equal(JSON.parse(create.stdout).createdByNode, "cli-device");
+  assert.equal(JSON.parse(create.stdout).flowId, "migration-flow");
   const timeline = await run(["timeline", "append", "--task", "cli-task", "--phase", "coding", "--summary", "CLI note"]);
   assert.equal(timeline.status, 0, timeline.stderr);
   const list = await run(["task", "list", "--json"]);
   assert.equal(list.status, 0, list.stderr);
   assert.ok(JSON.parse(list.stdout).some(({ id }) => id === "cli-task"));
   const names = ["duoship_projects_list", "duoship_board_create", "duoship_board_update", "duoship_timeline_append", "duoship_board_list"];
-  const inputs = [{}, { id: "mcp-task", title: "MCP", flowId: "opaque" },
+  const inputs = [{}, { id: "mcp-task", title: "MCP", flowId: "migration-flow" },
     { task_id: "mcp-task", worktreeNode: "cli-device" }, { task_id: "mcp-task", phase: "coding", summary: "MCP note" }, {}];
   async function mcpCall(name, args, id = 1) {
     const message = JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) + "\n";
@@ -1999,8 +2014,15 @@ test("CLI invite、join、task、timeline、MCP 和 board import 使用同一运
   }
   // 工具互相依赖，逐次调用以模拟使用同一个客户端的后续操作。
   for (const [index, name] of names.entries()) await mcpCall(name, inputs[index], index);
+  const mcpFlow = { id: "hub-mcp-flow", name: "Shared MCP flow", steps: [{ id: "write", title: "Write", kind: "agent" }] };
+  assert.equal((await mcpCall("duoship_flow_save", { flow: mcpFlow })).id, mcpFlow.id);
+  assert.ok((await mcpCall("duoship_flows_list", {})).flows.some(({ id }) => id === mcpFlow.id));
+  const flowStep = await mcpCall("duoship_flow_step", { task_id: "mcp-task", action: "start" });
+  assert.equal(flowStep.stage.stepId, "code");
+  assert.equal((await mcpCall("duoship_timeline_append", { task_id: "mcp-task", phase: "coding", step_id: "code" })).stepId, "code");
+  assert.deepEqual(await mcpCall("duoship_flow_delete", { flow_id: mcpFlow.id }), { deleted: true });
   const fromMcp = await hub.getTask("mcp-task");
-  assert.equal(fromMcp.flowId, "opaque");
+  assert.equal(fromMcp.flowId, "migration-flow");
   assert.equal(fromMcp.worktreeNode, "cli-device");
   assert.ok((await hub.call("/api/tasks/mcp-task/timeline")).stages.some((stage) => stage.summary === "MCP note"));
   await mcpCall("duoship_qa_ingest", { source_dir: qaDir, result: {
@@ -2296,4 +2318,115 @@ test("Hub 接收客户端原样配置时仍移除命令，且拒绝替换性文�
   assert.equal((await commit(collision)).status, 409);
   const tasks = (await req(project + "/api/tasks", { headers: device.auth })).json().tasks;
   assert.deepEqual(tasks.map(({ id, body }) => [id, body]), [["raw-task", "Original"]]);
+});
+
+test("本地流程 REST CRUD、切换步骤和外部文件编辑实时同步", { timeout: 15_000 }, async (t) => {
+  const root = tempDir(t);
+  const projectRoot = path.join(root, "project");
+  fs.mkdirSync(projectRoot);
+  const previous = process.env.DUOSHIP_HOME;
+  process.env.DUOSHIP_HOME = path.join(root, "state");
+  const net = testNetwork(t);
+  const ui = await net.listen(startUiServer, createUiServer, { projectRoot, mode: "local" });
+  t.after(async () => {
+    net.close();
+    await ui.stop();
+    if (previous === undefined) delete process.env.DUOSHIP_HOME;
+    else process.env.DUOSHIP_HOME = previous;
+  });
+  const request = (route, options) => net.request(ui.url + route, options);
+  const sse = net.open(ui.url + "/api/events");
+  t.after(() => sse.req.destroy());
+  let events = "";
+  (await sse.incoming).on("data", (data) => { events += data; });
+  const definition = { id: "local-flow", name: "Initial", steps: [
+    { id: "make", kind: "agent", title: "Make" }, { id: "verify", kind: "qa_gate", title: "Verify" },
+  ] };
+  assert.equal((await request("/api/flows")).json().flows.length, 4);
+  const created = await request("/api/flows", postJson(definition));
+  assert.equal(created.status, 201, created.text());
+  await until(() => events.includes("event: board_changed"));
+  const file = path.join(projectRoot, ".duoship", "flows", "local-flow.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), created.json());
+  assert.equal((await request("/api/flows", postJson(definition))).status, 409);
+  const put = async (id, body) => request("/api/flows/" + id, { ...postJson(body), method: "PUT" });
+  assert.equal((await put("local-flow", { ...definition, id: "different-id" })).status, 400);
+  assert.equal((await put("fast-solo", { ...definition, id: "fast-solo" })).status, 400);
+  assert.equal((await put("gone", { ...definition, id: "gone" })).status, 404);
+  const { id, ...patch } = definition;
+  assert.equal((await put(id, { ...patch, name: "Edited" })).status, 200);
+  await delay(450);
+  events = "";
+  writeJsonAtomic(file, { ...definition, name: "External change" });
+  await until(() => events.includes("event: board_changed"));
+  assert.ok((await request("/api/state?summary=1")).json().flows.some(({ name }) => name === "External change"));
+
+  const task = (await request("/api/tasks", postJson({ id: "uses-flow", flowId: id }))).json();
+  const advance = (body) => request(`/api/tasks/${task.id}/flow`, postJson(body));
+  const started = await advance({ action: "start" });
+  assert.equal(started.status, 200, started.text());
+  assert.equal(started.json().task.currentStepId, "make");
+  const passed = await advance({ action: "pass", stepId: "make" });
+  assert.equal(passed.json().task.status, "testing");
+  await until(() => events.includes("event: timeline_delta") && events.includes('"uses-flow"'));
+  assert.ok((await request("/api/tasks/uses-flow/timeline")).json().stages.some(({ stepId }) => stepId === "make"));
+  assert.equal((await request("/api/flows/duoship-standard", { method: "DELETE" })).status, 400);
+  assert.equal((await request("/api/flows/" + id, { method: "DELETE" })).status, 200);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal((await request("/api/flows/" + id, { method: "DELETE" })).status, 404);
+});
+
+test("Hub 流程 REST、客户端、导入校验及外部编辑通知共享工作台", { timeout: 15_000 }, async (t) => {
+  const { req, browser, join, root, hubDir, openEvents } = await sharedHubFixture(t);
+  const project = "flow-hub";
+  const device = await join("flow-device");
+  const hub = createHubClient(root, { project, credentials: device.credentials });
+  const first = { id: "hub-flow", name: "Hub flow", steps: [
+    { id: "draft", title: "Draft", kind: "agent" },
+    { id: "approve", title: "Approve", kind: "human_gate", action: "approve" },
+  ] };
+  assert.equal((await hub.projects()).activeId, project);
+  const selected = await req("/api/projects/active", { ...postJson({ id: project }, browser), method: "PUT" });
+  assert.equal(selected.status, 200, selected.text());
+  const events = await openEvents();
+  t.after(() => events.req.destroy());
+  let messages = "";
+  (await events.incoming).on("data", (data) => { messages += data; });
+  assert.equal((await hub.saveFlow(first)).id, first.id);
+  assert.equal((await hub.saveFlow({ ...first, name: "Updated" })).name, "Updated");
+  await until(() => messages.includes("event: board_changed") && messages.includes('"projectId":"flow-hub"'));
+  assert.ok((await hub.listFlows()).flows.some(({ name }) => name === "Updated"));
+  const task = await hub.createTask({ id: "flow-task", flowId: first.id });
+  assert.equal((await hub.stepFlow(task.id, { action: "start" })).stage.stepId, "draft");
+  assert.equal((await hub.stepFlow(task.id, { action: "pass" })).task.status, "needs_human");
+  await until(() => messages.includes("event: timeline_delta"));
+  await assert.rejects(hub.saveFlow({ ...first, command: "echo forbidden" }), { status: 400 });
+  await assert.rejects(hub.saveFlow({ ...first, id: "fast-solo" }), { status: 400 });
+
+  const projectDir = fs.readdirSync(path.join(hubDir, "projects")).find((entry) => entry.startsWith(project + "-"));
+  const file = path.join(hubDir, "projects", projectDir, ".duoship", "flows", "hub-flow.json");
+  await delay(450);
+  messages = "";
+  writeJsonAtomic(file, { ...first, name: "Hub disk edit" });
+  await until(() => messages.includes("event: board_changed"));
+  assert.ok((await req("/api/state", { headers: browser })).json().flows.some(({ name }) => name === "Hub disk edit"));
+
+  const imported = { ...first, id: "imported" };
+  const bytes = (value) => Buffer.from(JSON.stringify(value));
+  for (const [name, definition] of [
+    ["flows/fast-solo.json", { ...first, id: "fast-solo" }],
+    ["flows/imported.json", { ...imported, steps: [{ ...imported.steps[0], hook: "run" }] }],
+    ["flows/imported.json", { ...imported, id: "wrong-id" }],
+    ["flows/imported.json", { ...imported, steps: [{ ...imported.steps[0], onFail: "draft" }] }],
+  ]) {
+    await assert.rejects(hub.importFiles(new Map([
+      ["board/tasks/no-partial.md", Buffer.from("Must not import")], [name, bytes(definition)],
+    ])), { status: 400 });
+  }
+  assert.equal(await hub.getTask("no-partial"), null);
+  const valid = new Map([["flows/imported.json", bytes(imported)]]);
+  assert.deepEqual(await hub.importFiles(valid), { imported: 1, unchanged: 0 });
+  assert.deepEqual(await hub.importFiles(valid), { imported: 0, unchanged: 1 });
+  assert.deepEqual(await hub.deleteFlow(first.id), { deleted: true });
+  assert.equal((await hub.stepFlow(task.id, { action: "start" })).task.flowId, "duoship-standard");
 });

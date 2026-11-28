@@ -7,6 +7,7 @@
  * Strict protocol invariant: stdout carries ONLY JSON-RPC frames; all logs go to stderr.
  */
 
+import { advanceTaskFlow, deleteFlow, listFlows, saveFlow } from "../core/flows.mjs";
 import path from "node:path";
 import readline from "node:readline";
 import {
@@ -98,6 +99,38 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { project_root: { type: "string" } }, additionalProperties: false },
   },
   {
+    name: "duoship_flows_list",
+    description: "List built-in and project flow definitions.",
+    inputSchema: { type: "object", properties: { project_root: { type: "string" } }, additionalProperties: false },
+  },
+  {
+    name: "duoship_flow_save",
+    description: "Create or update a custom declarative flow.",
+    inputSchema: {
+      type: "object", required: ["flow"], additionalProperties: false,
+      properties: { project_root: { type: "string" }, flow: { type: "object" } },
+    },
+  },
+  {
+    name: "duoship_flow_delete",
+    description: "Delete a custom flow. Tasks using it fall back to their default preset.",
+    inputSchema: {
+      type: "object", required: ["flow_id"], additionalProperties: false,
+      properties: { project_root: { type: "string" }, flow_id: { type: "string" } },
+    },
+  },
+  {
+    name: "duoship_flow_step",
+    description: "Start, pass, fail, or go to a task flow step. Land or deliver through their dedicated tools.",
+    inputSchema: {
+      type: "object", required: ["task_id", "action"], additionalProperties: false,
+      properties: {
+        ...taskInput, action: { type: "string", enum: ["start", "pass", "fail", "goto"] },
+        step_id: { type: "string", description: "Destination for goto. Otherwise, optionally verify the current step." },
+      },
+    },
+  },
+  {
     name: "duoship_board_list",
     description: "List all Kanban task cards in `.duoship/board/tasks/`.",
     inputSchema: { type: "object", properties: { project_root: { type: "string" } }, additionalProperties: false },
@@ -112,6 +145,7 @@ const TOOLS = [
         id: { type: "string" },
         title: { type: "string" },
         taskKind: { type: "string", enum: ["code", "artifact"] },
+        flowId: { type: "string" },
         artifactDir: { type: "string" },
         deliveryHook: { type: "string" },
         description: { type: "string" },
@@ -141,6 +175,8 @@ const TOOLS = [
       properties: {
         project_root: { type: "string" },
         task_id: { type: "string" },
+        flowId: { type: "string" },
+        currentStepId: { type: "string" },
         status: { type: "string", enum: ["backlog", "coding", "review", "needs_human", "testing", "shipped"] },
         priority: { type: "string" },
         artifactDir: { type: "string" },
@@ -174,6 +210,7 @@ const TOOLS = [
         project_root: { type: "string" },
         task_id: { type: "string" },
         stage_id: { type: "string" },
+        step_id: { type: "string" },
         phase: { type: "string", enum: TIMELINE_PHASES },
         status: { type: "string", enum: TIMELINE_STATUSES },
         title: { type: "string" },
@@ -436,6 +473,16 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
     switch (name) {
       case "duoship_env_detect":
         return detectEnvironment(root);
+      case "duoship_flows_list":
+        return hubBoard()?.listFlows() ?? { flows: listFlows(root) };
+      case "duoship_flow_save":
+        return hubBoard()?.saveFlow(args.flow) ?? saveFlow(root, args.flow);
+      case "duoship_flow_delete":
+        return hubBoard()?.deleteFlow(args.flow_id) ?? deleteFlow(root, args.flow_id);
+      case "duoship_flow_step": {
+        const input = { action: args.action, stepId: args.step_id };
+        return hubBoard()?.stepFlow(args.task_id, input) ?? advanceTaskFlow(root, args.task_id, input);
+      }
       case "duoship_board_list":
         return hubBoard()?.call("/api/tasks") ?? { projectRoot: root, tasks: listBoardTasks(root) };
       case "duoship_board_create": {
@@ -450,7 +497,7 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
       case "duoship_capture_pull":
         return await client.pullRemoteCapture(args.peer, args.task_id);
       case "duoship_timeline_append": {
-        const input = { ...args, stageId: args.stage_id };
+        const input = { ...args, stageId: args.stage_id, stepId: args.step_id };
         return hubBoard()?.appendTimeline(args.task_id, input) ?? mutateTaskTimeline(root, args.task_id, input);
       }
       case "duoship_worktree_create": {

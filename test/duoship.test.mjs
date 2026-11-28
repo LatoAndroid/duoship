@@ -1616,10 +1616,10 @@ test("看板扩展字段排除原型属性，保留普通字段", () => {
   const root = fs.mkdtempSync(path.join(testRoot, "board-extension-"));
   const keys = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "__defineGetter__"];
   const extensions = Object.fromEntries(keys.map((key) => [key, "invalid"]));
-  const task = createBoardTask(root, { id: "extension-case", ...extensions, flowId: "created" });
-  updateBoardTask(root, task.id, { ...extensions, flowId: "updated" });
+  const task = createBoardTask(root, { id: "extension-case", ...extensions, flowId: "fast-solo" });
+  updateBoardTask(root, task.id, { ...extensions, flowId: "cross-review" });
   const saved = getBoardTask(root, task.id);
-  assert.equal(saved.flowId, "updated");
+  assert.equal(saved.flowId, "cross-review");
   const exported = fs.readFileSync(task.filePath, "utf8").split("\n");
   const original = ["---", ...keys.map((key) => `${key}: "invalid"`), 'flowId: "imported"', "---", ""].join("\n");
   const imported = normalizeImportedTask(original, task.id).split("\n");

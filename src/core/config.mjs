@@ -1,3 +1,4 @@
+import { MODEL_NAME_RE, REASONING_EFFORTS, validateModelName, validateReasoningEffort } from "../ui/public/identifiers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 /**
  * DuoShip configuration, path resolution, and security boundaries.
@@ -20,31 +21,14 @@ export const DEFAULT_SENSITIVE_PATTERNS = [
 ];
 
 export const AGENT_ROLES = ["orchestrator", "executor", "reviewer", "qaRunner"];
-export const REASONING_EFFORTS = ["", "low", "medium", "high", "xhigh"];
 export const DEFAULT_MODEL_CATALOG = {
   codex: ["gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex"],
   custom: [],
 };
 
-const MODEL_NAME_RE = /^[a-zA-Z0-9._:/@-]{1,128}$/;
 const ADAPTER_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
 
-export function validateModelName(model) {
-  const s = String(model ?? "").trim();
-  if (!s) return "";
-  if (!MODEL_NAME_RE.test(s)) {
-    throw new Error(`Invalid model identifier "${model}". Allowed characters: letters, digits, . _ : / @ -`);
-  }
-  return s;
-}
-
-export function validateReasoningEffort(effort) {
-  const s = String(effort ?? "").trim().toLowerCase();
-  if (!REASONING_EFFORTS.includes(s)) {
-    throw new Error(`Invalid reasoningEffort "${effort}". Allowed: ${REASONING_EFFORTS.filter(Boolean).join(", ")} (or empty).`);
-  }
-  return s;
-}
+export { REASONING_EFFORTS, validateModelName, validateReasoningEffort };
 
 export function normalizeRoleProfile(rawEntry, fallbackAdapter = "codex") {
   if (typeof rawEntry === "string") {

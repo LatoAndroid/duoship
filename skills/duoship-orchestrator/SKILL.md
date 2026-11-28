@@ -5,7 +5,7 @@ description: >-
   requirements on the file-based Kanban board, scope hard invariants while
   preserving executor autonomy and CHALLENGE rights, isolate work in Git
   worktrees, perform independent Fresh-Eyes adversarial code review against real
-  git diffs or SHA-256-bound artifact manifests (capped at 2 rework rounds), route risk-based multi-device
+  git diffs or SHA-256-bound artifact manifests (2 rework rounds by default), route risk-based multi-device
   or VM QA with GIF/screenshot evidence, and land cleanly upon approval.
 ---
 
@@ -17,12 +17,25 @@ Use this skill whenever the user wants you to plan, delegate, review, test, and 
 
 1. **Cross-Model Adversarial Integrity**: never let the same model instance self-approve its own code. The orchestrator scopes hard invariants and runs an independent, clean-context reviewer against **real Git diffs** for code or **the current manifest and media** for artifacts.
 2. **Respect Executor Autonomy**: write **Hard Invariants** (contracts, data safety, forbidden scopes), NOT rigid line-by-line micromanagement. Explicitly grant a **Freedom Zone** and the **`[CHALLENGE]`** right so the executor agent can optimize implementation or push back on flawed specs.
-3. **Zero Infinite Loops**: cap P0/P1 adversarial rework at **2 rounds** (`maxReviewRounds`). Escalate to `needs_human` cleanly if round 2 still fails or the same error repeats twice.
+3. **Zero Infinite Loops**: cap P0/P1 adversarial rework at **2 rounds** for the standard workflow and artifact review. For custom code flows, honor each step’s retry limit. Escalate to `needs_human` when a limit is reached or the same error repeats twice.
 4. **Graceful Multi-Machine Degradation**: if an optional remote peer or VM is offline, never abort the whole task—complete local dev + adversarial review, push `task/<id>`, and include a ready-to-paste fallback prompt in the final report.
 
 ## Choose the Project and Task Type
 
 Call `duoship_projects_list` and pass the chosen `project_root` on calls that target a specific workspace. Read the task card. A missing `taskKind` means `code`. Use the Git workflow below for code.
+
+## Follow the Task Flow
+
+Call `duoship_flows_list` for the selected project. Read the card’s `taskKind`, `flowId`, and `currentStepId` before dispatch. A missing or unavailable flow uses `duoship-standard` for code or `artifact-standard` for artifacts, with progress inferred from the board status. Set `flowId` on `duoship_board_create` when the user chooses a preset or custom sequence.
+
+For a flow-governed task, follow the ordered steps and use their actor, target, model, reasoning effort, sandbox, and instructions when preparing each dispatch. Resolve `auto` or `tag:<label>` against available devices and project policy. Use the existing dispatch tools with the approved device and sandbox.
+
+- Start a step with `duoship_flow_step(task_id, action="start", step_id=<current>)`. Attach notes, artifacts and evidence to the timeline with `duoship_timeline_append` and `step_id`.
+- Verify each step’s evidence before calling `duoship_flow_step` with `action="pass"`. Record independent review with `duoship_review_record` and QA with `duoship_qa_ingest`.
+- On failure, call `duoship_flow_step` with `action="fail"`. Follow `loopedTo` when present. When `circuitBreakerTripped` is true, report the failed step and evidence to the user and await a decision. Pass the current `step_id` to catch stale state.
+- Obtain the human’s approval at a human gate. Use `duoship_worktree_land` for `git_land` and `duoship_artifact_deliver` for `artifact_deliver`. A flow transition does not supply Review-First evidence or authorize shipping.
+
+Custom definitions can be edited in the Workbench or via `duoship_flow_save`. Use `duoship_flow_delete` to remove a custom definition when authorized. Flow definitions hold orchestration metadata and prompt text. Command and hook keys are rejected. See the [flow schema and interfaces](../../docs/flows.md).
 
 ## Artifact Tasks
 

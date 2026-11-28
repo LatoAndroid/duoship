@@ -1,6 +1,7 @@
 import { createArtifactView } from "./artifact-view.js";
 import { button, element, setText } from "./dom.js";
 import { BOARD_LANES, taskLane } from "./board-view.js";
+import { resolveTaskFlow } from "./flow-state.js";
 import { taskBlockers } from "./task-state.js";
 import { createQaView } from "./qa-view.js";
 import { createTimelineView, patchStepper } from "./timeline-view.js";
@@ -145,11 +146,15 @@ export function createTaskSheet(root, options) {
     const artifactBlocked = artifact && (!deliverables?.reviewPassed || deliverables.verified === false);
     const blocked = challengeActive || failedQa || (artifact ? artifactBlocked : failedReview);
     const accepting = status === "needs_human";
+    const flows = options.flows?.();
+    const { step, flow, index } = resolveTaskFlow(task, flows);
+    const approveStep = step.kind === "human_gate" && (!step.action || step.action === "approve") &&
+      (index < flow.steps.length - 1 || !artifact);
     const limitReached = artifact && task.reviewRound >= 2;
     const canRevise = !limitReached && (accepting || (artifact && status === "review") ||
       (challengeActive && ["coding", "review", "testing"].includes(status)));
     const key = JSON.stringify([status, challengeActive, failedQa, failedReview, !!timeline, !!qa?.targets?.length,
-      busy, revisionOpen, continuation, lang(), isDev(), task.archived, artifactBlocked, hookLabel, limitReached]);
+      busy, revisionOpen, continuation, lang(), isDev(), task.archived, artifactBlocked, hookLabel, limitReached, step.id, approveStep]);
     if (key !== actionsKey) {
       actionsKey = key;
       toolbar.replaceChildren();
@@ -165,6 +170,8 @@ export function createTaskSheet(root, options) {
         if (qa?.targets?.length) append("workbench.export", "ghost", () => act("export"));
       } else if (status === "backlog") {
         append("workbench.copyLaunch", "primary", () => act("launch"));
+      } else if (accepting && approveStep && !challengeActive) {
+        append("flows.approve", "primary", () => act("flow", { action: "pass", stepId: step.id }));
       } else if (accepting && timeline) {
         if (!blocked && artifact) {
           if (hookLabel) append(hookLabel, "primary", () => act("deliver", { mode: "hook", hookId: task.deliveryHook }));
@@ -204,9 +211,9 @@ export function createTaskSheet(root, options) {
     }
     timing.hidden = !artifact;
     insert.hidden = !artifactView.hasPlayer();
-    const stepLabel = (key) => artifact && ["step.coding", "step.land"].includes(key)
-      ? t(`artifact.${key.split(".").at(-1)}`) : t(key);
-    patchStepper(options.stepper, status, stepLabel, blocked);
+    patchStepper(options.stepper, task, flows, {
+      t, zh: lang() === "zh-CN", dev: isDev(), blocked: challengeActive || (accepting && !approveStep && blocked),
+    });
   }
 
   function showRevision() {

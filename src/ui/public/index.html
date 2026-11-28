@@ -33,6 +33,7 @@
 
       <nav class="tabs" data-i18n-label="nav.main">
         <button class="tab active" data-tab="board" data-i18n="nav.board">Progress</button>
+        <button class="tab" data-tab="flows" data-i18n="nav.flows">Flows</button>
         <button class="tab" data-tab="nodes" data-i18n="nav.nodes">Devices</button>
       </nav>
 
@@ -104,6 +105,21 @@
         </div>
         <div id="kanban-grid" class="kanban-grid"></div>
         <div id="archive-view" class="archive-view hidden"></div>
+      </section>
+
+      <section id="view-flows" class="view hidden">
+        <div class="toolbar">
+          <h1 class="workbench-heading" data-i18n="nav.flows">Flows</h1>
+          <button type="button" id="btn-new-flow" class="btn btn-primary" data-i18n="flows.new">+ New flow</button>
+        </div>
+        <section class="flow-group" aria-labelledby="flows-custom-title">
+          <h2 id="flows-custom-title" data-i18n="flows.custom">Project flows</h2>
+          <div id="flows-custom" class="flow-list"></div>
+        </section>
+        <section class="flow-group" aria-labelledby="flows-builtins-title">
+          <h2 id="flows-builtins-title" data-i18n="flows.builtins">Built-in presets</h2>
+          <div id="flows-builtins" class="flow-list"></div>
+        </section>
       </section>
 
       <section id="view-nodes" class="view hidden">
@@ -202,6 +218,11 @@
         <span data-i18n="field.description">Details & things that must not break</span>
         <textarea name="description" class="textarea" rows="3" data-i18n-placeholder="field.descPlaceholder" placeholder="Describe the expected result in plain language…"></textarea>
       </label>
+      <label class="field">
+        <span data-i18n="flows.field">Flow</span>
+        <select class="select" name="flowId" id="modal-flow-select" aria-describedby="modal-flow-preview"></select>
+        <span id="modal-flow-preview" class="flow-chain muted" aria-live="polite"></span>
+      </label>
       <div class="field-row">
         <label class="field">
           <span data-i18n="field.priority">Priority</span>
@@ -273,6 +294,41 @@
       <div class="modal-footer">
         <button type="button" id="btn-cancel-modal" class="btn btn-dismiss" data-i18n="action.cancel">Cancel</button>
         <button type="submit" class="btn btn-primary" data-i18n="action.create">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="flow-editor-modal" class="modal flow-editor-modal" aria-labelledby="flow-editor-title">
+    <div class="modal-header">
+      <h2 id="flow-editor-title"></h2>
+      <button type="button" id="btn-close-flow-editor" class="icon-btn" data-i18n-label="action.close">✕</button>
+    </div>
+    <form id="flow-editor-form" class="modal-body" novalidate>
+      <div class="flow-mode" role="group" data-i18n-label="flows.editorMode">
+        <button type="button" class="btn btn-secondary" data-flow-mode="visual" aria-pressed="true" data-i18n="flows.visual">Visual</button>
+        <button type="button" class="btn btn-secondary" data-flow-mode="json" aria-pressed="false">JSON</button>
+      </div>
+      <div id="flow-visual-editor" class="flow-visual-editor"></div>
+      <label id="flow-json-panel" class="field" hidden>
+        <span data-i18n="flows.jsonDefinition">Flow definition</span>
+        <textarea id="flow-json-editor" class="textarea mono" rows="18" spellcheck="false" aria-describedby="flow-editor-error"></textarea>
+      </label>
+      <p id="flow-editor-error" class="inline-feedback error" role="status" hidden></p>
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-flow" class="btn btn-dismiss" data-i18n="action.cancel">Cancel</button>
+        <button type="submit" id="btn-save-flow" class="btn btn-primary" data-i18n="flows.save">Save flow</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="flow-delete-modal" class="modal" aria-labelledby="flow-delete-title">
+    <div class="modal-header"><h2 id="flow-delete-title" data-i18n="flows.deleteTitle">Delete flow?</h2></div>
+    <form id="flow-delete-form" class="modal-body">
+      <p id="flow-delete-description"></p>
+      <p id="flow-delete-error" class="inline-feedback error" role="status" hidden></p>
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-flow-delete" class="btn btn-dismiss" autofocus data-i18n="action.cancel">Cancel</button>
+        <button type="submit" id="btn-confirm-flow-delete" class="btn btn-danger" data-i18n="flows.delete">Delete</button>
       </div>
     </form>
   </dialog>

@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { assertSafeBasename, readJsonIfExists } from "../core/config.mjs";
+import { assertSafeBasename, readJsonIfExists, writeJsonAtomic } from "../core/config.mjs";
 import { normalizeImportedTask, validateImportedTaskId } from "../core/board.mjs";
+import { customFlowFiles, flowFile, MAX_CUSTOM_FLOWS, parseFlowFile, validateFlowId, withFlowStoreLock } from "../core/flows.mjs";
 import { resolveContainedPath } from "../core/deliverables.mjs";
 import { limitBytes, FileLimitError } from "../mesh/file-transfer.mjs";
 import { tokenMatches } from "./config.mjs";
@@ -27,6 +28,11 @@ function importPath(relative) {
     } catch (error) {
       throw new RelayRequestError(400, error.message);
     }
+    return relative;
+  }
+  const flow = relative.match(/^flows\/([^/]+)\.json$/);
+  if (flow) {
+    validateFlowId(flow[1], true);
     return relative;
   }
   if (/^(project|qa-matrix)\.json$/.test(relative) || /^qa-cases\/[^/]+\.md$/.test(relative) ||
@@ -56,7 +62,28 @@ function sameFile(first, second) {
 }
 
 export function commitImport(staging, files, projectRoot) {
-  const destRoot = path.join(projectRoot, ".duoship");
+  const flows = new Map();
+  for (const relative of files.keys()) {
+    if (!relative.startsWith("flows/")) continue;
+    try {
+      importPath(relative);
+      const id = path.basename(relative, ".json");
+      const from = resolveContainedPath(staging, relative);
+      flows.set(relative, parseFlowFile(from, id));
+    } catch (error) {
+      throw new RelayRequestError(400, error.message);
+    }
+  }
+  const install = () => installImport(staging, files, projectRoot, flows);
+  return flows.size ? withFlowStoreLock(projectRoot, install) : install();
+}
+
+function installImport(staging, files, projectRoot, flows) {
+  const destRoot = resolveContainedPath(projectRoot, ".duoship");
+  if (flows.size) {
+    const all = new Set([...customFlowFiles(projectRoot), ...[...flows.values()].map(({ id }) => `${id}.json`)]);
+    if (all.size > MAX_CUSTOM_FLOWS) throw new RelayRequestError(400, `A project can store up to ${MAX_CUSTOM_FLOWS} custom flows.`);
+  }
   fs.mkdirSync(destRoot, { recursive: true });
   const pending = [];
   for (const relative of files.keys()) {
@@ -83,15 +110,19 @@ export function commitImport(staging, files, projectRoot) {
         throw new RelayRequestError(409, `Task ${id} is already in the other board column (active or archived).`);
       }
     }
-    const to = resolveContainedPath(destRoot, relative);
-    if (!fs.existsSync(to)) pending.push([from, to]);
-    else if (!sameFile(from, to)) throw new RelayRequestError(409, `Hub already contains a different ${relative}. Import into a different project or reconcile the files.`);
+    const flow = flows.get(relative);
+    const to = flow ? flowFile(projectRoot, flow.id) : resolveContainedPath(destRoot, relative);
+    if (!fs.existsSync(to)) pending.push([from, to, flow]);
+    else if (flow ? JSON.stringify(flow) !== JSON.stringify(parseFlowFile(to, flow.id)) : !sameFile(from, to)) throw new RelayRequestError(409, `Hub already contains a different ${relative}. Import into a different project or reconcile the files.`);
   }
   const installed = [];
   try {
-    for (const [from, to] of pending) {
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.linkSync(from, to);
+    for (const [from, to, flow] of pending) {
+      if (flow) writeJsonAtomic(flowFile(projectRoot, flow.id), flow);
+      else {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.linkSync(from, to);
+      }
       installed.push(to);
     }
   } catch (error) {

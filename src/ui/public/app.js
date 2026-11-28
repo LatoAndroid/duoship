@@ -1,5 +1,7 @@
 import { createDemoWorkspaces } from "./demo-data.js";
 import { DICT } from "./i18n.js";
+import { createFlowEditor } from "./flow-editor.js";
+import { BUILTIN_FLOWS, flowPrompt, resolveTaskFlow, stepStatus } from "./flow-state.js";
 
 import { artifactUrl, setText, workbenchUrl } from "./dom.js";
 import { ACTIVE_STATUSES, createBoardView } from "./board-view.js";
@@ -7,10 +9,11 @@ import { createLightbox } from "./lightbox.js";
 import { createWorkbenchControls } from "./workbench-controls.js";
 import { createProjectSwitcher } from "./project-switcher.js";
 import { createTaskSheet } from "./task-sheet.js";
+const requestedTab = new URLSearchParams(location.search).get("tab");
 const state = {
   lang: localStorage.getItem("duoship_lang") || (navigator.language.startsWith("zh") ? "zh-CN" : "en-US"),
   viewMode: localStorage.getItem("duoship_view_mode") || "simple",
-  tab: new URLSearchParams(location.search).get("tab") === "nodes" ? "nodes" : "board",
+  tab: ["nodes", "flows"].includes(requestedTab) ? requestedTab : "board",
   layout: localStorage.getItem("duoship_layout") === "list" ? "list" : "board",
   activity: new Map(),
   showArchive: false,
@@ -22,6 +25,7 @@ const state = {
   detectedDefaults: {},
   availableAdapters: ["codex", "custom"],
   tasks: [],
+  flows: [...BUILTIN_FLOWS],
   archivedTasks: [],
   liveJobs: [],
   nodes: null,
@@ -206,6 +210,7 @@ function resetProjectView() {
   closeDrawer();
   if (sheet) finishDrawerClose();
   if ($("new-task-modal").open) closeNewTaskModal();
+  flowEditor.close();
   if ($("models-modal").open) closeModelsModal();
   state.modelsModalOpen = false;
   clearTimeout(state.modelsSaveTimer);
@@ -238,6 +243,7 @@ async function loadState(initial = false, requestedProject = null) {
       state.detectedDefaults = data.detectedDefaults || {};
       state.availableAdapters = data.availableAdapters || state.availableAdapters;
       state.tasks = data.tasks || [];
+      state.flows = data.flows || [...BUILTIN_FLOWS];
       state.archivedTasks = data.archivedTasks || [];
       if (initial || switched) state.liveJobs = data.liveJobs || [];
       $("demo-banner").classList.add("hidden");
@@ -278,6 +284,7 @@ function enableDemoMode(id) {
   state.detectedDefaults = state.demoBundle.detectedDefaults || {};
   state.availableAdapters = state.demoBundle.availableAdapters || state.availableAdapters;
   state.tasks = state.demoBundle.tasks;
+  state.flows = state.demoBundle.flows ||= [...BUILTIN_FLOWS];
   state.archivedTasks = state.demoBundle.archivedTasks || [];
   state.liveJobs = state.demoBundle.liveJobs || [];
   state.nodes = state.demoBundle.nodes;
@@ -374,6 +381,8 @@ function renderAll() {
   applyViewMode();
   applyI18n();
   renderBoard();
+  if (state.tab === "flows") flowEditor.render();
+  if ($("new-task-modal").open) updateFlowPicker();
   if (state.tab === "nodes") void renderNodesView();
   if (sheet) {
     renderCurrentSheet();
@@ -385,7 +394,15 @@ function renderAll() {
 async function patchTask(taskId, patch) {
   if (state.demoMode) {
     const idx = state.tasks.findIndex((x) => x.id === taskId);
-    if (idx >= 0) state.tasks[idx] = { ...state.tasks[idx], ...patch };
+    if (idx >= 0) {
+      const task = state.tasks[idx];
+      const next = { ...task, ...patch };
+      if (task.currentStepId && patch.currentStepId === undefined && patch.status && patch.status !== task.status) {
+        next.currentStepId = patch.status === "backlog" ? undefined :
+          resolveTaskFlow({ ...next, currentStepId: undefined }, state.flows).step.id;
+      }
+      state.tasks[idx] = next;
+    }
     state.demoBundle.tasks = state.tasks;
     renderAll();
     return;
@@ -402,6 +419,10 @@ let sheet;
 const timelineRequests = new Map();
 
 function launchPrompt(task, resume = false) {
+  return `${launchBrief(task, resume)}\n\n${flowPrompt(task, state.flows, isZh())}`;
+}
+
+function launchBrief(task, resume) {
   if (task.taskKind === "artifact") {
     return isZh()
       ? `请用 duoship-orchestrator ${resume ? "继续" : "启动"}内容产物任务「${task.id}」（${task.title}）。请用中文汇报，按任务要求制作、登记和盲审产物。`
@@ -456,6 +477,7 @@ function openDrawer(id) {
       });
     },
     hooks: () => state.project?.deliveryHooks || {},
+    flows: () => state.flows,
     onAction: sheetAction, onTargets: (qaTargets) => patchTask(id, { qaTargets }),
     onMove: (status) => patchTask(id, { status }),
     title: $("drawer-title"), meta: $("drawer-task-id"), stepper: $("pipeline-progress"),
@@ -543,6 +565,20 @@ async function sheetAction(action, task, value) {
   if (action === "copy") return copyText(value);
   const base = `/api/tasks/${encodeURIComponent(task.id)}`;
   if (state.demoMode) {
+    if (action === "flow") {
+      const { flow, index, step } = resolveTaskFlow(task, state.flows);
+      const following = flow.steps[index + 1];
+      if (!following && (task.taskKind === "artifact" || flow.steps.some(({ action }) => ["git_land", "artifact_deliver"].includes(action)))) {
+        throw new Error(t("flows.useShippingGate"));
+      }
+      const stages = state.demoBundle.timelines[task.id] ||= [];
+      stages.push({ id: `flow-${stages.length}`, stepId: step.id, phase: step.phase, status: "passed",
+        title: step.title, titleZh: step.titleZh });
+      await patchTask(task.id, { flowId: flow.id, currentStepId: following?.id || step.id,
+        status: following ? stepStatus(following) : "shipped" });
+      await refreshTimeline(task.id);
+      return;
+    }
     if (action === "archive" || action === "restore") {
       const from = action === "archive" ? state.tasks : state.archivedTasks;
       const to = action === "archive" ? state.archivedTasks : state.tasks;
@@ -620,6 +656,7 @@ function switchTab(tab) {
   document.querySelectorAll(".view").forEach((el) => el.classList.add("hidden"));
   $(`view-${tab}`).classList.remove("hidden");
   if (tab === "nodes") renderNodesView();
+  if (tab === "flows") flowEditor.render();
 }
 
 function bindEvents() {
@@ -695,6 +732,7 @@ function bindEvents() {
     const payload = Object.fromEntries(["title", "description", "priority", "qaLevel", "executorAdapter",
       "executorModel", "reviewerAdapter", "reviewerModel"].map((key) => [key, String(data.get(key) || "").trim()]));
     payload.taskKind = data.get("taskKind") || "code";
+    payload.flowId = data.get("flowId");
     Object.assign(payload, { repos: payload.taskKind === "code" ? data.getAll("repos") : [],
       qaTargets: data.getAll("qaTargets"), lang: state.lang });
     if (payload.taskKind === "artifact") {
@@ -731,8 +769,10 @@ const { renderBoard, renderLiveActivityBanner } = createBoardView({
   state, $, t, isZh, isDevMode, taskTitle, taskPlainSummary, formatStepText, formatShortDate,
   escapeHtml, apiJson, openDrawer, patchTask, showToast, showFeedbackBanner, loadState, renderAll,
 });
-const { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal } =
+const { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal, updateFlowPicker } =
   createWorkbenchControls({ state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast, copyText });
+
+const flowEditor = createFlowEditor({ state, $, t, isZh, apiJson, loadState, renderAll, showToast });
 
 async function switchLiveProject(url, method, body) {
   state.projectChangePending = true;
@@ -758,7 +798,7 @@ const projectSwitcher = createProjectSwitcher({
     const name = input.name || input.path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || t("projects.defaultName");
     workspaces.projects.push({ id, name, path: input.path });
     workspaces.bundles.set(id, { ...workspaces.bundles.get("demo-content"), project: { name, mode: "polyrepo" },
-      tasks: [], archivedTasks: [], timelines: {}, deliverables: {} });
+      flows: [...BUILTIN_FLOWS], tasks: [], archivedTasks: [], timelines: {}, deliverables: {} });
     enableDemoMode(id);
   },
 });

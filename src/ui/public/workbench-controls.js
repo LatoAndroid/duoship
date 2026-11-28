@@ -1,3 +1,4 @@
+import { BUILTIN_FLOWS, defaultFlowId, flowChain, flowLabel } from "./flow-state.js";
 const EFFORT_CHOICES = ["", "medium", "high", "xhigh"];
 const QA_EFFORT_CHOICES = ["", "low", "medium", "high", "xhigh"];
 const ROLE_ADAPTER_OPTIONS = {
@@ -391,9 +392,25 @@ export function createWorkbenchControls(options) {
     selectEl.onchange = fillList;
   }
 
+  function patchFlowPreview() {
+    const flow = (state.flows ?? BUILTIN_FLOWS).find(({ id }) => id === $("modal-flow-select").value);
+    $("modal-flow-preview").textContent = flowChain(flow, isZh());
+  }
+
+  function updateFlowPicker() {
+    const kind = $("new-task-form").elements.taskKind.value;
+    const select = $("modal-flow-select");
+    const previous = select.value;
+    const flows = (state.flows ?? BUILTIN_FLOWS).filter(({ taskKind }) => taskKind === kind);
+    select.replaceChildren(...flows.map((flow) => new Option(flowLabel(flow, "name", isZh()), flow.id)));
+    select.value = flows.some(({ id }) => id === previous) ? previous : defaultFlowId(kind);
+    patchFlowPreview();
+  }
+
   function updateTaskKind() {
     const { elements } = $("new-task-form");
     const artifact = elements.taskKind.value === "artifact";
+    updateFlowPicker();
     const hub = Boolean(state.hub);
     $("modal-repos-field").hidden = artifact;
     $("modal-artifact-options").hidden = !artifact;
@@ -411,6 +428,7 @@ export function createWorkbenchControls(options) {
       .map(([id, action]) => new Option(isZh() ? action.labelZh || action.label : action.label, id)));
     hook.value = [...hook.options].some((option) => option.value === previous) ? previous : "";
   }
+  $("modal-flow-select").addEventListener("change", patchFlowPreview);
   $("new-task-form").addEventListener("change", (event) => {
     if (event.target.name === "taskKind") updateTaskKind();
   });
@@ -447,6 +465,7 @@ export function createWorkbenchControls(options) {
     );
 
     $("modal-dev-options").open = isDevMode();
+    $("modal-flow-select").value = "";
     updateTaskKind();
     $("new-task-modal").showModal();
   }
@@ -455,5 +474,5 @@ export function createWorkbenchControls(options) {
     $("new-task-modal").close();
   }
 
-  return { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal, updateTaskKind };
+  return { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal, updateTaskKind, updateFlowPicker };
 }

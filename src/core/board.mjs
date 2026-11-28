@@ -11,10 +11,13 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { DUOSHIP_DIRNAME, loadProjectConfig, nowIso } from "./config.mjs";
+import { DUOSHIP_DIRNAME, loadProjectConfig, nowIso, withDirectoryLock } from "./config.mjs";
 import { appendTimelineStage, hasBoardPlan } from "./timeline.mjs";
 import { resolveArtifactDir } from "./deliverables.mjs";
 import { validateTaskId } from "./worktree.mjs";
+import { getFlow, listFlows } from "./flows.mjs";
+import { isFlowStepId } from "../ui/public/flow-schema.js";
+import { resolveTaskFlow } from "../ui/public/flow-state.js";
 
 export const BOARD_COLUMNS = [
   "backlog",
@@ -59,6 +62,9 @@ const FRONTMATTER_KEYS = [
     "id",
     "title",
     "taskKind",
+    "flowId",
+    "currentStepId",
+    "stepLoops",
     "artifactDir",
     "deliveryHook",
     "status",
@@ -121,6 +127,7 @@ export function normalizeImportedTask(content, id) {
   validateImportedTaskId(id);
   const { meta, body } = parseFrontmatter(content);
   meta.id = id;
+  if (meta.stepLoops !== undefined) meta.stepLoops = readStepLoops(meta.stepLoops, true);
   if (meta.taskKind === "artifact") meta.artifactDir = `.duoship/artifacts/${id}/deliverables`;
   const safe = Object.fromEntries(Object.entries(meta).filter(([key]) => isFrontmatterKey(key)));
   return `${serializeFrontmatter(safe)}
@@ -159,6 +166,7 @@ function readTask(fullPath, content, archived = false, useStoredId = false) {
     ...extensionFields(meta),
     id,
     ...readTaskKind(meta),
+    ...readTaskFlow(meta),
     title: meta.title || id,
     status: BOARD_COLUMNS.includes(meta.status) ? meta.status : archived ? "shipped" : "backlog",
     priority: meta.priority || "medium",
@@ -182,6 +190,62 @@ function readTask(fullPath, content, archived = false, useStoredId = false) {
     ...(archived ? { archived } : {}),
     body: body.trim(),
     filePath: fullPath,
+  };
+}
+
+function readStepLoops(raw, strict = false) {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(raw))) {
+    if (strict) throw new Error("Step loop counts must be an object.");
+    return undefined;
+  }
+  return Object.fromEntries(Object.entries(raw).filter(([key, value]) => {
+    const valid = isFlowStepId(key) && Number.isSafeInteger(value) && value >= 0;
+    if (strict && !valid) throw new Error("Invalid step loop count.");
+    return valid;
+  }));
+}
+
+function readTaskFlow(meta) {
+  return {
+    ...(meta.flowId !== undefined ? { flowId: meta.flowId } : {}),
+    ...(isFlowStepId(meta.currentStepId) ? { currentStepId: meta.currentStepId } : {}),
+    ...(meta.stepLoops !== undefined ? { stepLoops: readStepLoops(meta.stepLoops) } : {}),
+  };
+}
+
+function normalizeFlowFields(projectRoot, input, existing = {}) {
+  let { taskKind, flowId, currentStepId, stepLoops } = { ...existing, ...input };
+  taskKind ??= existing.taskKind;
+  flowId ??= existing.flowId;
+  currentStepId ??= existing.currentStepId;
+  stepLoops ??= existing.stepLoops;
+  const flowChanged = input.flowId !== undefined && flowId !== existing.flowId;
+  if (input.flowId !== undefined && input.flowId !== "") {
+    const flow = getFlow(projectRoot, input.flowId);
+    if (!flow) throw new Error("Flow not found.");
+    if (taskKind !== undefined && taskKind !== flow.taskKind) throw new Error("The flow and task must use the same task type.");
+    taskKind = flow.taskKind;
+  }
+  if (flowChanged) {
+    if (input.currentStepId === undefined) currentStepId = undefined;
+    if (input.stepLoops === undefined) stepLoops = undefined;
+  }
+  if (input.currentStepId !== undefined && input.currentStepId !== "") {
+    const flows = listFlows(projectRoot);
+    const flow = resolveTaskFlow({ taskKind, flowId }, flows).flow;
+    if (!flow.steps.some(({ id }) => id === input.currentStepId)) throw new Error("Choose a step in this task’s flow.");
+  } else if (existing.currentStepId && !flowChanged && input.currentStepId === undefined &&
+       input.status !== undefined && input.status !== existing.status && BOARD_COLUMNS.includes(input.status)) {
+    // 旧入口仍可按状态提交审查、验收与合入结果。
+    currentStepId = input.status === "backlog" ? undefined :
+      resolveTaskFlow({ taskKind, flowId, status: input.status }, listFlows(projectRoot)).step.id;
+  }
+  return {
+    taskKind,
+    flowId: flowId === "" ? undefined : flowId,
+    currentStepId: currentStepId || undefined,
+    stepLoops: input.stepLoops === undefined ? stepLoops : readStepLoops(input.stepLoops, true),
   };
 }
 
@@ -219,12 +283,14 @@ export function createBoardTask(projectRoot, input) {
     id = `${rawId.slice(0, 64 - suffix.length)}${suffix}`;
   }
 
-  const kind = normalizeTaskKind(projectRoot, id, input);
+  const flowFields = normalizeFlowFields(projectRoot, input);
+  const kind = normalizeTaskKind(projectRoot, id, { ...input, taskKind: flowFields.taskKind });
   const artifact = kind.taskKind === "artifact";
   if (artifact && input.status === "shipped") throw new Error("Use the artifact delivery operation to ship.");
   const ts = nowIso();
   const meta = {
     ...extensionFields(input),
+    ...flowFields,
     ...kind,
     id,
     title: input.title || id,
@@ -270,7 +336,16 @@ export function createBoardTask(projectRoot, input) {
   return getBoardTask(projectRoot, id);
 }
 
-export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered = false } = {}) {
+export function withBoardTaskLock(projectRoot, taskId, operation) {
+  return withDirectoryLock(getTasksDir(projectRoot), validateTaskId(taskId), operation);
+}
+
+export function updateBoardTask(projectRoot, taskId, patch, options = {}) {
+  if (options.flowTransition) return writeBoardUpdate(projectRoot, taskId, patch, options);
+  return withBoardTaskLock(projectRoot, taskId, () => writeBoardUpdate(projectRoot, taskId, patch, options));
+}
+
+function writeBoardUpdate(projectRoot, taskId, patch, { artifactDelivered = false, flowTransition = false }) {
   const existing = getBoardTask(projectRoot, taskId);
   if (!existing) {
     throw new Error(`Board task not found: ${taskId}`);
@@ -282,6 +357,7 @@ export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered 
   }
   const kind = artifact && (patch.artifactDir !== undefined || patch.deliveryHook !== undefined)
     ? normalizeTaskKind(projectRoot, existing.id, { ...existing, ...patch }) : readTaskKind(existing);
+  const flowFields = normalizeFlowFields(projectRoot, patch, existing);
   const ts = nowIso();
   const nextMaxRounds = artifact ? 2 :
     patch.maxReviewRounds !== undefined
@@ -292,7 +368,8 @@ export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered 
   if (artifact && (!Number.isInteger(nextRound) || nextRound < existing.reviewRound)) {
     throw new Error("Artifact review rounds cannot be reset.");
   }
-  if (!patch.forceOverride && nextRound > nextMaxRounds) {
+  if (!flowTransition && !patch.forceOverride && nextRound > nextMaxRounds &&
+      (patch.reviewRound !== undefined || patch.maxReviewRounds !== undefined)) {
     throw new Error(
       `Review round limit exceeded for "${existing.id}": ${nextRound} > maxReviewRounds (${nextMaxRounds}). Pass forceOverride=true to override.`
     );
@@ -302,7 +379,7 @@ export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered 
       ? patch.status
       : existing.status;
   if (
-    !patch.forceOverride &&
+    !flowTransition && !patch.forceOverride &&
     requestedStatus === "coding" &&
     existing.status !== "coding" &&
     existing.reviewRound >= existing.maxReviewRounds
@@ -315,6 +392,7 @@ export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered 
   const nextMeta = {
     ...extensionFields(existing),
     ...extensionFields(patch),
+    ...flowFields,
     ...kind,
     id: existing.id,
     title: patch.title ?? existing.title,
@@ -362,10 +440,12 @@ export function updateBoardTask(projectRoot, taskId, patch, { artifactDelivered 
 }
 
 export function deleteBoardTask(projectRoot, taskId) {
-  const existing = getBoardTask(projectRoot, taskId);
-  if (!existing) return false;
-  fs.unlinkSync(existing.filePath);
-  return true;
+  return withBoardTaskLock(projectRoot, taskId, () => {
+    const existing = getBoardTask(projectRoot, taskId);
+    if (!existing) return false;
+    fs.unlinkSync(existing.filePath);
+    return true;
+  });
 }
 
 function readTasksFromDir(dir, archived = false) {
@@ -385,32 +465,32 @@ export function listArchivedTasks(projectRoot) {
 }
 
 export function archiveBoardTask(projectRoot, taskId, { lang = "" } = {}) {
-  const existing = getBoardTask(projectRoot, taskId);
-  if (!existing) throw new Error(`Board task not found: ${taskId}`);
-  const isZh = String(lang).startsWith("zh");
-  updateBoardTask(projectRoot, existing.id, {
-    lang,
-    appendLog: isZh ? "已归档任务。" : "Task archived.",
+  return withBoardTaskLock(projectRoot, taskId, () => {
+    const existing = getBoardTask(projectRoot, taskId);
+    if (!existing) throw new Error(`Board task not found: ${taskId}`);
+    const isZh = String(lang).startsWith("zh");
+    writeBoardUpdate(projectRoot, existing.id, {
+      lang, appendLog: isZh ? "已归档任务。" : "Task archived.",
+    }, {});
+    const archDir = getArchiveDir(projectRoot);
+    fs.mkdirSync(archDir, { recursive: true });
+    const dest = path.join(archDir, `${existing.id}.md`);
+    fs.renameSync(existing.filePath, dest);
+    return { ...existing, archived: true, filePath: dest };
   });
-  const archDir = getArchiveDir(projectRoot);
-  fs.mkdirSync(archDir, { recursive: true });
-  const dest = path.join(archDir, `${existing.id}.md`);
-  fs.renameSync(existing.filePath, dest);
-  return { ...existing, archived: true, filePath: dest };
 }
 
 export function restoreBoardTask(projectRoot, taskId, { lang = "" } = {}) {
   const id = validateTaskId(taskId);
-  const archPath = path.join(getArchiveDir(projectRoot), `${id}.md`);
-  if (!fs.existsSync(archPath)) throw new Error(`Archived task not found: ${id}`);
-  const tasksDir = getTasksDir(projectRoot);
-  fs.mkdirSync(tasksDir, { recursive: true });
-  const dest = path.join(tasksDir, `${id}.md`);
-  fs.renameSync(archPath, dest);
-  const isZh = String(lang).startsWith("zh");
-  return updateBoardTask(projectRoot, id, {
-    lang,
-    appendLog: isZh ? "已从归档恢复。" : "Restored from archive.",
+  return withBoardTaskLock(projectRoot, id, () => {
+    const archPath = path.join(getArchiveDir(projectRoot), `${id}.md`);
+    if (!fs.existsSync(archPath)) throw new Error(`Archived task not found: ${id}`);
+    const dest = path.join(getTasksDir(projectRoot), `${id}.md`);
+    fs.renameSync(archPath, dest);
+    const isZh = String(lang).startsWith("zh");
+    return writeBoardUpdate(projectRoot, id, {
+      lang, appendLog: isZh ? "已从归档恢复。" : "Restored from archive.",
+    }, {});
   });
 }
 

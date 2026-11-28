@@ -204,7 +204,13 @@ DuoShip 保持极简与克制，只内置双 Agent 流程运转必需的 3 个�
 
 ---
 
+## 任务流程
+
+打开工作台「流程编排」，组合 Agent 执行、审查、验收和人工批准步骤。新建任务时选择流程，四栏看板会实时显示步骤进度。本地项目与共享 Relay Hub 都支持内置预设、可视化和 JSON 编辑，以及同一套 CLI 和 MCP 流程工具。
+
 ## 详细文档与开源实战 Demo
+
+- [任务流程与接口说明](./docs/flows.zh-CN.md) | [Task flows (EN)](./docs/flows.md)
 
 - [可运行实战 Demo：NoteCraft Studio](./examples/notecraft-demo/README.md) — 自带可复现深色模式 PDF 对比度 Bug 与单元测试，可直接拿来跑通 DuoShip 全流程
 - [手动配置与模型管理指南（中文）](./docs/configuration.zh-CN.md) | [Configuration Reference (EN)](./docs/configuration.md)

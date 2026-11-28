@@ -68,7 +68,7 @@ function safeMedia(media) {
     kind: item.kind === "video" || /\.(webm|mp4)(?:[?#]|$)/i.test(item.url) ? "video" : "image" };
 }
 
-export function mutateTaskTimeline(projectRoot, taskId, input) {
+export function mutateTaskTimeline(projectRoot, taskId, input, { flowStep = false } = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Expected a timeline update object.");
   const { stage, event, media } = input;
   const fields = stage || input;
@@ -78,11 +78,14 @@ export function mutateTaskTimeline(projectRoot, taskId, input) {
   const attachment = media === undefined ? null : safeMedia(media);
 
   return editStages(projectRoot, taskId, (stages) => {
+    const latest = fields.stepId && flowStep && stages.findLast((item) =>
+      item.stepId === fields.stepId && item.phase === fields.phase && !item.jobId && !item.verdict && item.status !== "info");
     const existing = stageId
       ? stages.find((item) => item.id === stageId)
-      : !stage && (eventText || attachment) && input.status === undefined && input.title === undefined
-        ? stages.findLast((item) => item.phase === fields.phase)
-        : undefined;
+      : latest?.status === "running" ? latest
+        : !stage && (eventText || attachment) && input.status === undefined && input.title === undefined
+          ? stages.findLast((item) => item.phase === fields.phase && (!fields.stepId || item.stepId === fields.stepId))
+          : undefined;
     const phase = fields.phase ?? existing?.phase;
     validateStage({ ...fields, phase });
     if (existing && phase !== existing.phase) throw new Error("Cannot change the phase of an existing stage.");
@@ -96,6 +99,10 @@ export function mutateTaskTimeline(projectRoot, taskId, input) {
       if (fields[field] === undefined) continue;
       if (typeof fields[field] !== "string") throw new Error(`Timeline ${field} must be text.`);
       record[field] = fields[field];
+    }
+    if (fields.stepId !== undefined) {
+      if (typeof fields.stepId !== "string") throw new Error("Timeline step ID must be text.");
+      record.stepId = assertSafeBasename(fields.stepId, "step ID");
     }
     if (Number.isInteger(fields.round) && fields.round > 0) record.round = fields.round;
     if (fields.commits) record.commits = fields.commits;

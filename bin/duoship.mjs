@@ -60,6 +60,7 @@ import {
   pushTaskTestBranches,
   tagReleaseAcrossRepos,
 } from "../src/core/worktree.mjs";
+import { deleteFlow, getFlow, listFlows, saveFlow } from "../src/core/flows.mjs";
 import { mutateTaskTimeline } from "../src/core/timeline.mjs";
 import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
@@ -210,6 +211,8 @@ Commands:
   duoship deliverables pull --peer <peer> --task <id>
                                               Pull a remote capture package
   duoship task list|create|update|delete      Manage file-based Kanban task cards
+  duoship task create --flow <id>            Choose a task flow
+  duoship flow list|show <id>|save <file>|delete <id>
   duoship timeline append --task <id> --phase <phase> --status <status> --title <text>
                                               Record a stage, progress event or media attachment
   duoship models list|set [...]               View or configure exact AI models per role
@@ -820,6 +823,7 @@ async function main() {
   if (cmd === "timeline" && positionals[1] === "append") {
     const input = {
       stageId: flags["stage-id"],
+      stepId: flags["step-id"],
       phase: flags.phase,
       status: flags.status,
       title: flags.title,
@@ -830,6 +834,24 @@ async function main() {
     const hub = sharedBoard();
     const stage = hub ? await hub.appendTimeline(flags.task, input) : mutateTaskTimeline(projectRoot, flags.task, input);
     console.log(JSON.stringify(stage, null, 2));
+    return;
+  }
+
+  if (cmd === "flow") {
+    const [, sub, operand] = positionals;
+    const hub = sharedBoard();
+    let result;
+    if (sub === "list") result = hub ? (await hub.listFlows()).flows : listFlows(projectRoot);
+    else if (sub === "show" && operand) {
+      result = hub ? (await hub.listFlows()).flows.find(({ id }) => id === operand) : getFlow(projectRoot, operand);
+      if (!result) throw new Error(`Flow not found: ${operand}`);
+    } else if (sub === "save" && operand) {
+      const flow = JSON.parse(fs.readFileSync(operand, "utf8"));
+      result = hub ? await hub.saveFlow(flow) : saveFlow(projectRoot, flow);
+    } else if (sub === "delete" && operand) {
+      result = hub ? await hub.deleteFlow(operand) : deleteFlow(projectRoot, operand);
+    } else throw new Error("Usage: duoship flow list | show <id> | save <file> | delete <id>.");
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 
@@ -851,7 +873,8 @@ async function main() {
         id: typeof flags.id === "string" ? flags.id : undefined,
         title: String(flags.title || positionals[2] || "New Task"),
         description: String(flags.description || ""),
-        taskKind: flags["task-kind"] || "code",
+        taskKind: flags["task-kind"],
+        flowId: flags.flow,
         artifactDir: flags["artifact-dir"],
         deliveryHook: flags["delivery-hook"],
         priority: String(flags.priority || "medium"),

@@ -19,6 +19,7 @@ import {
   restoreBoardTask,
   updateBoardTask,
 } from "../core/board.mjs";
+import { advanceTaskFlow, deleteFlow, listFlows, saveFlow } from "../core/flows.mjs";
 import { listBuiltinAdapters } from "../core/adapters.mjs";
 import {
   assertSafeBasename,
@@ -58,6 +59,7 @@ import {
 } from "../core/deliverables.mjs";
 import { createMeshClient } from "../mesh/mesh-client.mjs";
 import { readBody } from "../relay/protocol.mjs";
+import { flowPrompt } from "./public/flow-state.js";
 import { taskBlockers } from "./public/task-state.js";
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "public");
@@ -253,6 +255,7 @@ export function createUiServer({
   const watchers = [];
   const pending = new Map();
   const landingTasks = new Set();
+  const hubFlowWatchers = new Map();
 
   function broadcastUpdate(type, taskIds = null, projectId = activeProject?.id) {
     const payload = `event: ${type}\ndata: ${JSON.stringify({ type, taskIds, projectId, ts: Date.now() })}\n\n`;
@@ -275,13 +278,14 @@ export function createUiServer({
   }
 
   // 目录可能在服务启动后才创建，先监听最近的已存在父目录，再切换到目标目录。
-  function watchDirectory(target, { recursive = false, onChange }) {
+  function watchDirectory(target, { recursive = false, onChange, validateTarget = () => true }) {
     let watcher;
     let watchedDir;
     let fallback;
     let scanTimer;
     let snapshot = directorySnapshot();
     function directorySnapshot(dir = target, relative = "", entries = new Map()) {
+      if (!relative && !validateTarget()) return entries;
       try {
         for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
           if (item.name.startsWith(".") || item.isSymbolicLink()) continue;
@@ -310,6 +314,7 @@ export function createUiServer({
       fallback = setInterval(scanChanges, 400);
     }
     function arm() {
+      if (!validateTarget()) return usePolling();
       let dir = target;
       while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
       if (dir === watchedDir && watcher) return;
@@ -381,8 +386,29 @@ export function createUiServer({
     }
   }
 
+  function watchProjectFlows(projectRoot, onChange) {
+    return watchDirectory(path.join(projectRoot, ".duoship", "flows"), {
+      validateTarget() {
+        try {
+          resolveContainedPath(projectRoot, ".duoship/flows");
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      onChange(name) { if (name.endsWith(".json")) onChange(); },
+    });
+  }
+
+  function watchHubFlows({ id, path: projectRoot }) {
+    if (!hubFlowWatchers.has(id)) {
+      hubFlowWatchers.set(id, watchProjectFlows(projectRoot, () => broadcastUpdate("board_changed", null, id)));
+    }
+  }
+
   function armProjectWatchers(projectRoot) {
     const configDir = path.resolve(projectRoot, ".duoship");
+    watchers.push(watchProjectFlows(projectRoot, () => scheduleBroadcast("board_changed")));
     watchers.push(watchDirectory(path.resolve(getDefaultArtifactsRoot(projectRoot)), { recursive: true, onChange(name, entry) {
       const [taskId, child] = name.split(path.sep);
       if (taskId === "_baselines" || (!child && !entry.directory)) return;
@@ -519,6 +545,7 @@ export function createUiServer({
       }
       if (req.method === "GET" && pathname === "/api/events") {
         if (context.device) return sendJson(res, 405, { error: "Open the Workbench to subscribe to events." });
+        if (hub) watchHubFlows(requestProject);
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
@@ -542,6 +569,7 @@ export function createUiServer({
       }
 
       if (req.method === "GET" && pathname === "/api/state") {
+        if (hub && !context.device) watchHubFlows(requestProject);
         const project = loadProjectConfig(projectRoot);
         const qaMatrix = loadQaMatrixConfig(projectRoot);
         const tasks = listBoardTasks(projectRoot);
@@ -561,6 +589,7 @@ export function createUiServer({
           qaMatrix,
           qaCases,
           tasks,
+          flows: listFlows(projectRoot),
           archivedTasks,
           worktrees,
           liveJobs,
@@ -626,6 +655,30 @@ export function createUiServer({
         return sendJson(res, 200, await getMeshClient().removeRelayPeer(decodeURIComponent(nodeMatch[1])));
       }
 
+      if (pathname === "/api/flows") {
+        if (req.method === "GET") return sendJson(res, 200, { flows: listFlows(projectRoot) });
+        if (req.method === "POST") {
+          const flow = saveFlow(projectRoot, await readJsonBody(req), { mode: "create" });
+          scheduleBroadcast("board_changed");
+          return sendJson(res, 201, flow);
+        }
+      }
+
+      const flowMatch = pathname.match(/^\/api\/flows\/([^/]+)$/);
+      if (flowMatch && ["PUT", "DELETE"].includes(req.method)) {
+        const id = decodeURIComponent(flowMatch[1]);
+        let result;
+        if (req.method === "DELETE") result = deleteFlow(projectRoot, id);
+        else {
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Expected a flow object.");
+          if (body.id !== undefined && body.id !== id) throw new Error("The flow ID must match the URL.");
+          result = saveFlow(projectRoot, { ...body, id }, { mode: "update" });
+        }
+        scheduleBroadcast("board_changed");
+        return sendJson(res, 200, result);
+      }
+
       if (req.method === "GET" && pathname === "/api/tasks") {
         return sendJson(res, 200, { projectRoot: hub ? requestProject.id : projectRoot, tasks: listBoardTasks(projectRoot) });
       }
@@ -654,6 +707,17 @@ export function createUiServer({
         if (hub && landingTasks.has(`${requestProject.id}/${taskId}`)) {
           throw Object.assign(new Error("This task is being landed. Refresh after it finishes."), { status: 409 });
         }
+      }
+
+      const taskFlowMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/flow$/);
+      if (req.method === "POST" && taskFlowMatch) {
+        const taskId = validateTaskId(decodeURIComponent(taskFlowMatch[1]));
+        const input = await readJsonBody(req);
+        assertNotLanding(taskId);
+        const result = advanceTaskFlow(projectRoot, taskId, input);
+        scheduleBroadcast("board_changed");
+        scheduleBroadcast("timeline_delta", taskId);
+        return sendJson(res, 200, result);
       }
 
       const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
@@ -957,9 +1021,11 @@ export function createUiServer({
         scheduleBroadcast("board_changed");
         return sendJson(res, 200, {
           task: updated,
-          reworkPrompt: isZh
-            ? `请继续任务 ${taskId}，使用中文回复并修复以下审校/验收问题：\n${note}`
-            : `Resume task ${taskId} in DuoShip and fix the following review/QA issue:\n${note}`,
+          reworkPrompt: [
+            isZh ? `请继续任务 ${taskId}，使用中文回复并修复以下审校/验收问题：\n${note}`
+              : `Resume task ${taskId} in DuoShip and fix the following review/QA issue:\n${note}`,
+            flowPrompt(updated, listFlows(projectRoot), isZh),
+          ].join("\n\n"),
         });
       }
 
@@ -1015,6 +1081,8 @@ export function createUiServer({
       for (const res of sseClients) if (res.relaySession === session) res.end();
     },
     async stop() {
+      for (const close of hubFlowWatchers.values()) close();
+      hubFlowWatchers.clear();
       closeJobs();
       closeProjectWatchers();
       for (const res of sseClients) res.end();

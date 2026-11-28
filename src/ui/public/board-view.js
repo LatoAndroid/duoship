@@ -1,5 +1,5 @@
 import { setText, translated } from "./dom.js";
-import { PHASE_BY_STATUS } from "./timeline-view.js";
+import { defaultFlowId, flowLabel, resolveTaskFlow } from "./flow-state.js";
 
 export const ACTIVE_STATUSES = ["coding", "review", "testing"];
 export const BOARD_LANES = ["backlog", "coding", "needs_human", "shipped"];
@@ -28,10 +28,13 @@ export function createBoardView(options) {
 
   function taskActivity(task) {
     if (!ACTIVE_STATUSES.includes(task.status)) return null;
-    const phase = PHASE_BY_STATUS[task.status];
+    const { step } = resolveTaskFlow(task, state.flows);
+    const { phase } = step;
     const job = state.liveJobs.find((item) => item.taskId === task.id && item.status === "running" &&
       (!item.stagePhase || item.stagePhase === phase));
-    const stage = state.activity.get(task.id)?.stages?.findLast((item) => item.status === "running" && item.phase === phase);
+    const latest = state.activity.get(task.id)?.stages?.findLast((item) => item.phase === phase &&
+      (!item.stepId || item.stepId === step.id) && item.status !== "info");
+    const stage = latest?.status === "running" ? latest : null;
     if (!job && !stage) return null;
     const event = stage?.events?.at(-1);
     return {
@@ -194,22 +197,27 @@ export function createBoardView(options) {
   }
 
   function renderCardHtml(task) {
-    const active = ACTIVE_STATUSES.indexOf(task.status);
+    const { flow, step, index: active } = resolveTaskFlow(task, state.flows);
+    const flowBadge = flow.id !== defaultFlowId(task.taskKind)
+      ? `<span class="tag card-flow-badge">${escapeHtml(flowLabel(flow, "name", isZh()))}</span>` : "";
     const challenge = task.challengeActive ? `<span class="tag challenge">${escapeHtml(t("card.challengeSimple"))}</span>` : "";
     const artifact = task.taskKind === "artifact" ? `<span class="tag artifact-tag">${escapeHtml(t("artifact.badge"))}</span>` : "";
     const summary = taskPlainSummary(task);
     const date = formatShortDate(task.updatedAt || task.createdAt);
-    const stage = active < 0 ? "" : `<span class="card-phase">
-        <span class="phase-dots" aria-hidden="true">${ACTIVE_STATUSES.map((_, index) =>
+    const progress = t("flows.progress").replace("{index}", active + 1).replace("{total}", flow.steps.length)
+      .replace("{title}", () => flowLabel(step, "title", isZh()));
+    const stage = ["backlog", "shipped"].includes(task.status) ? "" : `<span class="card-phase">
+        <span class="phase-dots" aria-hidden="true">${flow.steps.map((_, index) =>
           `<i class="${index < active ? "done" : index === active ? "current" : ""}"></i>`).join("")}</span>
-        ${escapeHtml(t(`board.status.${task.status}`))}
+        <span>${escapeHtml(progress)}</span>
       </span>`;
     const meta = isDevMode() ? [task.executorModel, ...(task.repos || [])].filter(Boolean).join(" / ") : "";
     return `
       <button type="button" class="task-card${task.challengeActive ? " has-challenge" : ""}"
           draggable="${isDevMode()}" data-id="${escapeHtml(task.id)}">
-        <span class="card-top"><span class="tag">${escapeHtml(t(`priority.${task.priority}`))}</span>${artifact}${stage}${challenge}</span>
+        <span class="card-top"><span class="tag">${escapeHtml(t(`priority.${task.priority}`))}</span>${artifact}${flowBadge}${challenge}</span>
         <strong class="card-title">${escapeHtml(taskTitle(task))}</strong>
+        ${stage}
         ${summary ? `<span class="card-plain-desc">${escapeHtml(summary)}</span>` : ""}
         <span class="card-live-step" data-live-task="${escapeHtml(task.id)}" hidden>
           <span class="pulse-dot" aria-hidden="true"></span><span class="card-live-text"></span>

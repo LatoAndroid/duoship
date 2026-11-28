@@ -1,10 +1,7 @@
 import { button, element, setText, translated } from "./dom.js";
+import { flowLabel, resolveTaskFlow } from "./flow-state.js";
 import { imageButton } from "./lightbox.js";
 
-export const PHASES = ["plan", "coding", "review", "qa", "land"];
-export const PHASE_BY_STATUS = {
-  backlog: "plan", coding: "coding", review: "review", testing: "qa", needs_human: "land", shipped: "land",
-};
 const ICON = { passed: "✓", failed: "✕", running: "●", info: "–" };
 
 function duration(stage, lang) {
@@ -17,26 +14,28 @@ function duration(stage, lang) {
   return new Intl.NumberFormat(lang, { style: "unit", unit, unitDisplay: "narrow" }).format(value);
 }
 
-export function patchStepper(list, status, t, blocked) {
-  const active = PHASES.indexOf(PHASE_BY_STATUS[status]);
-  if (!list.children.length) {
-    PHASES.forEach(() => {
-      const step = element("li");
-      step.append(element("span", "step-mark"), element("span"));
-      step.firstChild.setAttribute("aria-hidden", "true");
-      list.append(step);
-    });
-  }
-  PHASES.forEach((phase, i) => {
-    const step = list.children[i];
-    const done = i < active || status === "shipped";
+export function patchStepper(list, task, flows, { t, zh, dev, blocked }) {
+  const { flow, index: active } = resolveTaskFlow(task, flows);
+  list.replaceChildren(...flow.steps.map((definition, i) => {
+    const done = i < active || task.status === "shipped";
     const current = i === active && !done;
+    const step = element("li", done ? "done" : current ? blocked ? "current blocked" : "current" : "");
     if (current) step.setAttribute("aria-current", "step");
-    else step.removeAttribute("aria-current");
-    step.className = done ? "done" : current ? blocked ? "current blocked" : "current" : "";
-    setText(step.firstChild, done ? "✓" : String(i + 1));
-    setText(step.lastChild, t(`step.${phase}`));
-  });
+    const mark = element("span", "step-mark", done ? "✓" : String(i + 1));
+    mark.setAttribute("aria-hidden", "true");
+    const content = element("span", "step-content");
+    content.append(element("span", "step-title", flowLabel(definition, "title", zh)));
+    if (definition.onFail) {
+      const target = flow.steps.find(({ id }) => id === definition.onFail);
+      const loop = element("span", "step-loop", "↺");
+      loop.title = t("flows.loopBadge").replace("{title}", () => flowLabel(target, "title", zh));
+      loop.setAttribute("aria-label", loop.title);
+      content.append(loop);
+    }
+    if (dev && definition.actor) content.append(element("small", "step-actor mono", definition.actor));
+    step.append(mark, content);
+    return step;
+  }));
 }
 
 function createStage() {
