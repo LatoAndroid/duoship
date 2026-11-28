@@ -7,7 +7,7 @@
  *   duoship init [--executor codex] [--force]
  *   duoship install-skills [--target all|antigravity|codex|claude] [--with-mcp]
  *   duoship ui [--port 4600] [--host 127.0.0.1] [--demo] [--relay <url>]
- *   duoship relay init|start [...]
+ *   duoship relay init|set-account|start [...]
  *   duoship bridge start [...]
  *   duoship mcp [--project-root <dir>]
  *   duoship node init|start [...]
@@ -62,7 +62,7 @@ import { startMcpServer } from "../src/mcp/server.mjs";
 import { createPeerNodeServer, ensureNodeToken } from "../src/mesh/node-server.mjs";
 import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { startBridge } from "../src/relay/bridge-client.mjs";
-import { bridgeOptions, initRelayConfig, isLoopback, relayOptions } from "../src/relay/config.mjs";
+import { bridgeOptions, initRelayConfig, isLoopback, relayOptions, setRelayAccount } from "../src/relay/config.mjs";
 import { startRelayServer } from "../src/relay/relay-server.mjs";
 import { startUiServer } from "../src/ui/server.mjs";
 
@@ -175,10 +175,15 @@ Commands:
                                               Install built-in Skills (and optional MCP config)
   duoship ui [--port 4600] [--host 127.0.0.1] [--demo] [--relay <url> | --relay-config [<file>]]
                                               Start bilingual local Web Workbench
-  duoship relay init [--force]                 Create or rotate private relay tokens
+  duoship relay init [--username <name>] [--password <pass> | --password-stdin] [--force]
+                                              Create private relay credentials
+  duoship relay set-account [--username <name>] [--password <pass> | --password-stdin]
+                                              Change the browser account and password
   duoship relay start [--host 127.0.0.1] [--port 4620] [--base-path <path>] [--trust-proxy]
-                      [--access-token <token>] [--bridge-token <token>]
+                      [--username <name>] [--password <pass> | --password-hash <hash>] [--bridge-token <token>]
                                               Run the self-hosted relay
+                                              Account settings also read DUOSHIP_USERNAME,
+                                              DUOSHIP_PASSWORD and DUOSHIP_PASSWORD_HASH
   duoship bridge start [--relay <url>] [--bridge-token <token>] [--target http://127.0.0.1:4610] [--name <label>]
                                               Connect a local Workbench to the relay
   duoship mcp                                 Run MCP stdio server (for Antigravity/Claude/Cursor)
@@ -456,6 +461,24 @@ async function cmdNode(projectRoot, subArgs, flags) {
   throw new Error(`Unknown node subcommand "${action || ""}". Use "init" or "start".`);
 }
 
+async function readRelayPassword(flags) {
+  const fromStdin = flags["password-stdin"];
+  if (fromStdin === undefined) return flags.password;
+  if (fromStdin !== true || flags.password !== undefined) {
+    throw new Error("Use either --password <pass> or --password-stdin.");
+  }
+
+  let password = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) {
+    const end = chunk.indexOf("\n");
+    password += end === -1 ? chunk : chunk.slice(0, end);
+    if (end !== -1) return password.replace(/\r$/, "");
+    if (password.length > 1025) throw new Error("Password must be at most 1024 characters.");
+  }
+  return password;
+}
+
 async function main() {
   const { positionals, flags } = parseFlags(process.argv.slice(2));
   const cmd = positionals[0];
@@ -465,14 +488,22 @@ async function main() {
   }
 
   if (cmd === "relay") {
-    if (positionals[1] === "init") {
-      const file = initRelayConfig({ force: flags.force === true });
-      console.log(`Created private relay config at ${file}. Tokens are omitted from this output.`);
-      console.log("Use accessToken to sign in. Copy only bridgeToken to the Workbench host's private relay-client.json.");
-      console.log("Run duoship relay start behind an HTTPS reverse proxy. See docs/self-hosting.md for setup.");
+    const action = positionals[1];
+    if (action === "init" || action === "set-account") {
+      const password = await readRelayPassword(flags);
+      const options = { username: flags.username, password };
+      if (action === "init") {
+        const file = initRelayConfig({ ...options, force: flags.force === true });
+        console.log(`Created private relay config at ${file}.`);
+        console.log("Use the account and password to sign in. Copy only bridgeToken to the Workbench host's private relay-client.json.");
+        console.log("Run duoship relay start behind an HTTPS reverse proxy. See docs/self-hosting.md for setup.");
+      } else {
+        const file = setRelayAccount(options);
+        console.log(`Updated the relay account in ${file}. Restart the relay to apply it.`);
+      }
       return;
     }
-    if (positionals[1] !== "start") throw new Error("Use relay init or relay start.");
+    if (action !== "start") throw new Error("Use relay init, relay set-account or relay start.");
     const options = relayOptions(flags);
     const relay = await startRelayServer(options);
     console.log(`[duoship-relay] Listening on port ${relay.port} at ${options.basePath || "/"}`);

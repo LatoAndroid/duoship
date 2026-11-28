@@ -2,7 +2,7 @@
 
 [简体中文](self-hosting.zh-CN.md)
 
-Run a relay on your HTTPS server and a bridge on the computer that runs DuoShip. The bridge connects outbound, so the Workbench computer can stay behind NAT. Open the relay URL in a phone or desktop browser and sign in with your access token.
+Run a relay on your HTTPS server and a bridge on the computer that runs DuoShip. The bridge connects outbound, so the Workbench computer can stay behind NAT. Open the relay URL in a phone or desktop browser and sign in with your username and password.
 
 ## Start the relay
 
@@ -40,7 +40,7 @@ For systemd, install the [example unit](../deploy/duoship-relay.service) and adj
 
 ## Connect the Workbench
 
-`relay init` creates `~/.duoship/relay-server.json` (mode `0600`) with two independent tokens. Store `accessToken` in your password manager for browser sign-in. Copy `bridgeToken` to the Workbench computer. On that computer, create `~/.duoship/relay-client.json` with mode `0600` and edit it privately:
+`relay init` creates `~/.duoship/relay-server.json` with mode `0600`. The default account is `admin`. With no password supplied, the command saves a random password in that file for initial sign-in. Read it privately and save the account and password in your password manager. The separate `bridgeToken` goes in `~/.duoship/relay-client.json` on the Workbench computer. Give the client file mode `0600` and fill it in privately.
 
 ```json
 {
@@ -65,13 +65,27 @@ duoship bridge start --target http://127.0.0.1:4600
 
 Set `--target` to match the existing Workbench port. The standalone bridge defaults to port `4610`. Each relay serves one active bridge. The latest new bridge replaces the current one. The bridge reconnects automatically after interrupted connections.
 
-Open your HTTPS URL, enter the access token and use **Sign out** when finished. The access token grants full Workbench access, including operations that write to the host. Rotate both tokens with `duoship relay init --force`, restart the relay and update the bridge config when credentials need replacing. Keep token files out of Git and tokens out of URLs. Existing sessions expire after 12 hours and on relay restart.
+Open your HTTPS URL, sign in and use **Sign out** when finished. The account grants full Workbench access, including operations that write to the host. Sessions expire after 12 hours or on relay restart. Keep credentials out of Git and URLs.
+
+## Change the sign-in details
+
+Run `relay set-account` on the relay server to change the browser password or to set up an account when upgrading an existing relay. Pass `--username` to choose a name. Omit it to keep the existing account. For example, supply the password as the first line of a private file.
+
+```sh
+duoship relay set-account --username admin --password-stdin < /path/to/private-password-file
+```
+
+With Docker Compose, use `docker compose -f deploy/docker-compose.yml run --rm -T relay set-account --username admin --password-stdin` with the same stdin redirection. `set-account` stores a salted password hash and removes any plaintext password from the server config. It preserves the bridge token and server settings. Restart the relay to apply the change. If you set sign-in details through startup flags or environment variables, update or remove those overrides as well.
+
+For a new setup, `relay init` accepts the same `--username` and `--password-stdin` options. It also reads `DUOSHIP_USERNAME` and `DUOSHIP_PASSWORD` and stores a hash for a supplied password. Both commands support `--password <pass>`. Prefer stdin so the password stays out of shell history and process listings. To rotate the bridge token along with the sign-in details, run `duoship relay init --force`, update the Workbench's client config and restart the relay and bridge.
 
 ## Configuration and checks
 
 CLI arguments take precedence over environment variables, then the private config files, then defaults.
 
-- Relay settings include `DUOSHIP_RELAY_HOST`, `DUOSHIP_RELAY_PORT`, `DUOSHIP_BASE_PATH`, `DUOSHIP_ACCESS_TOKEN`, `DUOSHIP_BRIDGE_TOKEN` and `DUOSHIP_TRUST_PROXY`. The server config accepts `host`, `port`, `basePath`, `accessToken`, `bridgeToken` and `trustProxy`.
+- `relay start` reads `--username`, `--password` or `--password-hash`, and `--bridge-token`. Their environment variables are `DUOSHIP_USERNAME`, `DUOSHIP_PASSWORD`, `DUOSHIP_PASSWORD_HASH` and `DUOSHIP_BRIDGE_TOKEN`. In `relay-server.json`, use `username`, either `password` or `passwordHash`, and `bridgeToken`. Choose one password form per source. The highest-priority source with a password setting supplies that setting.
+- Usernames are 2 to 64 characters using ASCII letters, digits, `.`, `_`, `@` or `-`. Passwords must use printable ASCII, have at least 12 characters after trimming and be at most 1024 characters. They must differ from the username (ignoring case) and the bridge token.
+- The relay also reads `DUOSHIP_RELAY_HOST`, `DUOSHIP_RELAY_PORT`, `DUOSHIP_BASE_PATH` and `DUOSHIP_TRUST_PROXY`. The matching file settings are `host`, `port`, `basePath` and `trustProxy`.
 - The bridge accepts `--relay`, `--bridge-token`, `--target` and `--name`. It also reads `DUOSHIP_RELAY_URL` and `DUOSHIP_BRIDGE_TOKEN`. The client config accepts `relay`, `bridgeToken`, `target` and `name`. Prefer private files over token flags, which can appear in shell history and process listings.
 - Open `https://your-server.example.com/duoship/healthz` (or `/healthz` at the root) to check whether the bridge is connected. If it shows `bridgeConnected: false`, check that the host is awake and that the bridge URL, base path and token match the relay. If live updates stall while connected, check proxy buffering and timeouts.
-- CLI API clients may use `Authorization: Bearer <accessToken>`. The bridge token is reserved for the tunnel.
+- API clients can send `{ "username": "…", "password": "…" }` as JSON to `POST /auth/login` under the relay's base path. Keep the returned `duoship_session` cookie and send it on subsequent requests. The bridge token is only for `/_bridge/**`.

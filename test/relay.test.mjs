@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import crypto, { randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { Duplex, Readable } from "node:stream";
@@ -14,15 +15,20 @@ import { runInNewContext } from "node:vm";
 import { getBoardTask } from "../src/core/board.mjs";
 import { registerDeliverables, resolveArtifactDir } from "../src/core/deliverables.mjs";
 import { startBridge } from "../src/relay/bridge-client.mjs";
+import { relayOptions } from "../src/relay/config.mjs";
 import { normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
 import { createRelayServer, startRelayServer } from "../src/relay/relay-server.mjs";
 import { createUiServer, startUiServer } from "../src/ui/server.mjs";
 
-const accessToken = randomBytes(32).toString("base64url");
+const username = "workbench.user";
+const password = randomBytes(24).toString("base64url");
+const account = { username, password };
 const bridgeToken = randomBytes(32).toString("base64url");
-const access = { Authorization: `Bearer ${accessToken}` };
+const passwordAuth = { Authorization: `Bearer ${password}` };
 const bridgeAuth = { Authorization: `Bearer ${bridgeToken}` };
 const prefix = "/duoship";
+
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("DUOSHIP_")));
 
 function tempDir(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "duoship-relay-test-")));
@@ -144,14 +150,52 @@ function postJson(payload, headers = {}) {
   return { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json", ...headers } };
 }
 
-test("中继拒绝缺失、过短、相同的令牌与非法挂载路径", () => {
-  for (const config of [
-    {}, { accessToken }, { bridgeToken }, { accessToken: "short", bridgeToken },
-    { accessToken, bridgeToken: "short" }, { accessToken, bridgeToken: accessToken },
-    { accessToken: accessToken + " ", bridgeToken },
-  ]) {
-    assert.throws(() => createRelayServer(config), /token/i);
+function postForm(payload, headers = {}) {
+  return { method: "POST", body: new URLSearchParams(payload).toString(), headers: {
+    "Content-Type": "application/x-www-form-urlencoded", ...headers,
+  } };
+}
+
+function sessionHeaders(response, status = 200) {
+  assert.equal(response.status, status);
+  const [cookie] = response.headers["set-cookie"];
+  assert.match(cookie, /^duoship_session=[\w-]{43}\.[\w-]{43};/);
+  return { Cookie: cookie.split(";", 1)[0] };
+}
+
+function assertPasswordHash(value, password) {
+  assert.equal(typeof value, "string");
+  assert.ok(/^scrypt\$[\w-]{22}\$[\w-]{43}$/.test(value));
+  const [, salt, key] = value.split("$");
+  assert.equal(Buffer.from(salt, "base64url").length, 16);
+  assert.ok(scryptSync(password, Buffer.from(salt, "base64url"), 32).toString("base64url") === key);
+}
+
+test("中继拒绝不符合规则的账号、密码、哈希及桥接令牌", () => {
+  const config = { ...account, bridgeToken };
+  for (const invalid of [undefined, null, 123, "a", "a".repeat(65), "a b", "user\n", "用户"]) {
+    assert.throws(() => createRelayServer({ ...config, username: invalid }), /Username/);
   }
+  for (const invalid of [undefined, null, 123, "a".repeat(11), "a".repeat(1025), "            ",
+    "  " + "a".repeat(11) + "  ", password + "\n", password + "\t", password + "你",
+    username.toUpperCase(), bridgeToken]) {
+    assert.throws(() => createRelayServer({ ...config, password: invalid }), /password/i);
+  }
+  for (const invalid of [undefined, "short", bridgeToken + " "]) {
+    assert.throws(() => createRelayServer({ ...config, bridgeToken: invalid }), /Bridge token/);
+  }
+  const salt = Buffer.alloc(16).toString("base64url");
+  const key = Buffer.alloc(32).toString("base64url");
+  const hash = `scrypt$${salt}$${key}`;
+  for (const invalid of [null, false, "", `other$${salt}$${key}`, `scrypt$${salt.slice(1)}$${key}`,
+    `scrypt$${salt}$${key.slice(1)}`, `scrypt$${salt}=$${key}`, `scrypt$${salt}$${key.slice(0, -1)}B`, hash + "\n"]) {
+    assert.throws(() => createRelayServer({ ...config, password: undefined, passwordHash: invalid }), /Password hash/);
+  }
+  assert.doesNotThrow(() => createRelayServer({ ...config, password: undefined, passwordHash: hash }));
+  assert.throws(() => createRelayServer({ ...config, passwordHash: hash }), /either a password or a password hash/);
+});
+
+test("中继和桥接拒绝非法挂载路径及地址", () => {
   for (const input of ["/a/../b", "/a/./b", "/a/%2e%2e", "//host", "/a//b", "/a\\b", "/a?b", "/a b", "/a//"]) {
     assert.throws(() => normalizeBasePath(input), /base path/);
   }
@@ -164,30 +208,151 @@ test("中继拒绝缺失、过短、相同的令牌与非法挂载路径", () =>
   }), /loopback/);
 });
 
-test("relay init 生成独立私密令牌，默认保护已有配置并支持主动轮换", (t) => {
+function relayConfigFixture(t) {
   const dir = tempDir(t);
   const file = path.join(dir, "relay-server.json");
-  const cli = (...args) => spawnSync(process.execPath, ["bin/duoship.mjs", "relay", ...args], {
-    encoding: "utf8",
-    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("DUOSHIP_"))), DUOSHIP_HOME: dir },
-  });
+  return {
+    dir,
+    read: () => JSON.parse(fs.readFileSync(file, "utf8")),
+    write: (config) => fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 }),
+    assertPrivate() {
+      if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    },
+    cli(action, args = [], { input, env } = {}) {
+      return spawnSync(process.execPath, ["bin/duoship.mjs", "relay", action, ...args], {
+        encoding: "utf8", input, env: { ...cleanEnv, DUOSHIP_HOME: dir, ...env },
+      });
+    },
+  };
+}
+
+function assertSecretFree(result, ...secrets) {
+  for (const secret of secrets) assert.ok(!(result.stdout + result.stderr).includes(secret));
+}
+
+const serverSettings = { host: "127.0.0.1", port: 4621, basePath: prefix, trustProxy: true };
+
+test("relay init 默认生成私密账号，保护已有配置并允许主动轮换", (t) => {
+  const { cli, read, write, assertPrivate } = relayConfigFixture(t);
   const first = cli("init");
-  assert.equal(first.status, 0, first.stderr);
-  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.ok(saved.accessToken.length >= 32);
-  assert.ok(saved.bridgeToken.length >= 32);
-  assert.notEqual(saved.accessToken, saved.bridgeToken);
-  assert.ok(!first.stdout.includes(saved.accessToken) && !first.stdout.includes(saved.bridgeToken));
-  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(first.status, 0);
+  const saved = read();
+  assert.equal(saved.username, "admin");
+  assert.ok(/^[\w-]{24}$/.test(saved.password));
+  assert.ok(/^[\w-]{43}$/.test(saved.bridgeToken));
+  assert.equal(saved.passwordHash, undefined);
+  assertSecretFree(first, saved.password, saved.bridgeToken);
+  assertPrivate();
   assert.equal(cli("init").status, 1);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), saved);
-  fs.writeFileSync(file, JSON.stringify({ ...saved, basePath: prefix }));
-  assert.equal(cli("init", "--force").status, 0);
-  const rotated = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.notEqual(rotated.accessToken, saved.accessToken);
-  assert.notEqual(rotated.bridgeToken, saved.bridgeToken);
-  assert.equal(rotated.basePath, prefix);
-  assert.match(cli("start", "--access-token", "short").stderr, /Access token/);
+  assert.deepEqual(read(), saved);
+
+  const custom = cli("set-account", ["--username", username, "--password", password]);
+  assert.equal(custom.status, 0);
+  assertSecretFree(custom, password, saved.bridgeToken);
+  const hashed = read();
+  write({ ...hashed, ...serverSettings });
+  const force = cli("init", ["--force"]);
+  assert.equal(force.status, 0);
+  const rotated = read();
+  assert.equal(rotated.username, username);
+  assert.ok(/^[\w-]{24}$/.test(rotated.password) && rotated.password !== saved.password);
+  assert.ok(/^[\w-]{43}$/.test(rotated.bridgeToken) && rotated.bridgeToken !== saved.bridgeToken);
+  assert.equal(rotated.passwordHash, undefined);
+  for (const [setting, value] of Object.entries(serverSettings)) assert.equal(rotated[setting], value);
+  assertSecretFree(force, rotated.password, rotated.bridgeToken);
+  assertPrivate();
+});
+
+test("自定义初始化密码统一保存为带独立随机盐的哈希", (t) => {
+  const { cli, read, assertPrivate } = relayConfigFixture(t);
+  const passphrase = `  ${password} with spaces  `;
+  const flag = cli("init", ["--username", username, "--password", passphrase], {
+    env: { DUOSHIP_USERNAME: "env.user", DUOSHIP_PASSWORD: "short" },
+  });
+  const first = read();
+  assert.equal(flag.status, 0);
+  assert.equal(first.username, username);
+  assert.equal(first.password, undefined);
+  assertPasswordHash(first.passwordHash, passphrase);
+  assertSecretFree(flag, passphrase, first.passwordHash, first.bridgeToken);
+
+  const stdin = cli("init", ["--force", "--password-stdin"], {
+    input: `${passphrase}\r\nsecond line\n`, env: { DUOSHIP_USERNAME: "env.user", DUOSHIP_PASSWORD: "short" },
+  });
+  const second = read();
+  assert.equal(stdin.status, 0);
+  assert.equal(second.username, "env.user");
+  assert.equal(second.password, undefined);
+  assertPasswordHash(second.passwordHash, passphrase);
+  assert.ok(first.passwordHash.split("$")[1] !== second.passwordHash.split("$")[1]);
+  assertSecretFree(stdin, passphrase, second.passwordHash, second.bridgeToken);
+
+  const env = cli("init", ["--force"], { env: { DUOSHIP_PASSWORD: passphrase } });
+  assert.equal(env.status, 0);
+  const third = read();
+  assert.equal(third.username, second.username);
+  assert.equal(third.password, undefined);
+  assertPasswordHash(third.passwordHash, passphrase);
+  assertSecretFree(env, passphrase, third.passwordHash, third.bridgeToken);
+  assertPrivate();
+});
+
+test("relay set-account 保留桥接和服务端设置，并原子替换明文密码", (t) => {
+  const { cli, read, write, assertPrivate } = relayConfigFixture(t);
+  assert.equal(cli("set-account", ["--password", password]).status, 1);
+  const initial = { ...serverSettings, username: "admin", password, bridgeToken };
+  write(initial);
+  for (const [args, input] of [[[], undefined], [["--password", "short"], undefined],
+    [["--password-stdin"], ""], [["--password-stdin"], `${password}\rb\n`],
+    [["--password", password, "--password-stdin"], password]]) {
+    const rejected = cli("set-account", args, { input });
+    assert.equal(rejected.status, 1);
+    assertSecretFree(rejected, password, bridgeToken);
+    assert.deepEqual(read(), initial);
+  }
+  const result = cli("set-account", ["--username", username, "--password-stdin"], { input: `${password}\r\nignored\n` });
+  assert.equal(result.status, 0);
+  const saved = read();
+  assertPasswordHash(saved.passwordHash, password);
+  assert.deepEqual(saved, { ...serverSettings, username, passwordHash: saved.passwordHash, bridgeToken });
+  assertSecretFree(result, password, saved.passwordHash, bridgeToken);
+  assertPrivate();
+  assert.equal(cli("set-account", ["--password", password]).status, 0);
+  assert.equal(read().username, username);
+});
+
+test("relay start 按 CLI、环境、文件优先级整体选择密码形式", (t) => {
+  const { dir, write, read, cli } = relayConfigFixture(t);
+  assert.equal(cli("init", ["--username", username, "--password", password]).status, 0);
+  const saved = read();
+  const { passwordHash } = saved;
+  const env = process.env;
+  process.env = { ...cleanEnv, DUOSHIP_HOME: dir };
+  t.after(() => { process.env = env; });
+
+  assert.equal(relayOptions({}).passwordHash, passwordHash);
+  assert.equal(relayOptions({}).username, username);
+  assert.equal(relayOptions({ password }).passwordHash, undefined);
+  Object.assign(process.env, { DUOSHIP_USERNAME: "env.user", DUOSHIP_PASSWORD: password });
+  assert.equal(relayOptions({}).password, password);
+  assert.equal(relayOptions({}).passwordHash, undefined);
+  assert.equal(relayOptions({}).username, "env.user");
+  const cliHash = relayOptions({ username, "password-hash": passwordHash });
+  assert.equal(cliHash.username, username);
+  assert.equal(cliHash.passwordHash, passwordHash);
+  assert.equal(cliHash.password, undefined);
+
+  write({ ...saved, password, passwordHash: undefined });
+  delete process.env.DUOSHIP_PASSWORD;
+  process.env.DUOSHIP_PASSWORD_HASH = passwordHash;
+  assert.equal(relayOptions({}).password, undefined);
+  assert.equal(relayOptions({}).passwordHash, passwordHash);
+  assert.equal(relayOptions({ password }).password, password);
+  assert.equal(relayOptions({ password }).passwordHash, undefined);
+  assert.doesNotThrow(() => createRelayServer(relayOptions({ username })));
+  assert.throws(() => createRelayServer(relayOptions({ password: "" })), /Password/);
+  assert.throws(() => createRelayServer(relayOptions({ password, "password-hash": passwordHash })), /either/);
+  assert.equal(cli("start", ["--password-hash", "malformed"]).status, 1);
 });
 
 test("Docker 的默认参数与 Compose 初始化命令使用中继子命令", (t) => {
@@ -200,10 +365,13 @@ test("Docker 的默认参数与 Compose 初始化命令使用中继子命令", (
   assert.deepEqual(cmd, ["start"]);
   assert.deepEqual(composeCmd, cmd);
   assert.match(compose, /^\s+- DUOSHIP_BASE_PATH$/m);
+  for (const variable of ["USERNAME", "PASSWORD", "PASSWORD_HASH"]) {
+    assert.match(compose, new RegExp(`^\\s+- DUOSHIP_${variable}$`, "m"));
+  }
   assert.match(compose, /^\s+- DUOSHIP_TRUST_PROXY=true$/m);
   const home = tempDir(t);
   const init = spawnSync(process.execPath, [...entrypoint.slice(1), "init"], {
-    encoding: "utf8", env: { ...process.env, DUOSHIP_HOME: home },
+    encoding: "utf8", env: { ...cleanEnv, DUOSHIP_HOME: home },
   });
   assert.equal(init.status, 0, init.stderr);
   assert.ok(fs.existsSync(path.join(home, "relay-server.json")));
@@ -237,11 +405,17 @@ test("请求提前返回 413 时保留响应，缺少响应或连接异常时仍
 });
 
 test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", { timeout: 15_000 }, async (t) => {
+  const scrypt = t.mock.method(crypto, "scryptSync", scryptSync);
+  syncBuiltinESMExports();
+  t.after(() => { scrypt.mock.restore(); syncBuiltinESMExports(); });
   const net = testNetwork(t);
   const relay = await net.listen(startRelayServer, createRelayServer, {
-    accessToken, bridgeToken, basePath: "/duoship/", trustProxy: true,
+    ...account, bridgeToken, basePath: "/duoship/", trustProxy: true,
   });
   t.after(async () => { net.close(); await relay.stop(); });
+  // 若实际绑定端口被沙箱拒绝，回退时会再构造一次服务。
+  assert.ok([1, 2].includes(scrypt.mock.callCount()));
+  scrypt.mock.resetCalls();
   const headers = { "X-Forwarded-Host": "workbench.example.invalid", "X-Forwarded-Proto": "HTTPS" };
   const req = (url, options = {}) => net.request(relay.url + prefix + url, {
     ...options, headers: { ...headers, ...options.headers },
@@ -257,54 +431,87 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
 
   const page = await req("/login");
   assert.equal(page.status, 200);
+  assert.equal(page.headers["content-security-policy"],
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  assert.match(page.text(), /<title>Sign in · DuoShip<\/title>/);
   assert.match(page.text(), /登录工作台/);
   assert.ok(page.text().includes('action="/duoship/auth/login"'));
-  assert.equal((await req("/_bridge/connect", { headers: access })).status, 401);
+  assert.match(page.text(), /id="username" name="username" type="text" autocomplete="username"\s+autocapitalize="off" spellcheck="false" maxlength="64"\s+required/);
+  assert.match(page.text(), /id="password" name="password" type="password" autocomplete="current-password"\s+maxlength="1024"\s+required/);
+  assert.equal((await req("/_bridge/connect", { headers: passwordAuth })).status, 401);
   assert.equal((await req("/api/state", { headers: bridgeAuth })).status, 401);
-  assert.equal((await req("/api/state?token=" + accessToken)).status, 401);
-  assert.equal((await req("/auth/login", postJson({ accessToken: bridgeToken }, { "X-Forwarded-For": "203.0.113.41" }))).status, 401);
-  for (const [body, status] of [["{", 400], [JSON.stringify({ accessToken: bridgeToken }), 401], [JSON.stringify({ accessToken }), 200]]) {
+  assert.equal((await req("/api/state", { headers: passwordAuth })).status, 401);
+  assert.equal((await req("/api/state?token=" + password)).status, 401);
+
+  const badAccount = await req("/auth/login", postJson({ ...account, username: "another.user" }));
+  assert.equal(badAccount.status, 401);
+  assert.equal(scrypt.mock.callCount(), 1);
+  const badPassword = await req("/auth/login", postJson({ ...account, password: "incorrect" }));
+  assert.equal(badPassword.status, 401);
+  assert.equal(scrypt.mock.callCount(), 2);
+  assert.deepEqual(badAccount.json(), badPassword.json());
+  assert.equal((await req("/auth/login", postJson({ username, password: bridgeToken }, bridgeAuth))).status, 401);
+
+  // 单字段的旧请求形状无法作为新账号凭证。
+  const formerBody = { [["access", "Token"].join("")]: password };
+  for (const body of ["{", "null", JSON.stringify(formerBody), JSON.stringify({ username, password: 42 }),
+    JSON.stringify({ password })]) {
     const json = await req("/auth/login", {
       method: "POST", body,
-      headers: { "Content-Type": "Application/JSON; charset=utf-8", Origin: "https://workbench.example.invalid" },
+      headers: { "Content-Type": "Application/JSON; charset=utf-8", "X-Forwarded-For": "203.0.113.40" },
     });
-    assert.equal(json.status, status);
+    assert.equal(json.status, 400);
     assert.match(json.headers["content-type"], /^application\/json/);
-    if (status === 200) assert.match(json.headers["set-cookie"][0], /; Secure$/);
   }
+  assert.equal(scrypt.mock.callCount(), 3);
+  const unsafeUsername = `&<>'"`;
+  for (const [status, attempted] of [[400, { username: unsafeUsername }], [401, { username: unsafeUsername, password }]]) {
+    const failed = await req("/auth/login", postForm(attempted, { "X-Forwarded-For": "203.0.113.41" }));
+    assert.equal(failed.status, status);
+    const html = failed.text();
+    assert.ok(html.includes('value="&amp;&lt;&gt;&#39;&quot;"'));
+    assert.ok(!html.includes(unsafeUsername) && !html.includes(password));
+    assert.doesNotMatch(html, /id="password"[^>]+\svalue=/);
+    assert.match(html, /role="alert"/);
+    assert.match(html, status === 400 ? /请输入账号和密码/ : /请核对账号和密码/);
+  }
+
   const rejected = await req("/auth/login", {
     method: "POST", earlyResponse: true,
     headers: { "Content-Type": "APPLICATION/JSON", "Content-Length": 16 * 1024 + 1 },
   });
   assert.equal(rejected.status, 413);
   assert.match(rejected.headers["content-type"], /^application\/json/);
+  const tooLong = await req("/auth/login", {
+    ...postForm({ ...account, password: "a".repeat(16 * 1024) }, { "X-Forwarded-For": "203.0.113.41" }),
+    earlyResponse: true,
+  });
+  assert.equal(tooLong.status, 413);
+  assert.match(tooLong.text(), /登录信息过长/);
 
   const wrongIp = "203.0.113.42";
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    assert.equal((await req("/auth/login", postJson({ accessToken: "wrong" }, { "X-Forwarded-For": wrongIp }))).status, 401);
+    assert.equal((await req("/auth/login", postJson({ username, password: "wrong" }, { "X-Forwarded-For": wrongIp }))).status, 401);
   }
-  const limited = await req("/auth/login", postJson({ accessToken }, { "X-Forwarded-For": wrongIp }));
+  const limited = await req("/auth/login", postForm(account, { "X-Forwarded-For": wrongIp }));
   assert.equal(limited.status, 429);
   assert.ok(Number(limited.headers["retry-after"]) > 0);
-  assert.equal((await req("/auth/login", postJson({ accessToken }, {
+  assert.match(limited.text(), /尝试次数过多/);
+  assert.equal((await req("/auth/login", postJson(account, {
     Origin: "https://other.example.invalid", "X-Forwarded-For": "203.0.113.43",
   }))).status, 403);
 
-  const login = await req("/auth/login", {
-    method: "POST",
-    headers: { Origin: "https://workbench.example.invalid", "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "203.0.113.43" },
-    body: new URLSearchParams({ accessToken }).toString(),
-  });
-  assert.equal(login.status, 303);
+  const loginHeaders = { Origin: "https://workbench.example.invalid", "X-Forwarded-For": "203.0.113.43" };
+  const login = await req("/auth/login", postForm(account, loginHeaders));
+  const session = sessionHeaders(login, 303);
   assert.equal(login.headers.location, prefix + "/");
   const [cookieHeader] = login.headers["set-cookie"];
   for (const attr of ["HttpOnly", "SameSite=Lax", "Path=/duoship", "Secure"]) assert.ok(cookieHeader.includes(attr), attr);
-  const cookie = cookieHeader.split(";")[0];
-  const options = { headers: { Cookie: cookie } };
+  const cookie = session.Cookie;
   const tampered = cookie.slice(0, -7) + "invalid";
   assert.equal((await req("/api/state", { headers: { Cookie: tampered } })).status, 401);
-  assert.equal((await req("/_bridge/connect", options)).status, 401);
-  assert.equal((await req("/api/state?summary=1", options)).status, 503);
+  assert.equal((await req("/_bridge/connect", { headers: session })).status, 401);
+  assert.equal((await req("/api/state?summary=1", { headers: session })).status, 503);
   for (const metadata of [
     { "Sec-Fetch-Site": "cross-site" },
     { Origin: "https://other.example.invalid" },
@@ -313,6 +520,12 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
     assert.equal((await req("/api/tasks", postJson({ title: "Blocked" }, { Cookie: cookie, ...metadata }))).status, 403);
   }
   assert.equal((await req("/auth/logout", { method: "POST", headers: { Cookie: cookie, "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  const renewed = await req("/auth/login", postJson(account, { ...loginHeaders, ...session }));
+  const options = { headers: sessionHeaders(renewed) };
+  assert.deepEqual(renewed.json(), { ok: true });
+  assert.match(renewed.headers["set-cookie"][0], /; Secure$/);
+  assert.equal((await req("/api/state?summary=1", { headers: session })).status, 401);
+  assert.equal((await req("/api/state?summary=1", options)).status, 503);
   const logout = await req("/auth/logout", { method: "POST", ...options });
   assert.equal(logout.status, 303);
   assert.equal(logout.headers.location, prefix + "/login");
@@ -322,16 +535,16 @@ test("子路径登录、Cookie、按 IP 限速、令牌隔离与同源校验", {
 
 test("根路径中继忽略未受信的转发信息", async (t) => {
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, { accessToken, bridgeToken });
+  const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken });
   t.after(async () => { net.close(); await relay.stop(); });
   const spoofed = { "X-Forwarded-Host": "other.example.invalid", "X-Forwarded-Proto": "https" };
   assert.equal((await net.request(relay.url + "/")).headers.location, "/login");
-  const denied = await net.request(relay.url + "/auth/login", postJson({ accessToken }, {
+  const denied = await net.request(relay.url + "/auth/login", postJson(account, {
     ...spoofed, Origin: "https://other.example.invalid",
   }));
   assert.equal(denied.status, 403);
-  const login = await net.request(relay.url + "/auth/login", postJson({ accessToken }, { ...spoofed, Origin: relay.url }));
-  assert.equal(login.status, 200);
+  const login = await net.request(relay.url + "/auth/login", postJson(account, { ...spoofed, Origin: relay.url }));
+  sessionHeaders(login);
   const [cookie] = login.headers["set-cookie"];
   assert.match(cookie, /Path=\/;/);
   assert.doesNotMatch(cookie, /; Secure/);
@@ -339,7 +552,7 @@ test("根路径中继忽略未受信的转发信息", async (t) => {
 
 test("桥接在并发边界收到连续取消和新请求时保持连接并清理在途请求", { timeout: 15_000 }, async (t) => {
   const net = testNetwork(t);
-  const relay = await net.listen(startRelayServer, createRelayServer, { accessToken, bridgeToken });
+  const relay = await net.listen(startRelayServer, createRelayServer, { ...account, bridgeToken });
   let control, bridge, target, slowSocket;
   const active = new Map();
   t.after(async () => {
@@ -370,7 +583,8 @@ test("桥接在并发边界收到连续取消和新请求时保持连接并清�
   bridge = startBridge({ relay: relay.url, bridgeToken, target: target.url });
   const health = () => net.request(relay.url + "/healthz");
   await until(async () => (await health()).json().bridgeConnected);
-  const slow = net.request(relay.url + "/api/slow", { headers: access });
+  const login = await net.request(relay.url + "/auth/login", postJson(account));
+  const slow = net.request(relay.url + "/api/slow", { headers: sessionHeaders(login) });
   await until(() => active.has("/api/slow"));
   assert.ok(slowSocket.timeout > 120_000);
   active.get("/api/slow").end("ready");
@@ -486,11 +700,15 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
     else process.env.DUOSHIP_HOME = previousHome;
     fs.rmSync(root, { recursive: true, force: true });
   });
-  relay = await net.listen(startRelayServer, createRelayServer, { accessToken, bridgeToken, basePath: prefix, trustProxy: true });
+  const salt = randomBytes(16);
+  const passwordHash = `scrypt$${salt.toString("base64url")}$${scryptSync(password, salt, 32).toString("base64url")}`;
+  relay = await net.listen(startRelayServer, createRelayServer, { username, passwordHash, bridgeToken, basePath: prefix, trustProxy: true });
   ui = await net.listen(startUiServer, createUiServer, { projectRoot, jobsDir: path.join(root, "jobs") });
   const url = relay.url + prefix;
   const connect = () => startBridge({ relay: url + "/", bridgeToken, target: ui.url });
-  const get = (pathname, headers = access) => net.request(url + pathname, { headers });
+  const login = await net.request(url + "/auth/login", postJson(account));
+  const headers = sessionHeaders(login);
+  const get = (pathname, requestHeaders = headers) => net.request(url + pathname, { headers: requestHeaders });
   const connected = async () => (await get("/healthz")).json().bridgeConnected;
   const controls = [];
   let heartbeats = 0;
@@ -516,8 +734,6 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
   assert.match((await get("/")).text(), /Workbench Host Offline.*本机工作台离线/);
   bridge = connect();
   await until(connected);
-  const login = await net.request(url + "/auth/login", postJson({ accessToken }));
-  const headers = { Cookie: login.headers["set-cookie"][0].split(";")[0] };
   const spa = await get("/", headers);
   assert.equal(spa.status, 200);
   assert.equal(spa.headers["x-duoship-relay"], "1");
@@ -540,7 +756,7 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
   const created = await net.request(url + "/api/tasks", postJson({
     id: "relay-artifact", title: "Relay integration", taskKind: "artifact",
   }, {
-    ...headers, ...access, Origin: "https://workbench.example.invalid",
+    ...headers, ...passwordAuth, Origin: "https://workbench.example.invalid",
     "X-Forwarded-Host": "workbench.example.invalid", "X-Forwarded-Proto": "https",
     Connection: "x-duoship-project", "X-DuoShip-Project": "wrong-project",
   }));
@@ -590,6 +806,11 @@ test("工作台经真实 HTTP 处理链完成子路径看板、Range、SSE 取�
   assert.equal(head.status, 206);
   assert.equal(head.headers["content-length"], "64");
   assert.equal(head.body.length, 0);
+
+  const removed = await net.request(url + "/api/tasks/" + task.id, { method: "DELETE", headers });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.json(), { deleted: true });
+  assert.deepEqual((await get("/api/state?summary=1")).json().tasks, []);
 
   for (const upload of [
     // 声明长度已超限时，仅发送请求头，直接验证中继无需读取请求体即可拒绝。

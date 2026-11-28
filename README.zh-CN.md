@@ -156,7 +156,7 @@ flowchart TB
 
 它会自动帮你配好一个专属加密网址，在手机（装好 Tailscale 登同一个号）和其他电脑的浏览器里收藏这一个链接，就能随时管理所有设备上的任务。
 
-如果已有自己的 HTTPS 服务器，可以[自托管 DuoShip 中继](docs/self-hosting.zh-CN.md)，用手机或电脑浏览器直接登录工作台。文档提供 Docker、systemd、Nginx 和 Caddy 示例，支持根路径和子路径。
+如果已有自己的 HTTPS 服务器，可以自托管 DuoShip 中继，在手机或电脑浏览器用账号和密码登录工作台。指南提供 Docker、systemd、Nginx 和 Caddy 示例，支持根路径和子路径。[自托管指南](docs/self-hosting.zh-CN.md)
 
 <details>
 <summary><strong>开发者参考：命令行手动安装与免配置 Demo 预览</strong></summary>

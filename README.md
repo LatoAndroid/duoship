@@ -156,7 +156,7 @@ Create a single private link for my DuoShip workbench that only my own devices c
 
 It sets up a private encrypted link (accessible only to devices signed into your Tailscale account) so you can manage every task and paired machine from one URL.
 
-If you have your own HTTPS server, you can [self-host the DuoShip relay](docs/self-hosting.md) and open the Workbench from any browser without a Tailscale client. The guide covers root and subpath deployments with Docker, systemd, Nginx and Caddy.
+If you have your own HTTPS server, you can host the DuoShip relay and sign in to the Workbench from any browser with a username and password. The setup guide covers Docker, systemd, Nginx and Caddy for both root and subpath deployments. [Self-hosting guide](docs/self-hosting.md)
 
 <details>
 <summary><strong>Developer Reference: Manual CLI & Zero-Config Demo</strong></summary>

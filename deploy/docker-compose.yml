@@ -6,6 +6,9 @@ services:
     command: ["start"]
     environment:
       - DUOSHIP_BASE_PATH
+      - DUOSHIP_USERNAME
+      - DUOSHIP_PASSWORD
+      - DUOSHIP_PASSWORD_HASH
       - DUOSHIP_TRUST_PROXY=true
     ports:
       - "127.0.0.1:4620:4620"

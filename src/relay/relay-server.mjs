@@ -1,5 +1,6 @@
 import http from "node:http";
-import { bearerToken, checkRelayTokens, tokenMatches } from "./config.mjs";
+import { createAccountVerifier } from "./account.mjs";
+import { bearerToken, checkBridgeToken, tokenMatches } from "./config.mjs";
 import { loginPage, offlinePage, sendPage } from "./pages.mjs";
 import { BodyLimitError, HTTP_METHODS, MUTATIONS, normalizeBasePath, readBody, requestUrl } from "./protocol.mjs";
 import { createLoginLimiter, createSessions, isSameOrigin } from "./session.mjs";
@@ -20,8 +21,9 @@ function isApi(pathname) {
   return pathname === "/api" || pathname.startsWith("/api/");
 }
 
-export function createRelayServer({ accessToken, bridgeToken, basePath = "", trustProxy = false } = {}) {
-  checkRelayTokens(accessToken, bridgeToken);
+export function createRelayServer({ username, password, passwordHash, bridgeToken, basePath = "", trustProxy = false } = {}) {
+  checkBridgeToken(bridgeToken);
+  const verifyAccount = createAccountVerifier({ username, password, passwordHash, bridgeToken });
   basePath = normalizeBasePath(basePath);
   const sessions = createSessions(basePath, trustProxy === true);
   const limiter = createLoginLimiter(trustProxy === true);
@@ -34,19 +36,24 @@ export function createRelayServer({ accessToken, bridgeToken, basePath = "", tru
   } });
 
   async function login(req, res) {
-    const json = req.headers["content-type"]?.toLowerCase().startsWith("application/json");
-    const loginError = (status, error) => json
-      ? sendJson(res, status, { error }) : sendPage(res, status, loginPage(basePath, status));
+    const contentType = req.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+    const json = contentType === "application/json";
+    const loginError = (status, error, username) => json
+      ? sendJson(res, status, { error }) : sendPage(res, status, loginPage(basePath, status, username));
     const retryAfter = limiter.attempt(req);
     if (retryAfter) {
       res.setHeader("Retry-After", String(retryAfter));
       return loginError(429, "Too many login attempts");
     }
-    let token;
+    let credentials;
     const timeout = setTimeout(() => req.destroy(), 30_000);
     try {
       const body = (await readBody(req, 16 * 1024)).toString("utf8");
-      token = json ? JSON.parse(body)?.accessToken : new URLSearchParams(body).get("accessToken");
+      if (json) credentials = JSON.parse(body);
+      if (contentType === "application/x-www-form-urlencoded") {
+        const form = new URLSearchParams(body);
+        credentials = { username: form.get("username"), password: form.get("password") };
+      }
     } catch (error) {
       if (res.destroyed) return;
       if (error instanceof BodyLimitError) {
@@ -57,7 +64,11 @@ export function createRelayServer({ accessToken, bridgeToken, basePath = "", tru
     } finally {
       clearTimeout(timeout);
     }
-    if (!tokenMatches(token, accessToken)) return loginError(401, "Invalid access token");
+    const { username, password } = credentials ?? {};
+    if (typeof username !== "string" || typeof password !== "string") {
+      return loginError(400, "Enter your username and password", username);
+    }
+    if (!verifyAccount(username, password)) return loginError(401, "Incorrect username or password", username);
     limiter.reset(req);
     const previous = sessions.read(req);
     if (previous) {
@@ -95,7 +106,7 @@ export function createRelayServer({ accessToken, bridgeToken, basePath = "", tru
     const signIn = req.method === "POST" && pathname === "/auth/login";
     const signOut = req.method === "POST" && pathname === "/auth/logout";
     const session = sessions.read(req);
-    if (!signIn && !signOut && !session && !tokenMatches(bearerToken(req), accessToken)) {
+    if (!signIn && !signOut && !session) {
       if (req.method === "GET" && pathname === "/") return redirect(res, 302, basePath + "/login");
       return sendJson(res, 401, { error: "Unauthorized" });
     }

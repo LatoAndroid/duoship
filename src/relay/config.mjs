@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { isIP } from "node:net";
 import path from "node:path";
 import { getHomeStateDir } from "../core/config.mjs";
+import { checkUsername, hashPassword } from "./account.mjs";
 import { normalizeBasePath } from "./protocol.mjs";
 
 function isToken(value, minLength) {
@@ -12,12 +13,6 @@ function isToken(value, minLength) {
 
 export function checkBridgeToken(token) {
   if (!isToken(token, 24)) throw new Error("Bridge token must have at least 24 printable ASCII characters without spaces.");
-}
-
-export function checkRelayTokens(accessToken, bridgeToken) {
-  if (!isToken(accessToken, 16)) throw new Error("Access token must have at least 16 printable ASCII characters without spaces.");
-  checkBridgeToken(bridgeToken);
-  if (tokenMatches(accessToken, bridgeToken)) throw new Error("Access and bridge tokens must be different.");
 }
 
 export function tokenMatches(actual, expected) {
@@ -89,26 +84,57 @@ function relayServerConfigPath() {
   return path.join(getHomeStateDir(), "relay-server.json");
 }
 
-export function initRelayConfig({ force = false } = {}) {
-  const file = relayServerConfigPath();
+function relayServerSettings({ host, port, basePath, trustProxy }) {
+  return { host, port, basePath, trustProxy };
+}
+
+function saveRelayConfig(file, config, replace) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const config = {
-    ...(force ? loadPrivateConfig(file) : {}),
-    accessToken: randomBytes(32).toString("base64url"),
-    bridgeToken: randomBytes(32).toString("base64url"),
-  };
   const temporary = `${file}.${randomBytes(8).toString("hex")}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(config, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  const fd = fs.openSync(temporary, "wx", 0o600);
   try {
-    if (force) fs.renameSync(temporary, file);
+    try {
+      if (process.platform !== "win32") fs.fchmodSync(fd, 0o600);
+      fs.writeFileSync(fd, JSON.stringify(config, null, 2) + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (replace) fs.renameSync(temporary, file);
     else fs.linkSync(temporary, file);
   } catch (error) {
-    if (error.code === "EEXIST") throw new Error("Relay config already exists. Use --force to rotate both tokens.");
+    if (error.code === "EEXIST") {
+      throw new Error("Relay config already exists. Use relay set-account to change the sign-in or relay init --force to also rotate the bridge token.");
+    }
     throw error;
   } finally {
     fs.rmSync(temporary, { force: true });
   }
   return file;
+}
+
+export function initRelayConfig({ username, password, force = false } = {}) {
+  const file = relayServerConfigPath();
+  const existing = force ? loadPrivateConfig(file) : {};
+  username = username ?? process.env.DUOSHIP_USERNAME ?? existing.username ?? "admin";
+  password = password ?? process.env.DUOSHIP_PASSWORD;
+  checkUsername(username);
+  const bridgeToken = randomBytes(32).toString("base64url");
+  const credentials = password === undefined
+    ? { password: randomBytes(18).toString("base64url") }
+    : { passwordHash: hashPassword(password, username, bridgeToken) };
+  return saveRelayConfig(file, { ...relayServerSettings(existing), username, ...credentials, bridgeToken }, force);
+}
+
+export function setRelayAccount({ username, password } = {}) {
+  const file = relayServerConfigPath();
+  const existing = loadPrivateConfig(file, true);
+  const { bridgeToken } = existing;
+  username = username ?? existing.username;
+  checkBridgeToken(bridgeToken);
+  checkUsername(username);
+  if (password === undefined) throw new Error("Provide a password with --password or --password-stdin.");
+  const passwordHash = hashPassword(password, username, bridgeToken);
+  return saveRelayConfig(file, { ...relayServerSettings(existing), username, passwordHash, bridgeToken }, true);
 }
 
 function option(flag, env, config, fallback) {
@@ -123,6 +149,10 @@ function booleanOption(value) {
 
 export function relayOptions(flags) {
   const config = loadPrivateConfig(relayServerConfigPath());
+  const cliPassword = { password: flags.password, passwordHash: flags["password-hash"] };
+  const envPassword = { password: process.env.DUOSHIP_PASSWORD, passwordHash: process.env.DUOSHIP_PASSWORD_HASH };
+  const hasPassword = ({ password, passwordHash }) => password !== undefined || passwordHash !== undefined;
+  const { password, passwordHash } = [cliPassword, envPassword, config].find(hasPassword) ?? {};
   const host = option(flags.host, "DUOSHIP_RELAY_HOST", config.host, "127.0.0.1");
   const rawPort = option(flags.port, "DUOSHIP_RELAY_PORT", config.port, 4620);
   const port = Number(rawPort);
@@ -135,7 +165,8 @@ export function relayOptions(flags) {
   return {
     host, port,
     basePath: normalizeBasePath(option(flags["base-path"], "DUOSHIP_BASE_PATH", config.basePath, "")),
-    accessToken: option(flags["access-token"], "DUOSHIP_ACCESS_TOKEN", config.accessToken),
+    username: option(flags.username, "DUOSHIP_USERNAME", config.username),
+    password, passwordHash,
     bridgeToken: option(flags["bridge-token"], "DUOSHIP_BRIDGE_TOKEN", config.bridgeToken),
     trustProxy: booleanOption(option(flags["trust-proxy"], "DUOSHIP_TRUST_PROXY", config.trustProxy, false)),
   };

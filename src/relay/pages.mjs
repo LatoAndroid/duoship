@@ -39,20 +39,30 @@ function page(title, content) {
 </html>`;
 }
 
-export function loginPage(basePath, status = 200) {
+function escapeAttribute(value) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return value.replace(/[&<>"']/g, (character) => entities[character]);
+}
+
+export function loginPage(basePath, status = 200, username) {
   const messages = {
-    401: ["Check your access token and try again.", "请核对访问令牌后重试。"],
+    401: ["Check your username and password, then try again.", "请核对账号和密码后重试。"],
     429: ["Too many attempts. Try again in a few minutes.", "尝试次数过多，请稍等几分钟再试。"],
-    413: ["The access token is too long.", "访问令牌过长，请核对后重试。"],
-    400: ["Enter your access token and try again.", "请输入访问令牌后重试。"],
+    413: ["Your sign-in details are too long. Check both fields and try again.", "登录信息过长，请核对账号和密码后重试。"],
+    400: ["Enter your username and password, then try again.", "请输入账号和密码后重试。"],
   };
   const error = messages[status];
+  const usernameValue = typeof username === "string" ? ` value="${escapeAttribute(username)}"` : "";
+  const errorReference = error ? 'aria-describedby="login-error"' : "";
   return page("Sign in", `
   <h1>Sign in <span lang="zh-CN">登录工作台</span></h1>
   <form class="login" method="post" action="${basePath}/auth/login">
-    <label for="access-token">Access token <span lang="zh-CN">访问令牌</span></label>
-    <input id="access-token" name="accessToken" type="password" autocomplete="current-password"
-      autocapitalize="off" spellcheck="false" maxlength="4096" ${error ? 'aria-describedby="login-error" aria-invalid="true"' : ""} required>
+    <label for="username">Username <span lang="zh-CN">账号</span></label>
+    <input id="username" name="username" type="text" autocomplete="username"
+      autocapitalize="off" spellcheck="false" maxlength="64"${usernameValue} ${errorReference} required>
+    <label for="password">Password <span lang="zh-CN">密码</span></label>
+    <input id="password" name="password" type="password" autocomplete="current-password"
+      maxlength="1024" ${errorReference} required>
     ${error ? `<p class="error" id="login-error" role="alert">${error[0]}<br><span lang="zh-CN">${error[1]}</span></p>` : ""}
     <button type="submit">Sign in <span lang="zh-CN">登录</span></button>
   </form>`);
