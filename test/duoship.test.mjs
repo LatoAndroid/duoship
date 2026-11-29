@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildWindowsCmdLine,
   detectChallenge,
+  findCodexBin,
   registerAdapter,
   resolveAdapterCommand,
   summarizeStreamEvent,
@@ -2472,4 +2473,37 @@ syncBuiltinESMExports();
   assert.ok(launchers.length > 0);
   const launcherText = fs.readFileSync(path.join(launcherDir, launchers[0]), "utf8");
   assert.match(launcherText, /--sandbox[\s\S]{0,32}danger-full-access/);
+});
+
+test("findCodexBin 在 Windows 脱离交互 PATH 时自动发现 WindowsApps 商店版与 Appx 回退路径", () => {
+  const winAppsDir = "C:\\Program Files\\WindowsApps";
+  const pkgExe = "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe";
+  const foundDirect = findCodexBin({
+    platform: "win32",
+    env: { ProgramFiles: "C:\\Program Files" },
+    resolveExecutableOnPath: (b) => b,
+    existsSync: (p) => p === winAppsDir || p === pkgExe,
+    readdirSync: (p) => (p === winAppsDir ? ["OpenAI.Codex_25.1000.0.0_x64__abc", "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0"] : []),
+    spawn: (bin) => (bin === pkgExe ? { status: 0, stdout: "codex-cli 0.171.0" } : { status: 1, stdout: "" }),
+  });
+  assert.equal(foundDirect, pkgExe);
+
+  // 当非管理员账号读取 WindowsApps 目录遇 EPERM 时，回退到 Get-AppxPackage 定位安装路径。
+  const appxExe = "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe";
+  const foundFallback = findCodexBin({
+    platform: "win32",
+    env: { ProgramFiles: "C:\\Program Files" },
+    resolveExecutableOnPath: (b) => b,
+    existsSync: (p) => p === winAppsDir || p === appxExe,
+    readdirSync: () => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    },
+    spawn: (bin) => {
+      if (bin === "powershell.exe") {
+        return { status: 0, stdout: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\r\n" };
+      }
+      return bin === appxExe ? { status: 0, stdout: "codex-cli 0.171.0" } : { status: 1, stdout: "" };
+    },
+  });
+  assert.equal(foundFallback, appxExe);
 });

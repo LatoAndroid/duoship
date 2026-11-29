@@ -760,6 +760,9 @@ async function main() {
         .join("  ");
       console.log(`  Models:    ${detectedModels || "using CLI defaults (configure via `duoship models set`)"}`);
       console.log(`  VMs:       ${report.vmRuntimes.length ? report.vmRuntimes.map((r) => `${r.type}(${r.vms.length})`).join(", ") : "none detected"}`);
+      for (const runtime of report.vmRuntimes) {
+        if (runtime.warning) console.log(`  VM Note:   [${runtime.type}] ${runtime.warning}`);
+      }
       console.log(`  Workspace: ${report.workspace.mode} (${report.workspace.repos.length} git repo(s))`);
     }
     return;

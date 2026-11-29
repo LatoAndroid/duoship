@@ -39,19 +39,74 @@ export function listBuiltinAdapters() {
 
 let cachedCodexBin = null;
 
-export function findCodexBin() {
-  const explicit = process.env.DUOSHIP_CODEX_BIN || process.env.CODEX_BIN;
+function discoverWindowsCodexCandidates({ env = process.env, existsSync = fs.existsSync, readdirSync = fs.readdirSync, spawn = spawnSync } = {}) {
+  const candidates = [];
+  if (env.APPDATA) candidates.push(path.win32.join(env.APPDATA, "npm", "codex.cmd"));
+  if (env.LOCALAPPDATA) {
+    candidates.push(path.win32.join(env.LOCALAPPDATA, "Microsoft", "WindowsApps", "codex.exe"));
+    candidates.push(path.win32.join(env.LOCALAPPDATA, "Programs", "codex", "codex.exe"));
+  }
+  const home = env.USERPROFILE || os.homedir();
+  if (home) candidates.push(path.win32.join(home, ".codex", "bin", "codex.exe"));
+
+  // 扫描微软商店版 Codex 应用自带 CLI（不同终端或计划任务里 PATH 可能不含版本化 WindowsApps 子目录）。
+  const windowsApps = path.win32.join(env.ProgramFiles || "C:\\Program Files", "WindowsApps");
+  let foundAppxDir = false;
+  try {
+    if (existsSync(windowsApps)) {
+      const pkgs = readdirSync(windowsApps)
+        .filter((name) => /^OpenAI\.Codex_/i.test(name))
+        .sort()
+        .reverse();
+      for (const pkg of pkgs) {
+        const exe = path.win32.join(windowsApps, pkg, "app", "resources", "codex.exe");
+        candidates.push(exe);
+        foundAppxDir = true;
+      }
+    }
+  } catch {
+    // 非管理员账号枚举 WindowsApps 目录可能遇 EPERM，回退到 Get-AppxPackage 查询。
+  }
+  if (!foundAppxDir) {
+    try {
+      const res = spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "(Get-AppxPackage -Name 'OpenAI.Codex*' | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty InstallLocation)",
+        ],
+        { encoding: "utf8", timeout: 4000 }
+      );
+      const installDir = res.status === 0 ? String(res.stdout || "").trim() : "";
+      if (installDir) {
+        candidates.push(path.win32.join(installDir, "app", "resources", "codex.exe"));
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return candidates;
+}
+
+export function findCodexBin(options = {}) {
+  const customProbe = Object.keys(options).length > 0;
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const existsSync = options.existsSync || fs.existsSync;
+  const readdirSync = options.readdirSync || fs.readdirSync;
+  const spawn = options.spawn || spawnSync;
+  const resolvePath = options.resolveExecutableOnPath || resolveExecutableOnPath;
+
+  const explicit = env.DUOSHIP_CODEX_BIN || env.CODEX_BIN;
   if (explicit) return explicit;
-  if (cachedCodexBin) return cachedCodexBin;
+  if (!customProbe && cachedCodexBin) return cachedCodexBin;
 
   const candidates = [
     "codex",
-    ...(process.platform === "win32"
-      ? [
-          path.join(process.env.APPDATA || "", "npm", "codex.cmd"),
-          path.join(process.env.LOCALAPPDATA || "", "Programs", "codex", "codex.exe"),
-          path.join(os.homedir(), ".codex", "bin", "codex.exe"),
-        ]
+    ...(platform === "win32"
+      ? discoverWindowsCodexCandidates({ env, existsSync, readdirSync, spawn })
       : [
           "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
           "/Applications/Codex.app/Contents/Resources/codex",
@@ -60,28 +115,28 @@ export function findCodexBin() {
           path.join(os.homedir(), ".local", "bin", "codex"),
         ]),
   ].filter(Boolean);
-  if (process.platform !== "win32") {
+  if (platform !== "win32") {
     const nvmDir = path.join(os.homedir(), ".nvm", "versions", "node");
-    if (fs.existsSync(nvmDir)) {
-      for (const ver of fs.readdirSync(nvmDir).sort().reverse()) {
+    if (existsSync(nvmDir)) {
+      for (const ver of readdirSync(nvmDir).sort().reverse()) {
         candidates.push(path.join(nvmDir, ver, "bin", "codex"));
       }
     }
   }
 
   for (const bin of candidates) {
-    const resolved = resolveExecutableOnPath(bin);
-    if (resolved !== "codex" && !fs.existsSync(resolved)) continue;
+    const resolved = resolvePath(bin);
+    if (resolved !== "codex" && !existsSync(resolved)) continue;
     const res =
-      process.platform === "win32" && /\.(cmd|bat)$/i.test(resolved)
-        ? spawnSync(
-            process.env.ComSpec || "cmd.exe",
+      platform === "win32" && /\.(cmd|bat)$/i.test(resolved)
+        ? spawn(
+            env.ComSpec || "cmd.exe",
             ["/d", "/s", "/c", `"${buildWindowsCmdLine(resolved, ["--version"])}"`],
             { encoding: "utf8", timeout: 4000, windowsVerbatimArguments: true }
           )
-        : spawnSync(resolved, ["--version"], { encoding: "utf8", timeout: 4000 });
+        : spawn(resolved, ["--version"], { encoding: "utf8", timeout: 4000 });
     if (res.status === 0) {
-      cachedCodexBin = resolved;
+      if (!customProbe) cachedCodexBin = resolved;
       return resolved;
     }
   }
