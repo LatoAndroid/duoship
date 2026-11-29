@@ -17,6 +17,7 @@ import { getBoardTask } from "../core/board.mjs";
 import {
   assertSafeBasename,
   connectionMode,
+  getDuoShipVersion,
   getHomeStateDir,
   getRoleAgentProfile,
   isPathInside,
@@ -43,7 +44,7 @@ const TARGET_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const MAX_STORED_ROUTES = 200;
 const HEALTH_FIELDS = [
   "ok", "hostname", "platform", "arch", "serial", "busy", "activeJobId", "runningJobs", "queueLength",
-  "defaultAdapter", "defaultModel", "defaultReasoningEffort", "defaultSandbox", "workspaceRoot", "aiClis", "vmRuntimes", "tags", "vms",
+  "defaultAdapter", "defaultModel", "defaultReasoningEffort", "defaultSandbox", "duoshipVersion", "workspaceRoot", "aiClis", "vmRuntimes", "tags", "vms",
 ];
 
 function publicHealth(health) {
@@ -331,7 +332,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
         tags: (Object.hasOwn(peers, self) && peers[self]?.tags) || [process.platform, process.arch],
         ...localRunner.health(),
       }];
-      const result = { self, mode, nodes };
+      const result = { self, mode, duoshipVersion: getDuoShipVersion(), nodes };
       let entries;
       if (mode === "relay") {
         try {

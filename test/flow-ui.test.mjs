@@ -386,3 +386,71 @@ test("新建任务流程随类型筛选，卡片进度、抽屉步骤和提示�
   assert.match(app, /payload\.flowId = data\.get\("flowId"\)/);
   assert.equal(chinese("nav.flows"), "流程编排");
 });
+
+test("等你拍板抽屉始终有可操作按钮，且看板卡片和工具栏支持快捷完成与一键归档", async (t) => {
+  const { $ } = setup(t);
+  const root = $("sheet-always-actionable");
+  const actions = [];
+  const sheet = createTaskSheet(root, {
+    t: chinese, lang: () => "zh-CN", isDev: () => false, taskTitle: ({ title }) => title, formatDate: () => "",
+    title: $("t"), meta: $("m"), stepper: $("s"), flows: () => BUILTIN_FLOWS,
+    onAction: (...args) => actions.push(args),
+  });
+  const toolbar = root.querySelector(".action-bar");
+  const quick = root.querySelector(".task-quick-actions");
+  const quickLabels = () => quick.children.map(({ textContent }) => textContent);
+
+  // 1. 时间线尚未加载时，等你拍板仍有兜底操作（直接标为已上线 + 归档）
+  const noWtCode = { id: "settled-in-chat", title: "聊天里已确认", status: "needs_human", flowId: "duoship-standard", currentStepId: "ship" };
+  sheet.patchTask(noWtCode, [], "");
+  assert.equal(quick.hidden, false);
+  assert.deepEqual(quickLabels(), [chinese("workbench.markShippedDirect"), chinese("workbench.archive")]);
+
+  // 2. 时间线到达且无工作树时，主按钮直接切换为「标为已上线」，兜底区只留「归档此任务」（不重复）
+  sheet.patchTimeline({ stages: [] });
+  assert.deepEqual(toolbar.children.map(({ textContent }) => textContent), [chinese("action.markShipped"), chinese("workbench.revise")]);
+  assert.deepEqual(quickLabels(), [chinese("workbench.archive")]);
+  await toolbar.children[0].dispatch("click");
+  assert.equal(actions[0][0], "complete");
+
+  // 3. 验收阻断时，仍可通过兜底区直接标为已上线或归档，绝不出现零按钮
+  sheet.patchTimeline({ qa: { summary: { fail: 1 } } });
+  assert.deepEqual(quickLabels(), [chinese("workbench.markShippedDirect"), chinese("workbench.archive")]);
+  await quick.children[0].dispatch("click");
+  assert.equal(actions[1][0], "complete");
+
+  // 4. 产物任务达到 2 轮上限且审校阻断时，依然提供「归档此任务」
+  sheet.patchTask({ id: "art-limit", title: "超限产物", taskKind: "artifact", status: "needs_human", reviewRound: 2 }, [], "");
+  sheet.patchDeliverables({ manifest: { items: [] }, reviewPassed: false, verified: false });
+  assert.deepEqual(quickLabels(), [chinese("workbench.archive")]);
+  await quick.children[0].dispatch("click");
+  assert.equal(actions[2][0], "archive");
+
+  // 5. 看板卡片为等你拍板和已上线渲染快捷按钮，并在顶部工具栏显示一键归档已完成
+  const calls = [];
+  const state = {
+    lang: "zh-CN", flows: BUILTIN_FLOWS, showArchive: false, demoMode: false,
+    tasks: [
+      { id: "nh-code", title: "待拍板代码", status: "needs_human", priority: "high", flowId: "duoship-standard", currentStepId: "ship" },
+      { id: "shipped-1", title: "已上线任务", status: "shipped", priority: "medium", flowId: "duoship-standard" },
+    ],
+    archivedTasks: [], activity: new Map(), liveJobs: [],
+    search: "", priorityFilter: "all", dateFilter: "all", layout: "board",
+  };
+  const board = createBoardView({
+    state, $, t: chinese, isZh: () => true, isDevMode: () => false,
+    taskTitle: ({ title }) => title, taskPlainSummary: () => "", formatStepText: (v) => v, formatShortDate: () => "",
+    escapeHtml: String,
+    apiJson: async (url, opts) => { calls.push([url, opts?.method]); return { count: 1 }; },
+    showToast() {}, showFeedbackBanner() {}, loadState: async () => {}, renderAll() {},
+  });
+  board.renderBoard();
+  const gridHtml = $("kanban-grid").innerHTML;
+  assert.match(gridHtml, /data-card-action="complete" data-task-id="nh-code"/);
+  assert.match(gridHtml, /data-card-action="archive" data-task-id="nh-code"/);
+  assert.match(gridHtml, /data-card-action="archive" data-task-id="shipped-1"/);
+  assert.equal($("btn-toolbar-archive-shipped").hidden, false);
+  assert.equal($("btn-toolbar-archive-shipped").textContent, `${chinese("action.archiveShipped")} (1)`);
+  await $("btn-toolbar-archive-shipped").dispatch("click");
+  assert.deepEqual(calls, [["/api/tasks/archive-shipped", "POST"]]);
+});

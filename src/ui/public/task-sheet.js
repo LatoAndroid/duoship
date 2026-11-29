@@ -18,6 +18,8 @@ export function createTaskSheet(root, options) {
   const description = element("p", "task-description");
   const notice = element("p", "task-notice");
   const toolbar = element("div", "action-bar");
+  const quickActions = element("div", "task-quick-actions");
+  quickActions.hidden = true;
   const feedback = element("p", "inline-feedback");
   feedback.setAttribute("role", "status");
   const revision = element("form", "revision-form");
@@ -43,7 +45,7 @@ export function createTaskSheet(root, options) {
   revision.append(noteLabel, timing, revisionActions);
   revision.hidden = true;
   feedback.hidden = true;
-  actions.append(description, notice, toolbar, revision, feedback);
+  actions.append(description, notice, toolbar, quickActions, revision, feedback);
 
   const evidence = element("section", "workbench-panel");
   const artifacts = element("section", "workbench-panel artifact-panel");
@@ -119,6 +121,7 @@ export function createTaskSheet(root, options) {
       const result = await onAction(action, task, text);
       if (["launch", "resume", "copy"].includes(action)) setFeedback(t("toast.copied"));
       if (action === "deliver") setFeedback(t("artifact.delivered"));
+      if (action === "complete") setFeedback(t("toast.shipped"));
       if (action === "revision") {
         revisionOpen = false;
         note.value = "";
@@ -166,6 +169,8 @@ export function createTaskSheet(root, options) {
         node.addEventListener("click", click);
         toolbar.append(node);
       };
+      const hasWorktree = Boolean(task.worktreeDir || task.worktreeNode);
+      let primaryMarkedShipped = false;
       if (task.archived) {
         append("action.restore", "secondary", () => act("restore"));
         if (qa?.targets?.length) append("workbench.export", "ghost", () => act("export"));
@@ -177,7 +182,12 @@ export function createTaskSheet(root, options) {
           else if (artifact) {
             if (hookLabel) append(hookLabel, "primary", () => act("deliver", { mode: "hook", hookId: task.deliveryHook }));
             append("artifact.markShipped", hookLabel ? "secondary" : "primary", () => act("deliver", { mode: "mark_shipped" }));
-          } else append("action.land", "primary", () => act("land"));
+          } else if (hasWorktree) {
+            append("action.land", "primary", () => act("land"));
+          } else {
+            append("action.markShipped", "primary", () => act("complete"));
+            primaryMarkedShipped = true;
+          }
         }
         if (canRevise && !revisionOpen) {
           append(stepBlocked ? "workbench.requestChange" : "workbench.revise", stepBlocked ? "primary" : "secondary", showRevision, false);
@@ -192,6 +202,22 @@ export function createTaskSheet(root, options) {
       } else if (isDev() && status !== "needs_human" && !revisionOpen) {
         append("workbench.copyResume", "ghost", () => act("resume"));
       }
+
+      // 兜底操作区：避免任务在对话中已拍板或出现阻断时抽屉里没有可用按钮。
+      quickActions.replaceChildren();
+      const appendQuick = (name, style, click) => {
+        const node = button(t(name), `btn btn-${style} btn-sm`);
+        node.disabled = busy;
+        node.addEventListener("click", click);
+        quickActions.append(node);
+      };
+      if (!task.archived && status !== "shipped") {
+        if (accepting && !artifact && !primaryMarkedShipped) {
+          appendQuick("workbench.markShippedDirect", "secondary", () => act("complete"));
+        }
+        appendQuick("workbench.archive", "ghost", () => act("archive"));
+      }
+      quickActions.hidden = !quickActions.children.length;
 
       const message = task.archived || status === "backlog" || status === "shipped" || (accepting && approveStep && !stepBlocked) ? ""
         : challengeActive ? t("workbench.challenge") : accepting && failedQa ? t("workbench.blockedQa")

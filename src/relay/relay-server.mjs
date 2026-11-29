@@ -1,4 +1,5 @@
 import http from "node:http";
+import { getDuoShipVersion } from "../core/config.mjs";
 import { MAX_CAPTURE_FILE_BYTES } from "../core/deliverables.mjs";
 import { MAX_CAPTURE_MANIFEST_BYTES, MAX_REMOTE_ARTIFACT_BYTES } from "../mesh/file-transfer.mjs";
 import { createAccountVerifier } from "./account.mjs";
@@ -53,13 +54,19 @@ export function createRelayServer({
         const health = await peerCall(device.id, "GET", "/health", { timeoutMs: 1800 });
         const platform = ["darwin", "win32", "linux", "freebsd"].includes(health.platform) ? health.platform : "";
         const arch = ["arm64", "x64", "ia32", "arm", "riscv64"].includes(health.arch) ? health.arch : "";
+        const defaultSandbox = ["read-only", "workspace-write", "danger-full-access"].includes(health.defaultSandbox)
+          ? health.defaultSandbox : "";
+        const duoshipVersion = typeof health.duoshipVersion === "string" && /^[a-zA-Z0-9._+-]{1,40}$/.test(health.duoshipVersion)
+          ? health.duoshipVersion : "";
         return { ...device, platform, arch, busy: health.busy === true,
-          queueLength: Number.isSafeInteger(health.queueLength) ? health.queueLength : 0 };
+          queueLength: Number.isSafeInteger(health.queueLength) ? health.queueLength : 0,
+          ...(defaultSandbox ? { defaultSandbox } : {}),
+          ...(duoshipVersion ? { duoshipVersion } : {}) };
       } catch {
         return devices.list().find(({ id }) => id === device.id) || null;
       }
     }));
-    return { self: "", mode: "relay", hub: true, nodes: nodes.filter(Boolean) };
+    return { self: "", mode: "relay", hub: true, duoshipVersion: getDuoShipVersion(), nodes: nodes.filter(Boolean) };
   } });
 
   function inviteUrl(req) {

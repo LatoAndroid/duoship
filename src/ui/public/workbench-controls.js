@@ -255,7 +255,8 @@ export function createWorkbenchControls(options) {
         const url = new URL(invite.relay || relayUrl());
         if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
             !/^[\w-]{43}$/.test(invite.inviteCode)) throw new Error();
-        commandNode.textContent = `duoship join --relay "${url.href.replace(/\/$/, "")}" --code ${invite.inviteCode}`;
+        const sandboxSuffix = data.has("qaFullAccess") ? " --sandbox danger-full-access" : "";
+        commandNode.textContent = `duoship join --relay "${url.href.replace(/\/$/, "")}" --code ${invite.inviteCode}${sandboxSuffix}`;
         const expires = new Date(invite.expiresAt);
         const time = new Intl.DateTimeFormat(state.lang, { hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(expires);
         $("device-invite-expiry").textContent = t("devices.expires").replace("{time}", time);
@@ -328,6 +329,8 @@ export function createWorkbenchControls(options) {
       : mode && peers.some((peer) => !peer.online && !peer.disconnectReason) ? `nodes.offline.${mode}`
       : "";
 
+    const expectedVersion = payload?.duoshipVersion || nodes.find((node) => node.self)?.duoshipVersion || "";
+
     grid.innerHTML =
       (guidance ? `<div class="panel muted" style="grid-column:1/-1;" role="status">${escapeHtml(t(guidance))}</div>` : "") +
       nodes
@@ -353,9 +356,26 @@ export function createWorkbenchControls(options) {
                 : "OFFLINE";
           const platform = [n.platform, n.arch].filter(Boolean).join("/");
           const model = [n.defaultAdapter, n.defaultModel].filter(Boolean).join(" · ");
-          const metadata = [platform, model].filter(Boolean).join(" · ");
+          const version = n.duoshipVersion ? `v${n.duoshipVersion}` : "";
+          const metadata = [platform, model, version].filter(Boolean).join(" · ");
           const diagnostic = !n.online && mode === "relay" && n.disconnectReason ? t(`devices.${n.disconnectReason}`) : "";
           const lastSeen = diagnostic && n.lastSeenAt ? relativePresence(n.lastSeenAt) : "";
+          const warnings = [];
+          if (n.online && !n.self) {
+            if (n.defaultSandbox && n.defaultSandbox !== "danger-full-access") {
+              warnings.push(t("devices.sandboxRestricted").replace("{sandbox}", n.defaultSandbox));
+            }
+            if (expectedVersion && n.duoshipVersion !== expectedVersion) {
+              warnings.push(
+                n.duoshipVersion
+                  ? t("devices.versionMismatch").replace("{version}", n.duoshipVersion).replace("{expected}", expectedVersion)
+                  : t("devices.versionUnknown").replace("{expected}", expectedVersion)
+              );
+            }
+          }
+          const warningHtml = warnings
+            .map((text) => `<p class="node-diagnostic warning">${escapeHtml(text)}</p>`)
+            .join("");
           return `
             <div class="node-card">
               <div class="node-head">
@@ -364,6 +384,7 @@ export function createWorkbenchControls(options) {
               </div>
               ${metadata ? `<div class="mono muted">${escapeHtml(metadata)}</div>` : ""}
               ${diagnostic ? `<p class="node-diagnostic muted">${escapeHtml(diagnostic)}${lastSeen ? " " + escapeHtml(t("devices.lastSeen").replace("{time}", lastSeen)) : ""}</p>` : ""}
+              ${warningHtml}
               <div class="tags-row">${(n.tags || []).map((tg) => `<span class="tag">${escapeHtml(tg)}</span>`).join("")}</div>
               ${vmItems ? `<div class="vm-list">${vmItems}</div>` : ""}
               ${canManage && !n.self ? `<button type="button" class="btn btn-ghost node-remove" data-remove-device="${escapeHtml(n.id)}">${escapeHtml(t("devices.remove"))}</button>` : ""}

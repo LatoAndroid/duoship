@@ -87,6 +87,7 @@
               <option value="low" data-i18n="priority.low">Low</option>
             </select>
             <button id="btn-toggle-archive" class="btn btn-ghost btn-sm" type="button"></button>
+            <button id="btn-toolbar-archive-shipped" class="btn btn-secondary btn-sm" type="button" hidden></button>
           </div>
           <div id="layout-switch" class="layout-switch" role="group" data-i18n-label="board.layout">
             <button type="button" class="btn btn-ghost btn-sm" data-layout="board" data-i18n="board.layoutBoard">Board</button>
@@ -171,6 +172,10 @@
       <label class="chip-check">
         <input name="rotate" type="checkbox" />
         <span data-i18n="devices.rotate">Replace an existing device’s credential</span>
+      </label>
+      <label class="chip-check">
+        <input name="qaFullAccess" type="checkbox" />
+        <span data-i18n="devices.qaFullAccess">QA / VM test device (full-access sandbox)</span>
       </label>
       <p id="device-invite-error" class="inline-feedback error" role="alert" hidden></p>
       <div class="modal-footer">

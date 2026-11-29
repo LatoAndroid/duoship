@@ -9,10 +9,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * - Peer Mesh credentials (`~/.duoship/mesh.json`) & node tokens live strictly in user home (mode 0600).
  */
 
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const DUOSHIP_DIRNAME = ".duoship";
 export const DEFAULT_SENSITIVE_PATTERNS = [
@@ -84,6 +86,38 @@ export function getRoleAgentProfile(projectCfg, role = "executor") {
 
 export function nowIso() {
   return new Date().toISOString();
+}
+
+let cachedDuoShipVersion;
+
+/**
+ * 返回当前运行的 DuoShip 版本标识（package.json 版本号 + 7 位 Git 提交短哈希，按进程缓存）。
+ */
+export function getDuoShipVersion() {
+  if (cachedDuoShipVersion) return cachedDuoShipVersion;
+  const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  let version = "0.0.0";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
+    if (typeof pkg?.version === "string" && pkg.version.trim()) version = pkg.version.trim();
+  } catch {
+    // 忽略读取异常，回退默认版本号
+  }
+  let sha = "";
+  if (fs.existsSync(path.join(pkgRoot, ".git"))) {
+    try {
+      const out = execFileSync("git", ["-C", pkgRoot, "rev-parse", "--short=7", "HEAD"], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (/^[0-9a-f]{7,12}$/i.test(out)) sha = out.toLowerCase();
+    } catch {
+      // 非 Git 检出或 git 不可用时仅返回包版本号
+    }
+  }
+  cachedDuoShipVersion = sha ? `${version}+${sha}` : version;
+  return cachedDuoShipVersion;
 }
 
 /**

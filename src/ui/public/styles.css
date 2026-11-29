@@ -206,12 +206,22 @@ html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); 
 
 .task-card {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
-  padding: 15px; box-shadow: var(--shadow-sm); cursor: pointer; font: inherit; text-align: start; min-width: 0; width: 100%;
+  padding: 15px; box-shadow: var(--shadow-sm); font: inherit; text-align: start; min-width: 0; width: 100%;
   transition: border-color 0.15s, box-shadow 0.15s;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.task-card:hover, .task-card:focus-within { border-color: var(--brand); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+.task-card.has-challenge { border-left: 3px solid #d97706; }
+.card-open {
+  background: transparent; border: 0; padding: 0; font: inherit; color: inherit; text-align: start;
+  width: 100%; min-width: 0; cursor: pointer;
   display: flex; flex-direction: column; gap: 8px;
 }
-.task-card:hover { border-color: var(--brand); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
-.task-card.has-challenge { border-left: 3px solid #d97706; }
+.card-open:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; border-radius: var(--radius-sm); }
+.card-actions {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding-top: 8px; border-top: 1px solid var(--surface-subtle);
+}
 .card-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
 .card-title { font-weight: 650; font-size: 15px; color: var(--ink); line-height: 1.42; overflow-wrap: anywhere; text-wrap: balance; }
 .card-plain-desc {
@@ -395,7 +405,9 @@ button { -webkit-tap-highlight-color: rgba(29, 78, 216, 0.16); }
 .task-card[draggable="true"] { user-select: none; }
 .kanban-grid.list-layout { grid-template-columns: minmax(0, 1fr); }
 .list-layout .lane { min-height: auto; display: grid; grid-template-columns: minmax(0, 1fr); }
-.list-layout .task-card { display: grid; grid-template-columns: minmax(135px, .8fr) minmax(180px, 1.2fr) minmax(175px, 1fr) auto; align-items: center; gap: 12px; }
+.list-layout .task-card { display: flex; flex-direction: row; align-items: center; gap: 12px; }
+.list-layout .card-open { flex: 1; display: grid; grid-template-columns: minmax(135px, .8fr) minmax(180px, 1.2fr) minmax(175px, 1fr) auto; align-items: center; gap: 12px; }
+.list-layout .card-actions { border: 0; padding: 0; flex-shrink: 0; }
 .list-layout .card-live-step { grid-column: 2 / 4; }
 .list-layout .card-footer { grid-column: 4; justify-self: end; border: 0; padding: 0; }
 @media (max-width: 1160px) {
@@ -404,7 +416,9 @@ button { -webkit-tap-highlight-color: rgba(29, 78, 216, 0.16); }
 @media (max-width: 640px) {
   .kanban-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .lane { min-height: auto; }
-  .list-layout .task-card { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .list-layout .task-card { flex-direction: column; align-items: stretch; gap: 8px; }
+  .list-layout .card-open { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .list-layout .card-actions { padding-top: 8px; border-top: 1px solid var(--surface-subtle); }
   .list-layout .card-live-step, .list-layout .card-footer { grid-column: auto; }
   .live-activity-left { display: grid; gap: 0; }
   #live-task-label { max-width: 100%; }
@@ -507,6 +521,10 @@ button { -webkit-tap-highlight-color: rgba(29, 78, 216, 0.16); }
 .task-actions, .qa-evidence-body { display: grid; align-content: start; gap: 10px; }
 .task-actions p, .qa-evidence-body p { margin: 0; overflow-wrap: anywhere; }
 .task-actions .action-bar:empty { display: none; }
+.task-quick-actions {
+  display: flex; flex-wrap: wrap; gap: 8px;
+  padding-top: 8px; border-top: 1px solid var(--border);
+}
 .task-description { color: var(--ink-secondary); }
 .task-notice { background: var(--surface-subtle); border-radius: 8px; padding: 8px 10px; color: var(--ink-secondary); }
 .task-notice.warning { background: #fff7e8; color: #85420b; }
@@ -706,6 +724,13 @@ video.artifact-player { display: block; aspect-ratio: 16 / 9; background: #15232
 }
 .device-invite-result p, .node-diagnostic {
   margin: 0;
+}
+.node-diagnostic.warning {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 12px;
 }
 .device-invite-result code {
   display: block;

@@ -952,6 +952,36 @@ export function createUiServer({
         return sendJson(res, 200, result);
       }
 
+      const completeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/complete$/);
+      if (req.method === "POST" && completeMatch) {
+        const taskId = validateTaskId(decodeURIComponent(completeMatch[1]));
+        const body = await readJsonBody(req);
+        const isZh = String(body.lang || "").startsWith("zh");
+        const task = getBoardTask(projectRoot, taskId);
+        if (!task) return sendJson(res, 404, { error: "Task not found" });
+        if (task.taskKind === "artifact") {
+          throw new Error(isZh ? "产物任务请通过交付操作完成。" : "Use /deliver for artifact tasks.");
+        }
+        assertNotLanding(taskId);
+        const updated = updateBoardTask(projectRoot, taskId, {
+          status: "shipped",
+          challengeActive: false,
+          worktreeDir: "",
+          ...(task.worktreeNode ? { worktreeNode: "" } : {}),
+          lang: body.lang || "",
+          appendLog: isZh ? "已在工作台直接确认并标记为已上线。" : "Marked shipped directly via DuoShip workbench.",
+        });
+        appendTimelineStage(projectRoot, taskId, {
+          phase: "land",
+          status: "passed",
+          summary: "Marked shipped after confirmation.",
+          summaryZh: "已确认完成并标记为已上线。",
+        });
+        scheduleBroadcast("board_changed");
+        scheduleBroadcast("timeline_delta", taskId);
+        return sendJson(res, 200, updated);
+      }
+
       const cleanMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/clean$/);
       if (req.method === "POST" && cleanMatch) {
         const taskId = decodeURIComponent(cleanMatch[1]);

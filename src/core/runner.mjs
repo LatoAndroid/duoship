@@ -20,7 +20,7 @@ import {
   summarizeStreamEvent,
   writePromptFile,
 } from "./adapters.mjs";
-import { nowIso, readJsonIfExists } from "./config.mjs";
+import { getDuoShipVersion, nowIso, readJsonIfExists } from "./config.mjs";
 
 export const TERMINAL_JOB_STATES = new Set(["completed", "failed", "canceled"]);
 
@@ -323,6 +323,7 @@ export function createJobRunner({
         defaultModel,
         defaultReasoningEffort,
         defaultSandbox,
+        duoshipVersion: getDuoShipVersion(),
         workspaceRoot,
       };
     },

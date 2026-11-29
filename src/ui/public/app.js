@@ -501,7 +501,7 @@ function finishDrawerClose() {
   $("drawer-body").replaceChildren();
   const card = old?.opener?.isConnected ? old.opener
     : [...document.querySelectorAll("[data-id]")].find((item) => item.dataset.id === old?.id);
-  card?.focus?.();
+  (card?.querySelector?.(".card-open") || card)?.focus?.();
 }
 
 async function refreshTimeline(id) {
@@ -582,9 +582,20 @@ async function sheetAction(action, task, value) {
     if (action === "archive" || action === "restore") {
       const from = action === "archive" ? state.tasks : state.archivedTasks;
       const to = action === "archive" ? state.archivedTasks : state.tasks;
-      from.splice(from.findIndex((item) => item.id === task.id), 1);
+      const idx = from.findIndex((item) => item.id === task.id);
+      if (idx >= 0) from.splice(idx, 1);
       to.unshift({ ...task, archived: action === "archive" });
       closeDrawer();
+      showToast(t(action === "archive" ? "toast.archived" : "toast.restored"));
+    }
+    if (action === "complete") {
+      const stages = state.demoBundle.timelines[task.id] ||= [];
+      stages.push({ id: `complete-${stages.length}`, phase: "land", status: "passed",
+        summaryZh: "已确认完成并标记为已上线。", summary: "Marked shipped after confirmation." });
+      await patchTask(task.id, { status: "shipped", challengeActive: false, worktreeDir: "" });
+      await refreshTimeline(task.id);
+      showToast(t("toast.shipped"));
+      return;
     }
     if (["land", "deliver", "revision"].includes(action)) {
       const note = typeof value === "string" ? value : [value?.timecode && `[${value.timecode}]`, value?.note].filter(Boolean).join(" ");
@@ -618,6 +629,9 @@ async function sheetAction(action, task, value) {
     return result;
   }
   if (action === "archive" || action === "restore") closeDrawer();
+  if (action === "archive") showToast(t("toast.archived"));
+  if (action === "restore") showToast(t("toast.restored"));
+  if (action === "complete") showToast(t("toast.shipped"));
   await loadState();
   if (sheet?.id === task.id) {
     await refreshTimeline(task.id);
@@ -767,7 +781,7 @@ function bindEvents() {
 
 const { renderBoard, renderLiveActivityBanner } = createBoardView({
   state, $, t, isZh, isDevMode, taskTitle, taskPlainSummary, formatStepText, formatShortDate,
-  escapeHtml, apiJson, openDrawer, patchTask, showToast, showFeedbackBanner, loadState, renderAll,
+  escapeHtml, apiJson, openDrawer, patchTask, onCardAction: sheetAction, showToast, showFeedbackBanner, loadState, renderAll,
 });
 const { updateTopbarModelPill, openModelsModal, closeModelsModal, renderNodesView, bindDeviceControls, openNewTaskModal, closeNewTaskModal, updateFlowPicker } =
   createWorkbenchControls({ state, $, t, isZh, isDevMode, escapeHtml, apiJson, showToast, copyText });

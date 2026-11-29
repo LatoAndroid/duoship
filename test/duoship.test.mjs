@@ -33,6 +33,7 @@ import {
 } from "../src/core/board.mjs";
 import {
   assertSafeBasename,
+  getDuoShipVersion,
   isPathInside,
   loadProjectConfig,
   loadProjectRegistry,
@@ -2506,4 +2507,126 @@ test("findCodexBin 在 Windows 脱离交互 PATH 时自动发现 WindowsApps 商
     },
   });
   assert.equal(foundFallback, appxExe);
+});
+
+test("添加设备勾选 QA 沙箱时自动附带 --sandbox danger-full-access，在线设备卡片提示沙箱受限与版本差异", async (t) => {
+  const dom = setupWorkbenchDom(t);
+  const nodes = new Map();
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, dom.node());
+    return nodes.get(id);
+  };
+  const dialog = $("device-invite-modal");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+  $("device-invite-form").reset = () => {};
+  const code = "b".repeat(43);
+  const copied = [];
+  const state = { lang: "zh-CN" };
+  const peers = [
+    { id: "mac-mini", self: true, online: true, duoshipVersion: "0.1.0+aaaa111", defaultSandbox: "workspace-write" },
+    { id: "win-qa", online: true, platform: "win32", arch: "x64", defaultSandbox: "workspace-write", duoshipVersion: "0.1.0+old0000" },
+    { id: "legacy-node", online: true, platform: "darwin", arch: "arm64", defaultSandbox: "danger-full-access" },
+    { id: "mbp-ok", online: true, platform: "darwin", arch: "arm64", defaultSandbox: "danger-full-access", duoshipVersion: "0.1.0+aaaa111" },
+  ];
+  const controls = createWorkbenchControls({
+    state, $, t: (key) => DICT[state.lang][key] || key, isZh: () => state.lang === "zh-CN",
+    isDevMode: () => false, escapeHtml: String, showToast() {},
+    copyText: async (text) => { copied.push(text); },
+    async apiJson(url) {
+      if (url === "/api/nodes") return { mode: "relay", duoshipVersion: "0.1.0+aaaa111", nodes: peers };
+      return { inviteCode: code, relay: "https://hub.example.invalid/duoship", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    },
+  });
+  const NativeFormData = globalThis.FormData;
+  t.mock.method(globalThis, "FormData", class extends NativeFormData {
+    constructor() {
+      super();
+      this.append("peerId", "win-qa");
+      this.append("qaFullAccess", "on");
+    }
+  });
+  controls.bindDeviceControls(() => "https://fallback.example.invalid/");
+  $("btn-add-device").dispatchEvent(new Event("click"));
+  $("device-invite-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const expectedCmd = `duoship join --relay "https://hub.example.invalid/duoship" --code ${code} --sandbox danger-full-access`;
+  assert.equal($("device-invite-command").textContent, expectedCmd);
+  $("btn-copy-device-prompt").dispatchEvent(new Event("click"));
+  assert.ok(copied[0].includes("--sandbox danger-full-access"));
+
+  for (const lang of ["zh-CN", "en-US"]) {
+    state.lang = lang;
+    await controls.renderNodesView();
+    const html = $("nodes-grid").innerHTML;
+    assert.ok(html.includes(DICT[lang]["devices.sandboxRestricted"].replace("{sandbox}", "workspace-write")));
+    assert.ok(html.includes(DICT[lang]["devices.versionMismatch"].replace("{version}", "0.1.0+old0000").replace("{expected}", "0.1.0+aaaa111")));
+    assert.ok(html.includes(DICT[lang]["devices.versionUnknown"].replace("{expected}", "0.1.0+aaaa111")));
+    // 健康且版本一致的 mbp-ok 卡片不应出现警告样式
+    const mbpCard = html.split('<div class="node-card">').find((part) => part.includes("mbp-ok"));
+    assert.ok(mbpCard && !mbpCard.includes("node-diagnostic warning"));
+  }
+
+  // 验证真实 /health 和 getDuoShipVersion 返回版本号
+  assert.match(getDuoShipVersion(), /^\d+\.\d+\.\d+/);
+  const indexHtml = fs.readFileSync(new URL("../src/ui/public/index.html", import.meta.url), "utf8");
+  assert.match(indexHtml, /name="qaFullAccess"/);
+  assert.match(indexHtml, /id="btn-toolbar-archive-shipped"/);
+});
+
+test("POST /api/tasks/:id/complete 可直接标为已上线，产物任务仍受交付门禁保护", async () => {
+  const root = fs.mkdtempSync(path.join(testRoot, "complete-api-"));
+  const codeTask = createBoardTask(root, {
+    id: "chat-approved",
+    title: "已在对话确认的任务",
+    status: "needs_human",
+    worktreeDir: "/tmp/stale-wt",
+    worktreeNode: "mac-mini",
+    lang: "zh-CN",
+  });
+  updateBoardTask(root, codeTask.id, { challengeActive: true });
+  const artifactTask = createBoardTask(root, {
+    id: "artifact-guarded",
+    title: "产物任务",
+    taskKind: "artifact",
+    status: "needs_human",
+  });
+  const ui = createUiServer({ projectRoot: root, mode: "local" });
+  try {
+    const okRes = await memoryHttp(ui.server, `/api/tasks/${codeTask.id}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: "zh-CN" }),
+    });
+    assert.equal(okRes.status, 200);
+    const updated = await okRes.json();
+    assert.equal(updated.status, "shipped");
+    assert.equal(updated.challengeActive, false);
+    assert.equal(updated.worktreeDir, "");
+    assert.equal(updated.worktreeNode, "");
+
+    const timeline = await (await memoryHttp(ui.server, `/api/tasks/${codeTask.id}/timeline`)).json();
+    assert.ok(timeline.stages.some((stage) => stage.phase === "land" && stage.status === "passed"));
+
+    const blockedRes = await memoryHttp(ui.server, `/api/tasks/${artifactTask.id}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: "zh-CN" }),
+    });
+    assert.equal(blockedRes.status, 400);
+    assert.equal(getBoardTask(root, artifactTask.id).status, "needs_human");
+
+    const archiveRes = await memoryHttp(ui.server, "/api/tasks/archive-shipped", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: "zh-CN" }),
+    });
+    assert.equal(archiveRes.status, 200);
+    const archived = await archiveRes.json();
+    assert.equal(archived.count, 1);
+    assert.deepEqual(archived.archivedIds, [codeTask.id]);
+    assert.equal(listArchivedTasks(root).some((item) => item.id === codeTask.id), true);
+  } finally {
+    await ui.stop();
+  }
 });
