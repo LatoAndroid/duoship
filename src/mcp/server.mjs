@@ -347,7 +347,7 @@ const TOOLS = [
       type: "object",
       properties: {
         project_root: { type: "string" },
-        target: { type: "string", default: "local", description: "Peer ID (e.g. desktop-4s9cu1e, macbook-pro) or local." },
+        target: { type: "string", default: "local", description: "Peer ID (e.g. win-qa, mac-qa) or local." },
       },
       additionalProperties: false,
     },
@@ -388,7 +388,7 @@ const TOOLS = [
       type: "object",
       properties: {
         project_root: { type: "string" },
-        target: { type: "string", description: "Remote peer ID (e.g. macbook-pro, desktop-4s9cu1e) or local." },
+        target: { type: "string", description: "Remote peer ID (e.g. mac-qa, win-qa) or local." },
         message: { type: "string", description: "Question, diagnostic request, or task for the remote AI harness." },
         session_id: { type: "string", description: "Optional sessionId returned by a previous duoship_peer_chat call to resume the same conversation." },
         adapter: { type: "string", default: "auto", description: "auto | codex | claude | gemini | custom" },
