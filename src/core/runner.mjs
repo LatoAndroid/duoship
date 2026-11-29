@@ -322,6 +322,7 @@ export function createJobRunner({
         defaultAdapter,
         defaultModel,
         defaultReasoningEffort,
+        defaultSandbox,
         workspaceRoot,
       };
     },

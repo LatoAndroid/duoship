@@ -788,6 +788,13 @@ test("Peer Node enforces sandbox ceiling & Web UI persists model settings via /a
     ? fetch(`http://127.0.0.1:${address.port}${url}`, options)
     : memoryHttp(owner.server, url, options);
   try {
+    const healthResp = await request(nodeSrv, nodeAddr, "/health", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(healthResp.status, 200);
+    const healthBody = await healthResp.json();
+    assert.equal(healthBody.defaultSandbox, "workspace-write");
+
     const escResp = await request(nodeSrv, nodeAddr, "/jobs", {
       method: "POST",
       headers: {

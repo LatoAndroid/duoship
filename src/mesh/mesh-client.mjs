@@ -43,7 +43,7 @@ const TARGET_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const MAX_STORED_ROUTES = 200;
 const HEALTH_FIELDS = [
   "ok", "hostname", "platform", "arch", "serial", "busy", "activeJobId", "runningJobs", "queueLength",
-  "defaultAdapter", "defaultModel", "defaultReasoningEffort", "workspaceRoot", "aiClis", "vmRuntimes", "tags", "vms",
+  "defaultAdapter", "defaultModel", "defaultReasoningEffort", "defaultSandbox", "workspaceRoot", "aiClis", "vmRuntimes", "tags", "vms",
 ];
 
 function publicHealth(health) {
