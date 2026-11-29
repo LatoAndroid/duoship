@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildWindowsCmdLine, findCodexBin, resolveExecutableOnPath } from "./adapters.mjs";
+import { buildWindowsCmdLine, findClaudeBin, findCodexBin, findGeminiBin, resolveExecutableOnPath } from "./adapters.mjs";
 import { getCurrentBranch, getGitVersion } from "./git.mjs";
 
 function probeCommand(cmd, args = ["--version"]) {
@@ -110,8 +110,12 @@ function detectStack(dir) {
 
 export function detectAiClis() {
   const codexBin = findCodexBin();
+  const claudeBin = findClaudeBin();
+  const geminiBin = findGeminiBin();
   return {
     codex: probeCommand(codexBin, ["--version"]),
+    claude: probeCommand(claudeBin, ["--version"]),
+    gemini: probeCommand(geminiBin, ["--version"]),
     agy: probeCommand("agy", ["--version"]),
   };
 }

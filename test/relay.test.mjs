@@ -24,7 +24,7 @@ import { createMeshClient } from "../src/mesh/mesh-client.mjs";
 import { createPeerNodeServer, startPeerNodeServer } from "../src/mesh/node-server.mjs";
 import { startBridge, startPeerBridge } from "../src/relay/bridge-client.mjs";
 import { relayOptions, relayPeerOptions } from "../src/relay/config.mjs";
-import { HEARTBEAT_MS, normalizeBasePath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
+import { HEARTBEAT_MS, normalizeBasePath, peerRequestPath, REQUEST_LIMIT } from "../src/relay/protocol.mjs";
 import { createRelayServer, startRelayServer } from "../src/relay/relay-server.mjs";
 import { createUiServer, startUiServer } from "../src/ui/server.mjs";
 
@@ -2463,4 +2463,42 @@ test("删除 Hub 项目释放流程 watcher，同 ID 重建后重新监听", asy
   assert.equal((await add()).status, 201);
   assert.equal((await open()).json().projectId, project);
   assert.equal(watch.mock.callCount(), 3);
+});
+
+test("中继严格白名单放行远端 /doctor、/logs、/ops，并经由浏览器鉴权透传至节点", async (t) => {
+  assert.equal(peerRequestPath("GET", "/doctor"), "doctor");
+  assert.equal(peerRequestPath("GET", "/logs"), "logs");
+  assert.equal(peerRequestPath("GET", "/logs?lines=80"), "logs");
+  assert.equal(peerRequestPath("GET", "/logs?lines=bad"), null);
+  assert.equal(peerRequestPath("POST", "/ops/restart"), "ops");
+  assert.equal(peerRequestPath("POST", "/ops/update"), "ops");
+  assert.equal(peerRequestPath("POST", "/ops/shell"), null);
+
+  const { req, browser, join, root } = await sharedHubFixture(t);
+  const project = path.join(root, "ops-project");
+  fs.mkdirSync(project, { recursive: true });
+  const device = await join("ops-node", browser);
+  let restartCount = 0;
+  await device.startNode(project, {
+    homeDir: path.join(root, "ops-home"),
+    onRestart: () => { restartCount++; return { scheduled: true }; },
+  });
+  await until(async () => (await req("/api/nodes", { headers: browser })).json().nodes.some((n) => n.id === "ops-node" && n.online));
+
+  // 未登录拒绝访问
+  assert.equal((await req("/api/nodes/ops-node/doctor")).status, 401);
+  const docRes = await req("/api/nodes/ops-node/doctor", { headers: browser });
+  assert.equal(docRes.status, 200);
+  assert.ok(docRes.json().duoshipVersion);
+
+  const logsRes = await req("/api/nodes/ops-node/logs?lines=40", { headers: browser });
+  assert.equal(logsRes.status, 200);
+  assert.ok(Array.isArray(logsRes.json().recentEvents));
+
+  // 跨源 POST 仍被拒绝
+  assert.equal((await req("/api/nodes/ops-node/ops/restart", postJson({}, { ...browser, Origin: "https://evil.invalid" }))).status, 403);
+  const restartRes = await req("/api/nodes/ops-node/ops/restart", postJson({}, browser));
+  assert.equal(restartRes.status, 200);
+  assert.equal(restartRes.json().restarting, true);
+  assert.equal(restartCount, 1);
 });

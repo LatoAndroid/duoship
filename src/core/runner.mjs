@@ -56,14 +56,23 @@ export function createJobRunner({
 }) {
   fs.mkdirSync(stateDir, { recursive: true });
   const jobs = new Map();
+  const idempotencyIndex = new Map();
   const children = new Map();
   const queue = [];
   let activeSerialJobId = null;
+
+  // 预扫描历史作业中的幂等键，防止节点重启后同一超时重试请求重复派工。
+  for (const persisted of listPersistedJobs(stateDir, { limit: 200 })) {
+    if (typeof persisted.idempotencyKey === "string" && persisted.idempotencyKey) {
+      idempotencyIndex.set(persisted.idempotencyKey, persisted.jobId);
+    }
+  }
 
   function snapshot(job) {
     return {
       jobId: job.jobId,
       taskId: job.taskId || "",
+      ...(job.idempotencyKey ? { idempotencyKey: job.idempotencyKey } : {}),
       ...(projectRoot ? { projectRoot } : {}),
       adapter: job.adapter,
       status: job.status,
@@ -98,11 +107,12 @@ export function createJobRunner({
   }
 
   function resolveCwd(requestedCwd) {
-    const candidate = requestedCwd
-      ? path.resolve(requestedCwd)
-      : workspaceRoot
-        ? path.resolve(workspaceRoot)
+    const defaultCwd = workspaceRoot
+      ? path.resolve(workspaceRoot)
+      : process.cwd() === path.parse(process.cwd()).root
+        ? os.homedir()
         : process.cwd();
+    const candidate = requestedCwd ? path.resolve(requestedCwd) : defaultCwd;
     if (workspaceRoot) {
       const allowed = path.resolve(workspaceRoot);
       const rel = path.relative(allowed, candidate);
@@ -199,7 +209,9 @@ export function createJobRunner({
           const sid = extractSessionIdFromEvent(ev);
           if (sid && !job.sessionId) job.sessionId = sid;
           const text = extractAssistantTextFromEvent(ev);
-          if (text) streamedLastText = text;
+          if (text) {
+            streamedLastText = ev.delta === true ? `${streamedLastText}${text}` : text.trim();
+          }
           const summary = summarizeStreamEvent(ev);
           if (summary) {
             job.currentStep = summary;
@@ -327,15 +339,24 @@ export function createJobRunner({
         workspaceRoot,
       };
     },
-    start({ prompt, cwd, adapter, sandbox, model, reasoningEffort, taskId, env, stagePhase = "", stageTitle = "", stageRound } = {}) {
+    start({ prompt, cwd, adapter, sandbox, model, reasoningEffort, taskId, env, stagePhase = "", stageTitle = "", stageRound, idempotencyKey = "" } = {}) {
       if (!prompt || typeof prompt !== "string") {
         throw new Error("Missing required field: prompt");
+      }
+      const cleanIdem = typeof idempotencyKey === "string" ? idempotencyKey.trim().slice(0, 128) : "";
+      if (cleanIdem && idempotencyIndex.has(cleanIdem)) {
+        const existingId = idempotencyIndex.get(cleanIdem);
+        const existing = jobs.get(existingId)
+          ? snapshot(jobs.get(existingId))
+          : readJsonIfExists(path.join(stateDir, `${existingId}.json`), null);
+        if (existing) return existing;
       }
       const resolvedCwd = resolveCwd(cwd);
       const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
       const job = {
         jobId,
         taskId: taskId || "",
+        idempotencyKey: cleanIdem,
         adapter: adapter || defaultAdapter,
         status: "queued",
         cwd: resolvedCwd,
@@ -364,6 +385,7 @@ export function createJobRunner({
         finishedAt: "",
       };
       jobs.set(jobId, job);
+      if (cleanIdem) idempotencyIndex.set(cleanIdem, jobId);
       // Keep bounded in-memory job cache (last 200 completed/canceled jobs).
       if (jobs.size > 200) {
         for (const [oldId, oldJob] of jobs) {
@@ -394,7 +416,23 @@ export function createJobRunner({
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     },
     reply(jobId, { prompt, env } = {}) {
-      const job = jobs.get(jobId);
+      let job = jobs.get(jobId);
+      if (!job) {
+        // 节点或服务重启后允许从磁盘快照恢复可续聊会话，避免跨机多轮对话中断。
+        const persisted = readJsonIfExists(path.join(stateDir, `${jobId}.json`), null);
+        if (persisted?.jobId === jobId) {
+          job = {
+            ...persisted,
+            tailEvents: Array.isArray(persisted.tailEvents) ? persisted.tailEvents.slice() : [],
+            stderrTail: Array.isArray(persisted.stderrTail) ? persisted.stderrTail.slice() : [],
+            turnCount: Number(persisted.turnCount || 1),
+            tailEventSeq: Number(persisted.tailEventSeq || 0),
+            activeTurnToken: 0,
+            cwd: resolveCwd(persisted.cwd),
+          };
+          jobs.set(jobId, job);
+        }
+      }
       if (!job) throw new Error(`Job not found: ${jobId}`);
       if (!prompt || typeof prompt !== "string") throw new Error("Missing required field: prompt");
       if (job.status === "running" || job.status === "queued" || job.status === "canceling") {

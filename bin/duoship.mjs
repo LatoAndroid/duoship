@@ -445,6 +445,24 @@ async function cmdJoin(projectRoot, flags) {
     const health = await relayRequest(flags.relay, `/_hub/peers/${peer.peerId}/health`, { token: peer.peerToken, timeoutMs: 1500 }).catch(() => null);
     if (health?.ok === true) {
       console.log("Joined the relay. Device is online and will start automatically at sign-in.");
+      // 在后台服务真实运行环境下直接输出自检摘要，避免装完看似成功、跑任务时才报错。
+      const availableClis = Object.entries(health.aiClis || {})
+        .filter(([, info]) => info?.available)
+        .map(([name, info]) => `${name}${info.output ? ` (${info.output})` : ""}`);
+      if (availableClis.length > 0) {
+        console.log(`  Service check: AI CLI OK — ${availableClis.join(", ")}`);
+      } else if (health.aiClis) {
+        console.log("  Warning: no AI CLI (codex/claude/gemini) was detected in the background service environment. Install one or check PATH, then run `duoship service restart`.");
+      }
+      if (health.defaultSandbox) {
+        const hint = health.defaultSandbox !== "danger-full-access"
+          ? " (for cross-folder/VM QA, re-run with --sandbox danger-full-access)"
+          : "";
+        console.log(`  Sandbox: ${health.defaultSandbox}${hint}`);
+      }
+      for (const vm of health.vmRuntimes || []) {
+        if (vm?.warning) console.log(`  Warning (${vm.type || "vm"}): ${vm.warning}`);
+      }
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -736,6 +754,58 @@ async function main() {
 
   if (cmd === "join") return cmdJoin(flags["project-root"] ? projectRoot : discoveredRoot, flags);
   if (cmd === "service") return cmdService(positionals[1], projectRoot, flags);
+  if (cmd === "peer") {
+    const [, action, target, ...rest] = positionals;
+    if (!["doctor", "logs", "update", "restart", "chat"].includes(action) || !target) {
+      throw new Error("Use: duoship peer <doctor|logs|update|restart|chat> <peer-id> [message]");
+    }
+    const client = createMeshClient(projectRoot, { mode: flags.mode });
+    if (action === "doctor") {
+      const report = await client.doctorNode(target);
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    if (action === "logs") {
+      const out = await client.getNodeLogs(target, { lines: flags.lines ?? 120 });
+      if (flags.json) console.log(JSON.stringify(out, null, 2));
+      else {
+        const blocks = [
+          ...(out.recentEvents?.length ? ["=== Recent Events ===", ...out.recentEvents] : []),
+          ...(out.errLog?.length ? ["=== Stderr Log ===", ...out.errLog] : []),
+          ...(out.outLog?.length ? ["=== Stdout Log ===", ...out.outLog] : []),
+        ];
+        console.log(blocks.length ? blocks.join("\n") : "(no logs yet)");
+      }
+      return;
+    }
+    if (action === "update" || action === "restart") {
+      const out = await client.opsNode(target, action, {
+        restart: flags["no-restart"] !== true,
+        forceRestart: flags["force-restart"] === true,
+      });
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    const message = flags.message || rest.join(" ").trim();
+    if (!message) throw new Error("Provide a message: duoship peer chat <peer-id> \"<message>\"");
+    const out = await client.peerChat({
+      target,
+      message,
+      sessionId: flags.session || "",
+      adapter: flags.adapter || "auto",
+      sandbox: flags.sandbox || "read-only",
+      cwd: flags.cwd || "",
+      model: flags.model || "",
+      waitSeconds: Number(flags.wait ?? 60),
+      idempotencyKey: flags["idempotency-key"] || "",
+    });
+    if (flags.json) console.log(JSON.stringify(out, null, 2));
+    else {
+      console.log(out.reply || out.error || `[${out.status}]`);
+      console.log(`\n(session: ${out.sessionId}, adapter: ${out.adapter}, status: ${out.status})`);
+    }
+    return;
+  }
   if (cmd === "hub" && positionals[1] === "import") {
     const root = path.resolve(positionals[2] || (flags["project-root"] ? projectRoot : discoveredRoot));
     const project = hubProjectSlug(root, flags.project ?? process.env.DUOSHIP_HUB_PROJECT);

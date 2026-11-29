@@ -14,11 +14,13 @@ import { fileURLToPath } from "node:url";
 import {
   buildWindowsCmdLine,
   detectChallenge,
+  extractAssistantTextFromEvent,
   findCodexBin,
   registerAdapter,
   resolveAdapterCommand,
   summarizeStreamEvent,
 } from "../src/core/adapters.mjs";
+import { redactLogText } from "../src/core/node-ops.mjs";
 import {
   archiveBoardTask,
   archiveShippedTasks,
@@ -2629,4 +2631,188 @@ test("POST /api/tasks/:id/complete 可直接标为已上线，产物任务仍受
   } finally {
     await ui.stop();
   }
+});
+
+test("内置多 Harness 适配器（claude / gemini）按沙箱与恢复参数生成正确命令", () => {
+  const claudeRo = resolveAdapterCommand({ adapter: "claude", cwd: "/tmp/x", sandbox: "read-only", model: "claude-sonnet-4-6" });
+  assert.equal(claudeRo.adapter, "claude");
+  assert.ok(claudeRo.args.includes("-p"));
+  assert.ok(claudeRo.args.includes("stream-json"));
+  assert.ok(claudeRo.args.includes("--verbose"));
+  assert.ok(claudeRo.args.includes("plan"));
+  assert.ok(claudeRo.args.includes("claude-sonnet-4-6"));
+
+  const claudeResume = resolveAdapterCommand({
+    adapter: "claude", cwd: "/tmp/x", sandbox: "danger-full-access", sessionId: "sess-c1", resume: true,
+  });
+  assert.ok(claudeResume.args.includes("--resume"));
+  assert.ok(claudeResume.args.includes("sess-c1"));
+  assert.ok(claudeResume.args.includes("bypassPermissions"));
+
+  const geminiWr = resolveAdapterCommand({ adapter: "gemini", cwd: "/tmp/x", sandbox: "workspace-write", model: "gemini-2.5-pro" });
+  assert.equal(geminiWr.adapter, "gemini");
+  assert.ok(geminiWr.args.includes("stream-json"));
+  assert.ok(geminiWr.args.includes("auto_edit"));
+  assert.ok(geminiWr.args.includes("gemini-2.5-pro"));
+
+  const geminiResume = resolveAdapterCommand({
+    adapter: "gemini", cwd: "/tmp/x", sandbox: "danger-full-access", sessionId: "sess-g1", resume: true,
+  });
+  assert.ok(geminiResume.args.includes("--resume"));
+  assert.ok(geminiResume.args.includes("sess-g1"));
+  assert.ok(geminiResume.args.includes("yolo"));
+
+  assert.equal(extractAssistantTextFromEvent({ type: "message", role: "assistant", content: "hello gemini" }), "hello gemini");
+  assert.equal(extractAssistantTextFromEvent({ type: "assistant", message: { content: [{ type: "text", text: "hello claude" }] } }), "hello claude");
+});
+
+test("JobRunner 支持幂等防重与跨节点重启的持久化会话续聊，以及免建卡 peerChat", async () => {
+  const root = fs.mkdtempSync(path.join(testRoot, "peer-chat-"));
+  const stateDir = path.join(root, "jobs");
+  const script = path.join(root, "mock-harness.mjs");
+  fs.writeFileSync(script, `
+    import fs from "node:fs";
+    const prompt = fs.readFileSync(0, "utf8").trim();
+    const resume = process.argv.includes("--resume");
+    const sid = resume ? process.argv[process.argv.indexOf("--resume") + 1] : "sess-persisted-42";
+    console.log(JSON.stringify({ type: "init", session_id: sid }));
+    console.log(JSON.stringify({ type: "message", role: "assistant", delta: true, content: resume ? "resumed:" : "started:" }));
+    console.log(JSON.stringify({ type: "message", role: "assistant", delta: true, content: prompt }));
+  `);
+  const customAdapters = {
+    "mock-harness": {
+      command: process.execPath,
+      args: [script],
+      resumeArgs: [script, "--resume", "{session_id}"],
+      stdin: true,
+    },
+  };
+  const runner1 = createJobRunner({ stateDir, workspaceRoot: root, defaultAdapter: "mock-harness", customAdapters });
+  const first = runner1.start({ prompt: "hello", idempotencyKey: "idem-001" });
+  const dup = runner1.start({ prompt: "hello again", idempotencyKey: "idem-001" });
+  assert.equal(dup.jobId, first.jobId);
+  await until(() => runner1.get(first.jobId)?.status === "completed");
+  assert.equal(runner1.get(first.jobId).lastMessage, "started:hello");
+  assert.equal(runner1.get(first.jobId).sessionId, "sess-persisted-42");
+
+  // 模拟节点进程完全重启后，用全新 runner 实例恢复同一会话继续对话
+  const runner2 = createJobRunner({ stateDir, workspaceRoot: root, defaultAdapter: "mock-harness", customAdapters });
+  const resumed = runner2.reply(first.jobId, { prompt: "follow-up" });
+  assert.equal(resumed.jobId, first.jobId);
+  await until(() => runner2.get(first.jobId)?.status === "completed");
+  assert.equal(runner2.get(first.jobId).lastMessage, "resumed:follow-up");
+
+  // 验证免建卡 peerChat 在本机多轮对话，不污染看板任务目录
+  writeJson(path.join(root, ".duoship", "project.json"), { version: 1, name: "chat-proj", mode: "single", adapters: customAdapters });
+  const client = createMeshClient(root, { mode: "local" });
+  const t1 = await client.peerChat({ target: "local", message: "查一下环境", adapter: "mock-harness", sandbox: "read-only", waitSeconds: 10 });
+  assert.equal(t1.status, "completed");
+  assert.equal(t1.reply, "started:查一下环境");
+  const t2 = await client.peerChat({ target: "local", message: "再看下日志", sessionId: t1.sessionId, waitSeconds: 10 });
+  assert.equal(t2.status, "completed");
+  assert.equal(t2.reply, "resumed:再看下日志");
+  assert.deepEqual(listBoardTasks(root), []);
+});
+
+test("PeerNode /doctor、脱敏 /logs、安全快进 /ops/update 与工作台诊断弹窗端到端验证", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(testRoot, "node-ops-"));
+  const homeDir = path.join(tmp, "home");
+  const logsDir = path.join(homeDir, "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const fakeSecret = "super_secret_token_value_1234567890abcdef";
+  fs.writeFileSync(path.join(logsDir, "node.out.log"), `started ok\nAuthorization: Bearer ${fakeSecret}\n?code=${fakeSecret}\n`);
+  fs.writeFileSync(path.join(logsDir, "node.err.log"), `warn --peer-token ${fakeSecret}\n`);
+  assert.ok(!redactLogText(`Bearer ${fakeSecret} token=${fakeSecret}`).includes(fakeSecret));
+
+  // 构造真实的 origin + clone Git 仓库测试快进自更新与脏工作区拒更新
+  const bare = path.join(tmp, "origin.git");
+  const clone = path.join(tmp, "duoship-clone");
+  const pusher = path.join(tmp, "pusher");
+  spawnSync(GIT_BIN, ["init", "--bare", bare], { encoding: "utf8" });
+  spawnSync(GIT_BIN, ["init", "-b", "main", pusher], { encoding: "utf8" });
+  runGitChecked(pusher, ["config", "user.email", "t@duoship.dev"]);
+  runGitChecked(pusher, ["config", "user.name", "Test"]);
+  runGitChecked(pusher, ["remote", "add", "origin", bare]);
+  fs.writeFileSync(path.join(pusher, "ver.txt"), "v1\n");
+  runGitChecked(pusher, ["add", "."]);
+  runGitChecked(pusher, ["commit", "-m", "v1"]);
+  runGitChecked(pusher, ["push", "-u", "origin", "main"]);
+  spawnSync(GIT_BIN, ["clone", bare, clone], { encoding: "utf8" });
+
+  let restarted = 0;
+  const token = "t".repeat(48);
+  const peer = createPeerNodeServer({
+    mode: "local",
+    token,
+    homeDir,
+    pkgRoot: clone,
+    stateDir: path.join(tmp, "node-jobs"),
+    onRestart: () => { restarted++; return { scheduled: true }; },
+  });
+  const auth = { Authorization: `Bearer ${token}` };
+
+  const doc = await (await memoryHttp(peer.server, "/doctor", { headers: auth })).json();
+  assert.equal(doc.install.isGit, true);
+  assert.equal(doc.install.canSelfUpdate, true);
+  assert.ok(doc.aiClis && "claude" in doc.aiClis && "gemini" in doc.aiClis);
+
+  const logs = await (await memoryHttp(peer.server, "/logs?lines=50", { headers: auth })).json();
+  assert.ok(!JSON.stringify(logs).includes(fakeSecret));
+  assert.ok(logs.outLog.some((l) => l.includes("[REDACTED]")));
+
+  // 上游推进一个提交 -> 远端一键升级成功并触发重启
+  fs.writeFileSync(path.join(pusher, "ver.txt"), "v2\n");
+  runGitChecked(pusher, ["add", "."]);
+  runGitChecked(pusher, ["commit", "-m", "v2"]);
+  runGitChecked(pusher, ["push", "origin", "main"]);
+  const updRes = await memoryHttp(peer.server, "/ops/update", {
+    method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ restart: true }),
+  });
+  assert.equal(updRes.status, 200);
+  const upd = await updRes.json();
+  assert.equal(upd.updated, true);
+  assert.equal(upd.restarting, true);
+  assert.equal(restarted, 1);
+
+  // 本地存在未提交改动时，安全拒绝自更新（409）
+  fs.writeFileSync(path.join(clone, "ver.txt"), "dirty\n");
+  const dirtyRes = await memoryHttp(peer.server, "/ops/update", {
+    method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: "{}",
+  });
+  assert.equal(dirtyRes.status, 409);
+
+  // 验证工作台设备诊断弹窗渲染与一键升级触发
+  const dom = setupWorkbenchDom(t);
+  const uiNodes = new Map();
+  const $ = (id) => { if (!uiNodes.has(id)) uiNodes.set(id, dom.node()); return uiNodes.get(id); };
+  const opsDialog = $("device-ops-modal");
+  opsDialog.showModal = () => { opsDialog.open = true; };
+  opsDialog.close = () => { opsDialog.open = false; };
+  const calls = [];
+  const state = { lang: "zh-CN", demoMode: false };
+  const controls = createWorkbenchControls({
+    state, $, t: (k) => DICT["zh-CN"][k] || k, isZh: () => true, isDevMode: () => false,
+    escapeHtml: String, showToast() {}, copyText: async () => {},
+    async apiJson(url, opts) {
+      calls.push([url, opts?.method || "GET"]);
+      if (url === "/api/nodes") return { mode: "relay", nodes: [{ id: "win-qa", online: true }] };
+      if (url.endsWith("/doctor")) return { duoshipVersion: "0.1.0+abc", defaultSandbox: "danger-full-access", aiClis: { codex: { available: true } }, install: { isGit: true, branch: "main", commit: "abc", canSelfUpdate: true }, issues: [] };
+      if (url.endsWith("/logs?lines=120")) return { recentEvents: ["ready"], errLog: [], outLog: [] };
+      if (url.endsWith("/ops/update")) return { ok: true, updated: true, afterCommit: "def1234", restarting: true };
+      return {};
+    },
+  });
+  controls.bindDeviceControls(() => "https://hub.example.invalid/");
+  await controls.renderNodesView();
+  assert.ok($("nodes-grid").innerHTML.includes('data-inspect-device="win-qa"'));
+  const clickInspect = new Event("click");
+  Object.defineProperty(clickInspect, "target", { value: { closest: (sel) => (sel === "[data-inspect-device]" ? { dataset: { inspectDevice: "win-qa" } } : null) } });
+  $("nodes-grid").dispatchEvent(clickInspect);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(opsDialog.open, true);
+  assert.ok($("device-ops-summary").innerHTML.includes("0.1.0+abc"));
+  assert.ok($("device-ops-logs").textContent.includes("ready"));
+  $("btn-device-ops-update").dispatchEvent(new Event("click"));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(calls.some(([u, m]) => u === "/api/nodes/win-qa/ops/update" && m === "POST"));
 });

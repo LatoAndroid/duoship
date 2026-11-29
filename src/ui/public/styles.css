@@ -743,6 +743,39 @@ video.artifact-player { display: block; aspect-ratio: 16 / 9; background: #15232
 .node-remove {
   align-self: flex-start;
 }
+.device-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.device-ops-summary {
+  display: grid;
+  gap: 10px;
+}
+.device-ops-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.device-ops-kv {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.device-ops-kv strong {
+  overflow-wrap: anywhere;
+}
+.tag.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
 
 #view-flows .workbench-heading { margin: 0; }
 .flow-group { margin: 20px 0 28px; }

@@ -19,8 +19,15 @@ export function peerRequestPath(method, raw) {
       if (method === "GET" && names[1] === "diff" && (!url.search || url.search === "?full=1")) return resource;
       if (method === "POST" && ["land", "review"].includes(names[1]) && !url.search) return resource;
     }
+    if (resource === "logs" && method === "GET" && !names.length && (!url.search || /^\?lines=\d{1,3}$/.test(url.search))) {
+      return resource;
+    }
     if (url.search) return null;
     if (resource === "health" && method === "GET" && !names.length) return resource;
+    if (resource === "doctor" && method === "GET" && !names.length) return resource;
+    if (resource === "ops" && method === "POST" && names.length === 1 && ["restart", "update"].includes(names[0])) {
+      return resource;
+    }
     if (resource === "jobs") {
       if (method === "GET" && names.length <= 1) return resource;
       if (method === "POST" && (!names.length || (names.length === 2 && ["reply", "cancel"].includes(segments[1])))) return resource;

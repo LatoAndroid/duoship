@@ -241,6 +241,25 @@ export function createRelayServer({
       if (pathname === "/api/nodes/invite" && req.method === "POST") return invite(req, res);
       const node = pathname.match(/^\/api\/nodes\/([^/]+)$/);
       if (node && req.method === "DELETE") return sendJson(res, 200, devices.remove(node[1]));
+      const nodeDiag = pathname.match(/^\/api\/nodes\/([^/]+)\/(doctor|logs)$/);
+      if (nodeDiag && req.method === "GET") {
+        const peerId = decodeURIComponent(nodeDiag[1]);
+        const kind = nodeDiag[2];
+        const linesParam = kind === "logs" && url.searchParams.get("lines");
+        const safeLines = linesParam ? Math.max(1, Math.min(400, Number.parseInt(linesParam, 10) || 120)) : null;
+        const endpoint = kind === "logs" && safeLines ? `/logs?lines=${safeLines}` : `/${kind}`;
+        return sendJson(res, 200, await peerCall(peerId, "GET", endpoint, { timeoutMs: 15_000 }));
+      }
+      const nodeOps = pathname.match(/^\/api\/nodes\/([^/]+)\/ops\/(restart|update)$/);
+      if (nodeOps && req.method === "POST") {
+        const peerId = decodeURIComponent(nodeOps[1]);
+        const action = nodeOps[2];
+        const body = await readRelayJson(req, 16 * 1024);
+        return sendJson(res, 200, await peerCall(peerId, "POST", `/ops/${action}`, {
+          body,
+          timeoutMs: action === "update" ? 75_000 : 15_000,
+        }));
+      }
       return hub.handle(req, res, { pathname, url, session });
     }
     return tunnel.forward(req, res, url, pathname, { session });

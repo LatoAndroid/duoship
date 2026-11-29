@@ -192,6 +192,26 @@
     </form>
   </dialog>
 
+  <dialog id="device-ops-modal" class="modal" aria-labelledby="device-ops-title">
+    <div class="modal-header">
+      <h2 id="device-ops-title" data-i18n="devices.opsTitle">Device Diagnostics &amp; Logs</h2>
+      <button id="btn-close-device-ops" type="button" class="icon-btn" data-i18n-label="action.close">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="action-bar">
+        <button id="btn-device-ops-refresh" type="button" class="btn btn-secondary btn-sm" data-i18n="devices.opsRefresh">Refresh</button>
+        <button id="btn-device-ops-update" type="button" class="btn btn-primary btn-sm" data-i18n="devices.opsUpdate">Update &amp; Restart</button>
+        <button id="btn-device-ops-restart" type="button" class="btn btn-ghost btn-sm" data-i18n="devices.opsRestart">Restart Node</button>
+      </div>
+      <p id="device-ops-feedback" class="inline-feedback" role="status" hidden></p>
+      <div id="device-ops-summary" class="device-ops-summary"></div>
+      <div class="field">
+        <span data-i18n="devices.opsLogs">Recent Logs (Redacted)</span>
+        <pre id="device-ops-logs" class="code-block" translate="no"></pre>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="models-modal" class="modal modal-compact" aria-labelledby="models-title">
     <div class="modal-header">
       <div>

@@ -3,9 +3,9 @@ const EFFORT_CHOICES = ["", "medium", "high", "xhigh"];
 const QA_EFFORT_CHOICES = ["", "low", "medium", "high", "xhigh"];
 const ROLE_ADAPTER_OPTIONS = {
   orchestrator: ["antigravity"],
-  executor: ["codex", "custom"],
-  reviewer: ["antigravity-subagent", "codex", "custom"],
-  qaRunner: ["codex", "custom"],
+  executor: ["codex", "claude", "gemini", "custom"],
+  reviewer: ["antigravity-subagent", "codex", "claude", "gemini", "custom"],
+  qaRunner: ["codex", "claude", "gemini", "custom"],
 };
 const HOST_MANAGED_ADAPTERS = new Set(["antigravity", "antigravity-subagent", "independent-subagent"]);
 
@@ -282,7 +282,123 @@ export function createWorkbenchControls(options) {
     };
     $("btn-copy-device-command").addEventListener("click", () => copy(false));
     $("btn-copy-device-prompt").addEventListener("click", () => copy(true));
+
+    const opsDialog = $("device-ops-modal");
+    let opsPeerId = "";
+    let opsBusy = false;
+
+    function setOpsFeedback(text = "", failed = false) {
+      const node = $("device-ops-feedback");
+      if (!node) return;
+      node.hidden = !text;
+      node.classList?.toggle("error", failed);
+      node.textContent = text;
+    }
+
+    function setOpsButtonsDisabled(disabled, canUpdate = true) {
+      for (const id of ["btn-device-ops-refresh", "btn-device-ops-restart"]) {
+        const el = $(id);
+        if (el) el.disabled = disabled;
+      }
+      const upd = $("btn-device-ops-update");
+      if (upd) upd.disabled = disabled || !canUpdate;
+    }
+
+    async function loadDeviceOps(id) {
+      if (!id) return;
+      opsPeerId = id;
+      opsBusy = true;
+      setOpsButtonsDisabled(true, false);
+      setOpsFeedback();
+      $("device-ops-title").textContent = `${t("devices.opsTitle")} · ${id}`;
+      $("device-ops-summary").innerHTML = `<p class="muted">${escapeHtml(t("devices.opsLoading"))}</p>`;
+      $("device-ops-logs").textContent = "";
+      let canUpdate = false;
+      try {
+        const [doc, logs] = await Promise.all([
+          apiJson(`/api/nodes/${encodeURIComponent(id)}/doctor`),
+          apiJson(`/api/nodes/${encodeURIComponent(id)}/logs?lines=120`),
+        ]);
+        if (opsPeerId !== id) return;
+        canUpdate = Boolean(doc.install?.canSelfUpdate);
+        const clis = Object.entries(doc.aiClis || {})
+          .map(([name, info]) => `<span class="tag ${info?.available ? "ok" : ""}">${escapeHtml(name)} ${info?.available ? "✓" : "—"}</span>`)
+          .join("");
+        const issues = (doc.issues || [])
+          .map((item) => `<p class="node-diagnostic warning">${escapeHtml(isZh() ? item.messageZh || item.message : item.message)}</p>`)
+          .join("");
+        const gitSummary = doc.install?.isGit
+          ? `${doc.install.branch || "detached"}@${doc.install.commit || "?"}${doc.install.dirty ? " (dirty)" : ""}`
+          : t("devices.opsNoGit");
+        $("device-ops-summary").innerHTML = `
+          <div class="device-ops-grid">
+            <div class="device-ops-kv"><span class="muted">Version</span><strong class="mono">${escapeHtml(doc.duoshipVersion || "—")}</strong></div>
+            <div class="device-ops-kv"><span class="muted">Sandbox</span><strong class="mono">${escapeHtml(doc.defaultSandbox || "—")}</strong></div>
+            <div class="device-ops-kv"><span class="muted">Node / OS</span><strong class="mono">${escapeHtml(`${doc.nodeVersion || ""} · ${doc.platform || ""}/${doc.arch || ""}`)}</strong></div>
+            <div class="device-ops-kv"><span class="muted">Git</span><strong class="mono">${escapeHtml(gitSummary)}</strong></div>
+          </div>
+          <div class="tags-row">${clis}</div>
+          ${issues || `<p class="muted">${escapeHtml(t("devices.opsHealthy"))}</p>`}
+        `;
+        const logBlocks = [
+          ...(logs.recentEvents?.length ? ["=== Events ===", ...logs.recentEvents] : []),
+          ...(logs.errLog?.length ? ["=== Stderr ===", ...logs.errLog] : []),
+          ...(logs.outLog?.length ? ["=== Stdout ===", ...logs.outLog] : []),
+        ];
+        $("device-ops-logs").textContent = logBlocks.length ? logBlocks.join("\n") : t("devices.opsLogsEmpty");
+      } catch (err) {
+        if (opsPeerId === id) {
+          setOpsFeedback(err.message, true);
+          $("device-ops-summary").innerHTML = "";
+        }
+      } finally {
+        if (opsPeerId === id) {
+          opsBusy = false;
+          setOpsButtonsDisabled(false, canUpdate);
+        }
+      }
+    }
+
+    async function runDeviceOp(action) {
+      if (!opsPeerId || opsBusy) return;
+      opsBusy = true;
+      setOpsButtonsDisabled(true, false);
+      setOpsFeedback();
+      try {
+        const res = await apiJson(`/api/nodes/${encodeURIComponent(opsPeerId)}/ops/${action}`, {
+          method: "POST",
+          body: JSON.stringify({ restart: true }),
+        });
+        if (action === "restart") {
+          setOpsFeedback(res.restarting ? t("devices.opsRestarted") : t("devices.opsNoService"), !res.restarting);
+        } else if (res.updated) {
+          setOpsFeedback(t("devices.opsUpdated").replace("{commit}", res.afterCommit || ""));
+        } else {
+          setOpsFeedback(t("devices.opsUpToDate").replace("{commit}", res.afterCommit || ""));
+        }
+        setTimeout(() => { void renderNodesView(); }, res.restarting ? 2500 : 300);
+      } catch (err) {
+        setOpsFeedback(err.message, true);
+      } finally {
+        opsBusy = false;
+        setOpsButtonsDisabled(false, true);
+      }
+    }
+
+    $("btn-close-device-ops")?.addEventListener("click", () => opsDialog?.close());
+    $("btn-device-ops-refresh")?.addEventListener("click", () => void loadDeviceOps(opsPeerId));
+    $("btn-device-ops-update")?.addEventListener("click", () => void runDeviceOp("update"));
+    $("btn-device-ops-restart")?.addEventListener("click", () => void runDeviceOp("restart"));
+    opsDialog?.addEventListener("close", () => { opsPeerId = ""; setOpsFeedback(); });
+
     $("nodes-grid").addEventListener("click", async (event) => {
+      const inspectBtn = event.target?.closest?.("[data-inspect-device]");
+      if (inspectBtn?.dataset?.inspectDevice) {
+        const id = inspectBtn.dataset.inspectDevice;
+        opsDialog?.showModal();
+        void loadDeviceOps(id);
+        return;
+      }
       const button = event.target.closest("[data-remove-device]");
       if (!button) return;
       const id = button.dataset.removeDevice;
@@ -387,7 +503,9 @@ export function createWorkbenchControls(options) {
               ${warningHtml}
               <div class="tags-row">${(n.tags || []).map((tg) => `<span class="tag">${escapeHtml(tg)}</span>`).join("")}</div>
               ${vmItems ? `<div class="vm-list">${vmItems}</div>` : ""}
-              ${canManage && !n.self ? `<button type="button" class="btn btn-ghost node-remove" data-remove-device="${escapeHtml(n.id)}">${escapeHtml(t("devices.remove"))}</button>` : ""}
+              ${(n.online && !state.demoMode) || (canManage && !n.self)
+                ? `<div class="device-card-actions">${n.online && !state.demoMode ? `<button type="button" class="btn btn-secondary btn-xs" data-inspect-device="${escapeHtml(n.id)}">${escapeHtml(t("devices.inspect"))}</button>` : ""}${canManage && !n.self ? `<button type="button" class="btn btn-ghost btn-xs node-remove" data-remove-device="${escapeHtml(n.id)}">${escapeHtml(t("devices.remove"))}</button>` : ""}</div>`
+                : ""}
             </div>
           `;
         })

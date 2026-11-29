@@ -22,6 +22,13 @@ import {
 } from "../core/config.mjs";
 import { detectAiClis, detectVmRuntimes } from "../core/detect.mjs";
 import {
+  collectNodeLogs,
+  getDuoShipPackageRoot,
+  performNodeSelfUpdate,
+  runNodeDoctor,
+  scheduleNodeRestart,
+} from "../core/node-ops.mjs";
+import {
   DELIVERABLES_FILE, MAX_CAPTURE_FILE_BYTES, findDeliverableFile, loadDeliverables,
   resolveArtifactDir, resolveContainedPath,
 } from "../core/deliverables.mjs";
@@ -137,6 +144,9 @@ export function createPeerNodeServer({
   defaultReasoningEffort = "",
   defaultSandbox = "workspace-write",
   stateDir = path.join(getHomeStateDir(), "node-jobs"),
+  homeDir = getHomeStateDir(),
+  pkgRoot = getDuoShipPackageRoot(),
+  onRestart = null,
 } = {}) {
   if (mode === "relay" && !isLoopback(host)) throw new Error("A relay peer node must listen on loopback.");
   host = host.replace(/^\[(.+)\]$/, "$1");
@@ -172,9 +182,19 @@ export function createPeerNodeServer({
     customAdapters: projectCfg.adapters || {},
   });
 
-  const cachedClis = detectAiClis();
-  const cachedVms = detectVmRuntimes();
-  const vms = cachedVms.flatMap((runtime) => runtime.vms);
+  let cachedClis = detectAiClis();
+  let cachedVms = detectVmRuntimes();
+  let vms = cachedVms.flatMap((runtime) => runtime.vms);
+  const eventRing = [];
+  const recordEvent = (msg) => {
+    eventRing.push(`[${new Date().toISOString()}] ${msg}`);
+    if (eventRing.length > 200) eventRing.shift();
+  };
+  recordEvent(`node started (mode=${mode || "direct"}, adapter=${defaultAdapter}, sandbox=${defaultSandbox})`);
+
+  const triggerRestart = () => (typeof onRestart === "function"
+    ? onRestart()
+    : scheduleNodeRestart({ pkgRoot, homeDir }));
 
   const server = http.createServer(async (req, res) => {
     const auth = req.headers.authorization || "";
@@ -196,13 +216,56 @@ export function createPeerNodeServer({
           ...(vms.length ? { vms } : {}),
         });
       }
+      if (req.method === "GET" && pathname === "/doctor") {
+        const report = runNodeDoctor({
+          projectRoot,
+          homeDir,
+          defaultAdapter,
+          defaultSandbox,
+          runnerHealth: runner.health(),
+          pkgRoot,
+        });
+        cachedClis = report.aiClis;
+        cachedVms = report.vmRuntimes;
+        vms = report.vms;
+        return sendJson(res, 200, report);
+      }
+      if (req.method === "GET" && pathname === "/logs") {
+        const lines = url.searchParams.get("lines") || "120";
+        return sendJson(res, 200, collectNodeLogs({
+          homeDir,
+          lines,
+          extraLines: eventRing,
+          recentJobs: runner.list(),
+        }));
+      }
+      if (req.method === "POST" && pathname === "/ops/restart") {
+        recordEvent("remote restart requested");
+        const restart = triggerRestart();
+        return sendJson(res, 200, { ok: true, restarting: Boolean(restart?.scheduled), ...(restart?.reason ? { reason: restart.reason } : {}) });
+      }
+      if (req.method === "POST" && pathname === "/ops/update") {
+        const body = await readJsonBody(req);
+        recordEvent("remote self-update requested");
+        const result = performNodeSelfUpdate({ pkgRoot });
+        const shouldRestart = body.restart !== false && (result.updated || body.forceRestart === true);
+        const restart = shouldRestart ? triggerRestart() : { scheduled: false };
+        recordEvent(`self-update finished (updated=${result.updated}, commit=${result.afterCommit}, restarting=${Boolean(restart?.scheduled)})`);
+        return sendJson(res, 200, {
+          ...result,
+          restarting: Boolean(restart?.scheduled),
+          ...(restart?.reason ? { restartReason: restart.reason } : {}),
+        });
+      }
       if (req.method === "GET" && pathname === "/jobs") {
         return sendJson(res, 200, { jobs: runner.list() });
       }
       if (req.method === "POST" && pathname === "/jobs") {
         const body = await readJsonBody(req);
         const safeSandbox = enforceSandboxCeiling(body.sandbox, defaultSandbox);
-        return sendJson(res, 202, runner.start({ ...body, sandbox: safeSandbox }));
+        const started = runner.start({ ...body, sandbox: safeSandbox });
+        recordEvent(`job started: ${started.jobId} (adapter=${started.adapter}, sandbox=${started.sandbox})`);
+        return sendJson(res, 202, started);
       }
       const jobMatch = pathname.match(/^\/jobs\/([^/]+)$/);
       if (req.method === "GET" && jobMatch) {
@@ -213,7 +276,12 @@ export function createPeerNodeServer({
       const replyMatch = pathname.match(/^\/jobs\/([^/]+)\/reply$/);
       if (req.method === "POST" && replyMatch) {
         const body = await readJsonBody(req);
-        return sendJson(res, 202, runner.reply(assertSafeBasename(decodeURIComponent(replyMatch[1]), "job ID"), body));
+        const jobId = assertSafeBasename(decodeURIComponent(replyMatch[1]), "job ID");
+        const existing = runner.get(jobId);
+        if (existing?.sandbox) enforceSandboxCeiling(existing.sandbox, defaultSandbox);
+        const replied = runner.reply(jobId, body);
+        recordEvent(`job resumed: ${jobId}`);
+        return sendJson(res, 202, replied);
       }
       const cancelMatch = pathname.match(/^\/jobs\/([^/]+)\/cancel$/);
       if (req.method === "POST" && cancelMatch) {
@@ -298,7 +366,8 @@ export function createPeerNodeServer({
       return sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       if (res.headersSent) return res.destroy();
-      return sendJson(res, err instanceof FileLimitError ? 413 : 400, { error: err.message || String(err) });
+      const status = err instanceof FileLimitError ? 413 : Number.isInteger(err?.status) ? err.status : 400;
+      return sendJson(res, status, { error: err.message || String(err), ...(err?.code ? { code: err.code } : {}) });
     }
   });
 

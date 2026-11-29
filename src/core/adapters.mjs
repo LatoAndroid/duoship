@@ -34,7 +34,7 @@ export function detectChallenge(text) {
 }
 
 export function listBuiltinAdapters() {
-  return ["codex", "custom", ...REGISTERED_ADAPTERS.keys()];
+  return ["codex", "claude", "gemini", "custom", ...REGISTERED_ADAPTERS.keys()];
 }
 
 let cachedCodexBin = null;
@@ -141,6 +141,51 @@ export function findCodexBin(options = {}) {
     }
   }
   return "codex";
+}
+
+function findSimpleCliBin(name, { envKeys = [], extraCandidates = [], options = {} } = {}) {
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const existsSync = options.existsSync || fs.existsSync;
+  const resolvePath = options.resolveExecutableOnPath || resolveExecutableOnPath;
+  for (const key of envKeys) {
+    if (env[key]) return env[key];
+  }
+  const home = env.USERPROFILE || os.homedir();
+  const candidates = [
+    name,
+    ...(platform === "win32"
+      ? [
+          env.APPDATA && path.win32.join(env.APPDATA, "npm", `${name}.cmd`),
+          env.LOCALAPPDATA && path.win32.join(env.LOCALAPPDATA, "Programs", name, `${name}.exe`),
+          home && path.win32.join(home, ".local", "bin", `${name}.exe`),
+        ]
+      : [
+          `/opt/homebrew/bin/${name}`,
+          `/usr/local/bin/${name}`,
+          home && path.join(home, ".local", "bin", name),
+        ]),
+    ...extraCandidates,
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    const resolved = resolvePath(bin);
+    if (resolved !== name && existsSync(resolved)) return resolved;
+  }
+  return name;
+}
+
+export function findClaudeBin(options = {}) {
+  return findSimpleCliBin("claude", {
+    envKeys: ["DUOSHIP_CLAUDE_BIN", "CLAUDE_BIN"],
+    options,
+  });
+}
+
+export function findGeminiBin(options = {}) {
+  return findSimpleCliBin("gemini", {
+    envKeys: ["DUOSHIP_GEMINI_BIN", "GEMINI_BIN"],
+    options,
+  });
 }
 
 function splitExtraArgs(val) {
@@ -307,6 +352,52 @@ export function resolveAdapterCommand({
     };
   }
 
+  if (name === "claude") {
+    const bin = findClaudeBin();
+    const extra = splitExtraArgs(process.env.DUOSHIP_CLAUDE_EXTRA_ARGS || process.env.CLAUDE_EXTRA_ARGS);
+    const permissionMode = sandbox === "danger-full-access"
+      ? "bypassPermissions"
+      : sandbox === "read-only"
+        ? "plan"
+        : "acceptEdits";
+    const args = ["-p"];
+    if (resume && sessionId) args.push("--resume", sessionId);
+    args.push("--output-format", "stream-json", "--verbose", "--permission-mode", permissionMode);
+    if (safeModel) args.push("--model", safeModel);
+    args.push(...extra);
+    return {
+      adapter: "claude",
+      bin,
+      args,
+      useStdin: true,
+      readsOutputFile: false,
+      env: {},
+    };
+  }
+
+  if (name === "gemini") {
+    const bin = findGeminiBin();
+    const extra = splitExtraArgs(process.env.DUOSHIP_GEMINI_EXTRA_ARGS || process.env.GEMINI_EXTRA_ARGS);
+    const approvalMode = sandbox === "danger-full-access"
+      ? "yolo"
+      : sandbox === "read-only"
+        ? "plan"
+        : "auto_edit";
+    const args = [];
+    if (resume && sessionId) args.push("--resume", sessionId);
+    args.push("--output-format", "stream-json", "--approval-mode", approvalMode);
+    if (safeModel) args.push("--model", safeModel);
+    args.push(...extra);
+    return {
+      adapter: "gemini",
+      bin,
+      args,
+      useStdin: true,
+      readsOutputFile: false,
+      env: {},
+    };
+  }
+
   if (REGISTERED_ADAPTERS.has(name)) {
     return REGISTERED_ADAPTERS.get(name)({
       adapter: name,
@@ -322,7 +413,7 @@ export function resolveAdapterCommand({
   }
 
   throw new Error(
-    `Unknown or unverified agent adapter "${adapter}". Built-in verified adapter: "codex". For other CLIs, define a custom template under .duoship/project.json -> adapters or see docs/adapters.md.`
+    `Unknown or unverified agent adapter "${adapter}". Built-in adapters: "codex", "claude", "gemini". For other CLIs, define a custom template under .duoship/project.json -> adapters or see docs/adapters.md.`
   );
 }
 
@@ -348,6 +439,9 @@ export function extractAssistantTextFromEvent(ev) {
       .filter((part) => part && part.type === "text" && typeof part.text === "string")
       .map((part) => part.text);
     if (texts.length > 0) return texts.join("\n").trim();
+  }
+  if (ev.type === "message" && ev.role === "assistant" && typeof ev.content === "string" && ev.content.trim()) {
+    return ev.content;
   }
   if (ev.item && typeof ev.item.text === "string" && ev.item.text.trim()) {
     return ev.item.text.trim();

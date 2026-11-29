@@ -25,6 +25,8 @@ export const DEFAULT_SENSITIVE_PATTERNS = [
 export const AGENT_ROLES = ["orchestrator", "executor", "reviewer", "qaRunner"];
 export const DEFAULT_MODEL_CATALOG = {
   codex: ["gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex"],
+  claude: [],
+  gemini: [],
   custom: [],
 };
 

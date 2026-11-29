@@ -7,9 +7,12 @@ DuoShip is designed primarily around **Antigravity + OpenAI Codex CLI**, while k
 | Layer | Role in DuoShip | Details |
 | :--- | :--- | :--- |
 | **Antigravity** | Orchestrator & Independent Subagent Reviewer | Connects via standard MCP stdio (`duoship mcp`) + built-in Skills (`duoship-setup`, `duoship-orchestrator`). Handles product scoping, invariants, worktree routing, and clean-context Fresh-Eyes diff review. |
-| **Codex CLI** (`codex`) | Coding Executor & Visual QA Runner | Runs autonomously in isolated Git worktrees (`codex exec` / `codex exec resume`, `--model`, `-c model_reasoning_effort`, JSON event streaming & `--output-last-message`), plus Playwright/native QA via `duoship-qa-runner`. |
+| **Codex CLI** (`codex`) | Coding Executor, Visual QA & Peer Chat | Runs autonomously in isolated Git worktrees (`codex exec` / `codex exec resume`, `--model`, `-c model_reasoning_effort`, JSON event streaming & `--output-last-message`), plus Playwright/native QA via `duoship-qa-runner`. |
+| **Claude Code** (`claude`) | Coding Executor & Cross-Machine Peer Chat | Built-in headless adapter (`claude -p --output-format stream-json --verbose --permission-mode ...` + `--resume <sessionId>`). |
+| **Gemini CLI** (`gemini`) | Coding Executor & Cross-Machine Peer Chat | Built-in headless adapter (`gemini --output-format stream-json --approval-mode ...` + `--resume <sessionId>`). |
+| **Auto-Detect** (`auto`) | Cross-Machine Peer Chat (`duoship_peer_chat`) | Automatically picks the target device's available CLI (`codex` → `claude` → `gemini`). |
 | **Custom CLI Template** (`custom`) | Any External CLI | Declare any command template in `.duoship/project.json -> adapters` with `{cwd}`, `{sandbox}`, `{model}`, `{reasoning_effort}`, `{session_id}`, `{prompt_file}`, `{output_file}`. |
-| **Programmatic Hook** (`registerAdapter`) | Community Adapters | Register custom built-in adapters cleanly in `src/core/adapters.mjs` (PRs welcome for additional CLIs such as Claude Code, Gemini CLI, or OpenCode). |
+| **Programmatic Hook** (`registerAdapter`) | Community Adapters | Register custom built-in adapters cleanly in `src/core/adapters.mjs`. |
 
 ---
 

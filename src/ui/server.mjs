@@ -495,7 +495,7 @@ export function createUiServer({
         return sendJson(res, 404, { error: "Demo workspace runs in the browser." });
       }
       const expectedProject = req.headers["x-duoship-project"] || url.searchParams.get("project");
-      if (expectedProject && expectedProject !== requestProject?.id && !pathname.startsWith("/api/projects") && !(hub && pathname === "/api/nodes")) {
+      if (expectedProject && expectedProject !== requestProject?.id && !pathname.startsWith("/api/projects") && !(hub && (pathname === "/api/nodes" || pathname.startsWith("/api/nodes/")))) {
         return sendJson(res, 409, { error: "The active project changed. Refresh the workbench and retry." });
       }
       const projects = () => hub ? hub.projects({ current: requestProject }) : projectList();
@@ -652,6 +652,19 @@ export function createUiServer({
 
       if (!hub && mode === "relay" && pathname === "/api/nodes/invite" && req.method === "POST") {
         return sendJson(res, 201, await getMeshClient().createRelayInvite(await readJsonBody(req)));
+      }
+      const nodeDiagMatch = !hub && pathname.match(/^\/api\/nodes\/([^/]+)\/(doctor|logs)$/);
+      if (nodeDiagMatch && req.method === "GET") {
+        const peerId = decodeURIComponent(nodeDiagMatch[1]);
+        if (nodeDiagMatch[2] === "doctor") return sendJson(res, 200, await getMeshClient().doctorNode(peerId));
+        const lines = Number.parseInt(url.searchParams.get("lines") || "120", 10) || 120;
+        return sendJson(res, 200, await getMeshClient().getNodeLogs(peerId, { lines }));
+      }
+      const nodeOpsMatch = !hub && pathname.match(/^\/api\/nodes\/([^/]+)\/ops\/(restart|update)$/);
+      if (nodeOpsMatch && req.method === "POST") {
+        const peerId = decodeURIComponent(nodeOpsMatch[1]);
+        const action = nodeOpsMatch[2];
+        return sendJson(res, 200, await getMeshClient().opsNode(peerId, action, await readJsonBody(req)));
       }
       const nodeMatch = !hub && mode === "relay" && pathname.match(/^\/api\/nodes\/([^/]+)$/);
       if (nodeMatch && req.method === "DELETE") {

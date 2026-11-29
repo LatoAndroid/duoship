@@ -317,13 +317,13 @@ const TOOLS = [
   },
   {
     name: "duoship_agent_start",
-    description: "Start an asynchronous AI agent job on the local machine or a remote peer node (verified built-in adapter: codex; plus any custom CLI defined in project.json -> adapters).",
+    description: "Start an asynchronous AI agent job on the local machine or a remote peer node (built-in adapters: codex, claude, gemini, auto; plus any custom CLI in project.json -> adapters).",
     inputSchema: {
       type: "object",
       properties: {
         project_root: { type: "string" },
         target: { type: "string", default: "local" },
-        adapter: { type: "string", description: "codex (verified) | custom adapter name from project.json" },
+        adapter: { type: "string", description: "codex | claude | gemini | auto | custom adapter name from project.json" },
         cwd: { type: "string" },
         prompt: { type: "string" },
         sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
@@ -334,8 +334,72 @@ const TOOLS = [
         stage_phase: { type: "string", enum: TIMELINE_PHASES },
         stage_title: { type: "string" },
         wait_seconds: { type: "number", default: 20 },
+        idempotency_key: { type: "string", description: "Optional idempotency key to avoid duplicate execution on retry." },
       },
       required: ["prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "duoship_peer_doctor",
+    description: "Run live diagnostics inside a local or remote DuoShip peer node's actual service environment (AI CLIs, VM warnings, sandbox, version, Git self-update readiness, issues).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_root: { type: "string" },
+        target: { type: "string", default: "local", description: "Peer ID (e.g. desktop-4s9cu1e, macbook-pro) or local." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "duoship_peer_logs",
+    description: "Fetch secret-redacted service logs and recent job stderr tails from a local or remote DuoShip peer node without needing SSH or remote desktop.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_root: { type: "string" },
+        target: { type: "string", default: "local" },
+        lines: { type: "integer", default: 120 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "duoship_peer_ops",
+    description: "Safely restart or fast-forward self-update (`git pull --ff-only` + restart) a DuoShip peer node remotely.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_root: { type: "string" },
+        target: { type: "string", description: "Peer ID to update or restart." },
+        action: { type: "string", enum: ["update", "restart"] },
+        restart: { type: "boolean", default: true, description: "For update: restart service automatically when updated." },
+        force_restart: { type: "boolean", default: false },
+      },
+      required: ["target", "action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "duoship_peer_chat",
+    description: "Have a lightweight, zero-ceremony multi-turn conversation with an AI harness (Codex/Claude/Gemini/auto) on any remote peer device without creating a Kanban task or worktree.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_root: { type: "string" },
+        target: { type: "string", description: "Remote peer ID (e.g. macbook-pro, desktop-4s9cu1e) or local." },
+        message: { type: "string", description: "Question, diagnostic request, or task for the remote AI harness." },
+        session_id: { type: "string", description: "Optional sessionId returned by a previous duoship_peer_chat call to resume the same conversation." },
+        adapter: { type: "string", default: "auto", description: "auto | codex | claude | gemini | custom" },
+        sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"], default: "read-only" },
+        cwd: { type: "string" },
+        model: { type: "string" },
+        reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+        wait_seconds: { type: "number", default: 60 },
+        idempotency_key: { type: "string" },
+      },
+      required: ["message"],
       additionalProperties: false,
     },
   },
@@ -600,6 +664,29 @@ export function startMcpServer({ defaultProjectRoot = findProjectRoot() } = {}) 
           stagePhase: args.stage_phase,
           stageTitle: args.stage_title,
           waitSeconds: args.wait_seconds ?? 20,
+          idempotencyKey: args.idempotency_key || "",
+        });
+      case "duoship_peer_doctor":
+        return await client.doctorNode(args.target || "local");
+      case "duoship_peer_logs":
+        return await client.getNodeLogs(args.target || "local", { lines: args.lines ?? 120 });
+      case "duoship_peer_ops":
+        return await client.opsNode(args.target, args.action, {
+          restart: args.restart,
+          forceRestart: args.force_restart === true,
+        });
+      case "duoship_peer_chat":
+        return await client.peerChat({
+          target: args.target || "local",
+          message: args.message,
+          sessionId: args.session_id || "",
+          adapter: args.adapter || "auto",
+          sandbox: args.sandbox || "read-only",
+          cwd: args.cwd || "",
+          model: args.model || "",
+          reasoningEffort: args.reasoning_effort || "",
+          waitSeconds: args.wait_seconds ?? 60,
+          idempotencyKey: args.idempotency_key || "",
         });
       case "duoship_models_config": {
         if (args.action === "set" || args.role || args.roles || args.modelCatalog) {

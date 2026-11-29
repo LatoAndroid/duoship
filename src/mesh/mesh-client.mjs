@@ -32,6 +32,8 @@ import {
   resolveArtifactDir, resolveContainedPath, validateDeliverablesManifest, verifyDeliverablesIntegrity,
 } from "../core/deliverables.mjs";
 import { ingestQaRun, validateRunResult } from "../core/qa.mjs";
+import { detectAiClis } from "../core/detect.mjs";
+import { collectNodeLogs, performNodeSelfUpdate, runNodeDoctor, scheduleNodeRestart } from "../core/node-ops.mjs";
 import { createJobRunner, TERMINAL_JOB_STATES } from "../core/runner.mjs";
 import { validateTaskId } from "../core/worktree.mjs";
 import { createHubClient, relayRequest as relayJsonRequest } from "../relay/hub-client.mjs";
@@ -365,6 +367,72 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
       return result;
     },
 
+    async doctorNode(target = "local") {
+      const connection = getConnection();
+      const localOnly = !target || target === "local" || target === "self" ||
+        (connection.mode !== "relay" && target === connection.self);
+      const localDoctor = () => runNodeDoctor({
+        projectRoot,
+        homeDir,
+        defaultAdapter: localRunner.health().defaultAdapter,
+        defaultSandbox: localRunner.health().defaultSandbox,
+        runnerHealth: localRunner.health(),
+      });
+      if (localOnly) return localDoctor();
+      try {
+        return await peerFetch(target, "/doctor", { connection, timeoutMs: 15_000 });
+      } catch (err) {
+        if (connection.mode === "relay" && target === connection.self) return localDoctor();
+        throw err;
+      }
+    },
+
+    async getNodeLogs(target = "local", { lines = 120 } = {}) {
+      const connection = getConnection();
+      const safeLines = Math.max(1, Math.min(400, Number.parseInt(String(lines || 120), 10) || 120));
+      const localOnly = !target || target === "local" || target === "self" ||
+        (connection.mode !== "relay" && target === connection.self);
+      const localLogs = () => collectNodeLogs({ homeDir, lines: safeLines, recentJobs: localRunner.list() });
+      if (localOnly) return localLogs();
+      try {
+        return await peerFetch(target, `/logs?lines=${safeLines}`, { connection, timeoutMs: 15_000 });
+      } catch (err) {
+        if (connection.mode === "relay" && target === connection.self) return localLogs();
+        throw err;
+      }
+    },
+
+    async opsNode(target = "local", action = "restart", body = {}) {
+      if (!["restart", "update"].includes(action)) {
+        throw new Error(`Unsupported node op "${action}". Expected "restart" or "update".`);
+      }
+      const connection = getConnection();
+      const localOnly = !target || target === "local" || target === "self" ||
+        (connection.mode !== "relay" && target === connection.self);
+      const localOp = () => {
+        if (action === "restart") {
+          const r = scheduleNodeRestart({ homeDir });
+          return { ok: true, restarting: Boolean(r.scheduled), ...(r.reason ? { reason: r.reason } : {}) };
+        }
+        const res = performNodeSelfUpdate();
+        const shouldRestart = body.restart !== false && (res.updated || body.forceRestart === true);
+        const r = shouldRestart ? scheduleNodeRestart({ homeDir }) : { scheduled: false };
+        return { ...res, restarting: Boolean(r.scheduled), ...(r.reason ? { restartReason: r.reason } : {}) };
+      };
+      if (localOnly) return localOp();
+      try {
+        return await peerFetch(target, `/ops/${action}`, {
+          connection,
+          method: "POST",
+          body: body && typeof body === "object" ? body : {},
+          timeoutMs: action === "update" ? 75_000 : 15_000,
+        });
+      } catch (err) {
+        if (connection.mode === "relay" && target === connection.self) return localOp();
+        throw err;
+      }
+    },
+
     async startJob({
       target = "local",
       cwd = "",
@@ -378,6 +446,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
       stagePhase = "",
       stageTitle = "",
       waitSeconds = 20,
+      idempotencyKey = "",
     }) {
       const liveCfg = loadProjectConfig(projectRoot);
       const connection = getConnection();
@@ -416,7 +485,23 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
         }
       }
 
-      const resolvedAdapter = adapter || taskAdapter || roleProfile.adapter || "codex";
+      let resolvedAdapter = adapter || taskAdapter || roleProfile.adapter || "codex";
+      if (resolvedAdapter === "auto") {
+        // 自动探测目标节点实际可用的 AI CLI，避免一台装了 Claude 一台装了 Codex 时硬编码失败。
+        const preferred = ["codex", "claude", "gemini"];
+        if (local) {
+          const clis = detectAiClis();
+          resolvedAdapter = preferred.find((name) => clis[name]?.available) || roleProfile.adapter || "codex";
+        } else {
+          try {
+            const health = await peerFetch(target, "/health", { connection, timeoutMs: 4000 });
+            const order = [health?.defaultAdapter, ...preferred].filter(Boolean);
+            resolvedAdapter = order.find((name) => health?.aiClis?.[name]?.available) || health?.defaultAdapter || "codex";
+          } catch {
+            resolvedAdapter = roleProfile.adapter || "codex";
+          }
+        }
+      }
       const sameAdapterAsProfile = resolvedAdapter === roleProfile.adapter;
       const resolvedModel =
         model || taskModel || (sameAdapterAsProfile ? roleProfile.model : "");
@@ -435,6 +520,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
           stagePhase: phase,
           stageTitle,
           stageRound,
+          idempotencyKey,
         });
         return await waitJob(snap.jobId, waitSeconds);
       }
@@ -452,6 +538,7 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
           stagePhase: phase,
           stageTitle,
           stageRound,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         },
       });
       const wrappedId = `${target}__${remoteSnap.jobId}`;
@@ -459,6 +546,60 @@ export function createMeshClient(projectRoot, { mode: override, relayConfig, hub
       persistRoutes();
       const started = await publishSnapshot(snapshotRemote(target, wrappedId, remoteSnap));
       return waitSeconds > 0 ? await waitJob(wrappedId, waitSeconds) : started;
+    },
+
+    async peerChat({
+      target = "local",
+      message,
+      sessionId = "",
+      adapter = "auto",
+      sandbox = "read-only",
+      cwd = "",
+      model = "",
+      reasoningEffort = "",
+      waitSeconds = 60,
+      idempotencyKey = "",
+    }) {
+      if (!message || typeof message !== "string") {
+        throw new Error("Missing required field: message");
+      }
+      const snap = sessionId
+        ? await (async () => {
+            const local = localRunner.get(sessionId);
+            if (local && !local.target) {
+              localRunner.reply(sessionId, { prompt: message });
+              return await waitJob(sessionId, waitSeconds);
+            }
+            const route = remoteRoutes.get(sessionId);
+            if (!route) throw new Error(`Chat session not found: ${sessionId}`);
+            await fetchJob(route, "/reply", { method: "POST", body: { prompt: message } });
+            return await waitJob(sessionId, waitSeconds);
+          })()
+        : await this.startJob({
+            target,
+            cwd,
+            prompt: message,
+            adapter,
+            sandbox,
+            model,
+            reasoningEffort,
+            stagePhase: "chat",
+            waitSeconds,
+            idempotencyKey,
+          });
+      return {
+        sessionId: snap.jobId,
+        remoteSessionId: snap.sessionId || "",
+        target: snap.target || target,
+        adapter: snap.adapter || adapter,
+        sandbox: snap.sandbox || sandbox,
+        status: snap.status,
+        reply: snap.lastMessage || "",
+        challengeDetected: Boolean(snap.challengeDetected),
+        currentStep: snap.currentStep || "",
+        error: snap.error || "",
+        jobId: snap.jobId,
+      };
     },
 
     waitJob,
