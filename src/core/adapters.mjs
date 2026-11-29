@@ -189,6 +189,7 @@ export function resolveAdapterCommand({
     const bin = findCodexBin();
     const extra = splitExtraArgs(process.env.DUOSHIP_CODEX_EXTRA_ARGS || process.env.CODEX_EXTRA_ARGS);
     if (resume && sessionId) {
+      const effectiveSandbox = sandbox || "workspace-write";
       const resumeArgs = [
         "exec",
         "resume",
@@ -199,7 +200,15 @@ export function resolveAdapterCommand({
         outputFile,
         "-c",
         'approval_policy="never"',
+        "-c",
+        `sandbox_mode="${effectiveSandbox}"`,
       ];
+      if (effectiveSandbox === "workspace-write") {
+        const gitDirs = discoverWorktreeGitDirs(cwd);
+        if (gitDirs.length > 0) {
+          resumeArgs.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(gitDirs)}`);
+        }
+      }
       if (safeModel) resumeArgs.push("-c", `model="${safeModel}"`);
       if (safeEffort) resumeArgs.push("-c", `model_reasoning_effort="${safeEffort}"`);
       resumeArgs.push(...extra, "-");

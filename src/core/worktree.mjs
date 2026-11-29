@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   getDefaultWorkspacesRoot,
+  isPathInside,
   loadProjectConfig,
   nowIso,
   readJsonIfExists,
@@ -92,6 +93,53 @@ function safeUnlinkOrRemove(target) {
     }
   }
   fs.rmSync(target, { recursive: true, force: true });
+}
+
+const EXCLUDE_START = "# duoship-worktree-links:start";
+const EXCLUDE_END = "# duoship-worktree-links:end";
+
+function syncWorktreeExclude(sourceRepo, workspacesRoot, extraLinks = [], skipTaskDir = "") {
+  const commonRes = runGit(sourceRepo, ["rev-parse", "--git-common-dir"], { check: false });
+  if (commonRes.status !== 0) return;
+  const commonDir = path.resolve(sourceRepo, commonRes.stdout.trim());
+  const excludePath = path.join(commonDir, "info", "exclude");
+  const patterns = new Set();
+  const addLink = (rel) => {
+    const cleaned = String(rel || "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+    if (cleaned) patterns.add(`/${cleaned}`);
+  };
+  for (const rel of extraLinks) addLink(rel);
+  if (workspacesRoot && fs.existsSync(workspacesRoot)) {
+    const resolvedSrc = path.resolve(sourceRepo);
+    const resolvedSkip = skipTaskDir ? path.resolve(skipTaskDir) : "";
+    for (const entry of fs.readdirSync(workspacesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(workspacesRoot, entry.name);
+      if (resolvedSkip && path.resolve(dir) === resolvedSkip) continue;
+      const manifest = readJsonIfExists(path.join(dir, ".task-meta", "manifest.json"), null);
+      for (const info of Object.values(manifest?.repos || {})) {
+        if (info?.sourceRepo && path.resolve(info.sourceRepo) === resolvedSrc) {
+          for (const rel of info.excludedDepLinks || []) addLink(rel);
+        }
+      }
+    }
+  }
+  const existed = fs.existsSync(excludePath);
+  if (!existed && patterns.size === 0) return;
+  const raw = existed ? fs.readFileSync(excludePath, "utf8") : "";
+  const blockRe = new RegExp(`\\n?${EXCLUDE_START}[\\s\\S]*?${EXCLUDE_END}\\n?`, "g");
+  const stripped = raw.replace(blockRe, "\n").replace(/\n+$/, "");
+  const sorted = [...patterns].sort();
+  const next =
+    sorted.length > 0
+      ? `${stripped ? `${stripped}\n` : ""}${EXCLUDE_START}\n${sorted.join("\n")}\n${EXCLUDE_END}\n`
+      : stripped
+        ? `${stripped}\n`
+        : "";
+  if (next !== raw) {
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.writeFileSync(excludePath, next, "utf8");
+  }
 }
 
 export function resolveConfiguredRepos(projectRoot, projectConfig, requested = []) {
@@ -236,7 +284,32 @@ export function createTaskWorkspace(projectRoot, options) {
 
       fs.mkdirSync(path.dirname(targetDir), { recursive: true });
       runGit(sourceRepo, ["worktree", "add", "-b", taskBranch, targetDir, baseBranch]);
-      created.push({ sourceRepo, targetDir, taskBranch });
+      const linkedDeps = [];
+      const excludedDepLinks = [];
+      const depCandidates = Array.isArray(repo.worktreeLinks) && repo.worktreeLinks.length > 0
+        ? repo.worktreeLinks
+        : ["node_modules"];
+      for (const relLink of depCandidates) {
+        if (typeof relLink !== "string" || !relLink || path.isAbsolute(relLink) || relLink.includes("..")) continue;
+        const srcDep = path.join(sourceRepo, relLink);
+        const dstDep = path.join(targetDir, relLink);
+        if (!isPathInside(sourceRepo, srcDep) || !isPathInside(targetDir, dstDep)) continue;
+        if (!fs.existsSync(srcDep) || fs.existsSync(dstDep) || isSymlink(dstDep)) continue;
+        if (!fs.statSync(srcDep).isDirectory()) continue;
+        // 仅链接被 Git 忽略的依赖目录，避免污染工作树状态或覆盖受跟踪文件。
+        const ignored = runGit(sourceRepo, ["check-ignore", "-q", relLink], { check: false });
+        if (ignored.status !== 0) continue;
+        fs.mkdirSync(path.dirname(dstDep), { recursive: true });
+        linkPath(srcDep, dstDep);
+        linkedDeps.push(relLink);
+        // 带尾部斜杠的 .gitignore 规则（如 node_modules/）只忽略目录而不忽略符号链接，需补充到 info/exclude。
+        const linkIgnored = runGit(targetDir, ["check-ignore", "-q", relLink], { check: false });
+        if (linkIgnored.status !== 0) excludedDepLinks.push(relLink);
+      }
+      if (excludedDepLinks.length > 0) {
+        syncWorktreeExclude(sourceRepo, workspacesRoot, excludedDepLinks);
+      }
+      created.push({ sourceRepo, targetDir, taskBranch, linkedDeps, excludedDepLinks });
       repoMeta[repo.id] = {
         id: repo.id,
         relPath: repo.path,
@@ -245,6 +318,8 @@ export function createTaskWorkspace(projectRoot, options) {
         baseBranch,
         baseCommit,
         taskBranch,
+        linkedDeps,
+        excludedDepLinks,
         pushedRemoteBranch: false,
       };
     }
@@ -294,9 +369,15 @@ export function createTaskWorkspace(projectRoot, options) {
     return manifest;
   } catch (err) {
     for (const item of created.reverse()) {
+      for (const relLink of item.linkedDeps || []) {
+        safeUnlinkOrRemove(path.join(item.targetDir, relLink));
+      }
       runGit(item.sourceRepo, ["worktree", "remove", "--force", item.targetDir], {
         check: false,
       });
+      if ((item.excludedDepLinks || []).length > 0) {
+        syncWorktreeExclude(item.sourceRepo, workspacesRoot, [], taskDir);
+      }
       if (!isProtectedBranch(item.taskBranch, projectConfig.protectedBranches)) {
         runGit(item.sourceRepo, ["branch", "-D", item.taskBranch], { check: false });
       }
@@ -523,10 +604,22 @@ function teardownWorkspace(manifest, projectConfig, { force = false, deleteRemot
       throw new Error(`Safety block: refusing to delete protected branch "${info.taskBranch}"`);
     }
     if (fs.existsSync(info.worktreePath)) {
+      // 清理 worktree 前先解除依赖目录软链接，绝不跟随删除主仓库依赖。
+      for (const relLink of info.linkedDeps || []) {
+        safeUnlinkOrRemove(path.join(info.worktreePath, relLink));
+      }
       const rmArgs = ["worktree", "remove"];
       if (force) rmArgs.push("--force");
       rmArgs.push(info.worktreePath);
       runGit(info.sourceRepo, rmArgs);
+    }
+    if ((info.excludedDepLinks || []).length > 0) {
+      syncWorktreeExclude(
+        info.sourceRepo,
+        manifest.workspacesRoot || path.dirname(manifest.taskDir),
+        [],
+        manifest.taskDir
+      );
     }
     runGit(info.sourceRepo, ["worktree", "prune"], { check: false });
     if (localBranchExists(info.sourceRepo, info.taskBranch)) {

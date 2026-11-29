@@ -195,8 +195,8 @@ Commands:
                       [--username <name>] [--password <pass> | --password-hash <hash>] [--bridge-token <token>]
                                               Run the shared Relay Hub
   duoship relay invite <id> [--tags <a,b>] [--ttl <seconds>] [--rotate] [--relay <url>] [--json]
-  duoship join --relay <url> (--code <code> | --code-stdin) [--project-root <dir>] [--adapter <name>] [--no-service]
-  duoship service <install|restart|stop|status> [--role node|ui] [--mode <mode>] [--port <port>] [--project-root <dir>]
+  duoship join --relay <url> (--code <code> | --code-stdin) [--project-root <dir>] [--adapter <name>] [--sandbox <mode>] [--no-service]
+  duoship service <install|restart|stop|status> [--role node|ui] [--mode <mode>] [--port <port>] [--sandbox <mode>] [--project-root <dir>]
   duoship hub import [<dir>] [--project <slug>]
                                               Account settings also read DUOSHIP_USERNAME,
                                               DUOSHIP_PASSWORD and DUOSHIP_PASSWORD_HASH
@@ -406,8 +406,12 @@ function serviceArgs(role, projectRoot, flags, forcedMode) {
   if (flags.adapter !== undefined && (typeof flags.adapter !== "string" || !/^[\w.-]{1,48}$/.test(flags.adapter))) {
     throw new Error("Invalid adapter name.");
   }
+  if (flags.sandbox !== undefined && (typeof flags.sandbox !== "string" || !["read-only", "workspace-write", "danger-full-access"].includes(flags.sandbox))) {
+    throw new Error("Invalid sandbox mode. Expected read-only, workspace-write, or danger-full-access.");
+  }
   if (role === "ui" || flags.port !== undefined || !["lan", "tailscale"].includes(mode)) args.push("--port", String(port));
   if (role === "node" && flags.adapter) args.push("--adapter", flags.adapter);
+  if (role === "node" && flags.sandbox) args.push("--sandbox", flags.sandbox);
   return args;
 }
 

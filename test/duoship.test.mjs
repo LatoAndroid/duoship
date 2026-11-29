@@ -2344,3 +2344,125 @@ test("detectVmRuntimes 在 utmctl 报 -1743 权限错误时仍上报 UTM 并回�
   });
   assert.equal(absent.some((r) => r.type === "utm"), false, "未安装 UTM 时不得误报");
 });
+
+test("codex exec resume 保留 sandbox_mode 与 worktree writable_roots", () => {
+  const tmp = fs.mkdtempSync(path.join(testRoot, "resume-sandbox-"));
+  const { root } = initMockPolyrepo(tmp);
+  const wsRoot = path.join(tmp, "worktrees");
+  const ws = createTaskWorkspace(root, { taskId: "resume-wt", repos: ["desktop"], workspacesRoot: wsRoot });
+
+  const resumeWritable = resolveAdapterCommand({
+    adapter: "codex",
+    cwd: ws.taskDir,
+    sandbox: "workspace-write",
+    sessionId: "thr-resume-1",
+    resume: true,
+    outputFile: path.join(tmp, "out.md"),
+  });
+  assert.ok(resumeWritable.args.includes('sandbox_mode="workspace-write"'));
+  const writableRootArg = resumeWritable.args.find((a) => a.startsWith("sandbox_workspace_write.writable_roots="));
+  assert.ok(writableRootArg, "worktree 续跑应传入 sandbox_workspace_write.writable_roots");
+  const roots = JSON.parse(writableRootArg.slice("sandbox_workspace_write.writable_roots=".length));
+  assert.ok(Array.isArray(roots) && roots.length >= 1);
+
+  const resumeReadOnly = resolveAdapterCommand({
+    adapter: "codex",
+    cwd: ws.taskDir,
+    sandbox: "read-only",
+    sessionId: "thr-resume-2",
+    resume: true,
+    outputFile: path.join(tmp, "out.md"),
+  });
+  assert.ok(resumeReadOnly.args.includes('sandbox_mode="read-only"'));
+  assert.equal(
+    resumeReadOnly.args.some((a) => a.startsWith("sandbox_workspace_write.writable_roots=")),
+    false,
+    "read-only 续跑不应附带 writable_roots"
+  );
+
+  cleanTaskWorkspace(root, "resume-wt", { force: true, workspacesRoot: wsRoot });
+});
+
+test("createTaskWorkspace 自动链接被忽略的依赖目录且清理时不删主仓依赖", () => {
+  const tmp = fs.mkdtempSync(path.join(testRoot, "wt-deps-"));
+  const { root } = initMockPolyrepo(tmp);
+  const wsRoot = path.join(tmp, "worktrees");
+  const desktopSrc = path.join(root, "app-desktop");
+
+  // 配置忽略规则与主仓依赖目录，并放置一个未忽略目录作为反例。
+  fs.writeFileSync(path.join(desktopSrc, ".gitignore"), "node_modules/\nruntime/node_modules/\n", "utf8");
+  runGitChecked(desktopSrc, ["add", ".gitignore"]);
+  runGitChecked(desktopSrc, ["commit", "-m", "ignore node_modules"]);
+  fs.mkdirSync(path.join(desktopSrc, "node_modules", "demo-pkg"), { recursive: true });
+  fs.writeFileSync(path.join(desktopSrc, "node_modules", "demo-pkg", "index.js"), "export const ok = 1;\n");
+  fs.mkdirSync(path.join(desktopSrc, "runtime", "node_modules", "sub-pkg"), { recursive: true });
+  fs.writeFileSync(path.join(desktopSrc, "runtime", "node_modules", "sub-pkg", "index.js"), "export const sub = 2;\n");
+  fs.mkdirSync(path.join(desktopSrc, "unignored-dir"), { recursive: true });
+  fs.writeFileSync(path.join(desktopSrc, "unignored-dir", "keep.txt"), "keep");
+
+  const projectJsonPath = path.join(root, ".duoship", "project.json");
+  const cfg = JSON.parse(fs.readFileSync(projectJsonPath, "utf8"));
+  cfg.repos[0].worktreeLinks = ["node_modules", "runtime/node_modules", "unignored-dir"];
+  writeJson(projectJsonPath, cfg);
+
+  const ws = createTaskWorkspace(root, { taskId: "wt-deps-check", repos: ["desktop"], workspacesRoot: wsRoot });
+  const wtDesktop = path.join(ws.taskDir, "app-desktop");
+  assert.deepEqual(ws.repos["app-desktop"].linkedDeps, ["node_modules", "runtime/node_modules"]);
+  assert.equal(fs.existsSync(path.join(wtDesktop, "node_modules", "demo-pkg", "index.js")), true);
+  assert.equal(fs.existsSync(path.join(wtDesktop, "runtime", "node_modules", "sub-pkg", "index.js")), true);
+  assert.equal(fs.existsSync(path.join(wtDesktop, "unignored-dir")), false, "未被 Git 忽略的目录不得自动链接");
+  assert.equal(runGitChecked(wtDesktop, ["status", "--porcelain"]), "", "自动链接被忽略目录不应污染 git status");
+
+  cleanTaskWorkspace(root, "wt-deps-check", { force: true, workspacesRoot: wsRoot });
+  assert.equal(fs.existsSync(ws.taskDir), false);
+  assert.equal(
+    fs.existsSync(path.join(desktopSrc, "node_modules", "demo-pkg", "index.js")),
+    true,
+    "清理 worktree 后主仓 node_modules 必须完好"
+  );
+  assert.equal(
+    fs.existsSync(path.join(desktopSrc, "runtime", "node_modules", "sub-pkg", "index.js")),
+    true,
+    "清理 worktree 后主仓 runtime/node_modules 必须完好"
+  );
+  const excludeText = fs.readFileSync(path.join(desktopSrc, ".git", "info", "exclude"), "utf8");
+  assert.equal(excludeText.includes("duoship-worktree-links"), false, "清理最后工作树后应回收 info/exclude 托管段");
+});
+
+test("service install 支持校验并透传 --sandbox 参数", () => {
+  const tmp = fs.mkdtempSync(path.join(testRoot, "service-sandbox-"));
+  const home = path.join(tmp, "home");
+  const project = path.join(tmp, "project");
+  fs.mkdirSync(project, { recursive: true });
+
+  // 非法 --sandbox 必须被拒绝
+  const bad = spawnSync(
+    process.execPath,
+    [CLI_BIN, "service", "install", "--role", "node", "--mode", "local", "--sandbox", "invalid-mode", "--project-root", project],
+    { env: { ...process.env, DUOSHIP_HOME: home }, encoding: "utf8" }
+  );
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /Invalid sandbox mode/);
+
+  // 合法 --sandbox 在生成启动脚本时透传给 node start（mock spawnSync 避免改动本机 launchd/systemd）
+  const preload = path.join(tmp, "mock-service.mjs");
+  fs.writeFileSync(
+    preload,
+    `import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+childProcess.spawnSync = (file, args) => (file === "launchctl" && args?.[0] === "print" ? { status: 1 } : { status: 0, stdout: "" });
+syncBuiltinESMExports();
+`
+  );
+  const ok = spawnSync(
+    process.execPath,
+    ["--import", preload, CLI_BIN, "service", "install", "--role", "node", "--mode", "relay", "--sandbox", "danger-full-access", "--project-root", project],
+    { env: { ...process.env, DUOSHIP_HOME: home }, encoding: "utf8" }
+  );
+  assert.equal(ok.status, 0, ok.stderr);
+  const launcherDir = path.join(home, "launchers");
+  const launchers = fs.readdirSync(launcherDir);
+  assert.ok(launchers.length > 0);
+  const launcherText = fs.readFileSync(path.join(launcherDir, launchers[0]), "utf8");
+  assert.match(launcherText, /--sandbox[\s\S]{0,32}danger-full-access/);
+});
